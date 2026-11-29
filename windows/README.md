@@ -116,7 +116,7 @@ other change of role takes an uninstall first. An upgrade keeps the role.
   and the nodes static addresses, and keep their clocks right (certificates allow 15 minutes).
 - **Firewall**, made by the installer for the role: everywhere the web, and where MediaMTX runs its
   RTSP and WebRTC media; on the core PostgreSQL, RabbitMQ, Keycloak, placement (6050), Sentry
-  (6055), Consul (8300, 8301 TCP/UDP) and the sidecars' internal ports (19011–19027); on a node
+  (6055), Consul (8300, 8301 TCP/UDP) and the sidecars' internal ports (19011–19028); on a node
   Consul's 8301 and the sidecars' ports; and wherever MediaMTX runs, its API and WHEP (9997,
   8889). Those for the other machines are open to the local subnet only, so the
   machines of one deployment have to share one; PostgreSQL lets in that subnet too (`samenet`).

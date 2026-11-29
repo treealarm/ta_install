@@ -8,10 +8,11 @@
 // are fixed; a core mints a node's tokens from the node entries here.
 //
 // Sidecar ports are per app because every sidecar shares one localhost here, unlike in Docker where
-// each sits in its app's network namespace on 3500/50001. They follow the F5 setup in ta_vms
-// (ta_vms/dotnet/dapr.yaml), except the gRPC ones: 41001.. here rather than 51001.., because every
-// fixed port must stay below 49152 on Windows (see windows.env). The app learns its own through
-// DAPR_GRPC_PORT/DAPR_HTTP_PORT. docker-compose.distributed.yml uses the same numbers.
+// each sits in its app's network namespace on 3500/19001 (internal gRPC 19002). App-facing gRPC is
+// 19031.. - the same table as ta_vms/dotnet/dapr.yaml and docker-compose.distributed.yml - and the
+// internal ports are 19011..19028. Both stay below the Windows dynamic range (49152+) and the Linux
+// ephemeral range (32768-60999), so an outgoing socket of the app cannot take them from daprd. The
+// app learns its own through DAPR_GRPC_PORT/DAPR_HTTP_PORT.
 //
 // Not here: roitrc and the analytics worker (no Windows build).
 {
@@ -174,34 +175,34 @@
   "apps": [
     // System-wide: on the core (or the one machine) only.
     { "appId": "vmscfg", "roles": ["standalone", "core"], "exe": "dotnet\\VmsCfg\\VmsCfg.exe", "protocol": "grpc", "appPort": "${CFG_VMS_PORT}",
-      "daprHttpPort": 3601, "daprGrpcPort": 41002, "daprInternalGrpcPort": 19012, "metricsPort": 9191, "placement": false },
+      "daprHttpPort": 3601, "daprGrpcPort": 19032, "daprInternalGrpcPort": 19012, "metricsPort": 9191, "placement": false },
     // The map: the tree, states, events and rights. Replicable, but the installer runs one copy.
     { "appId": "vmsmap", "roles": ["standalone", "core"], "exe": "dotnet\\VmsMap\\VmsMap.exe", "protocol": "grpc", "appPort": "${MAP_VMS_PORT}",
-      "daprHttpPort": 3617, "daprGrpcPort": 41018, "daprInternalGrpcPort": 19028, "metricsPort": 9207, "placement": false },
+      "daprHttpPort": 3617, "daprGrpcPort": 19043, "daprInternalGrpcPort": 19028, "metricsPort": 9207, "placement": false },
     { "appId": "vmsutils", "roles": ["standalone", "core"], "exe": "dotnet\\VmsUtils\\VmsUtils.exe", "protocol": "grpc", "appPort": "${UTILS_VMS_PORT}",
-      "daprHttpPort": 3606, "daprGrpcPort": 41007, "daprInternalGrpcPort": 19017, "metricsPort": 9196, "placement": false },
+      "daprHttpPort": 3606, "daprGrpcPort": 19037, "daprInternalGrpcPort": 19017, "metricsPort": 9196, "placement": false },
     // A node's own, and the core's as a node with the standalone app ids.
     { "appId": "vmslogger${TAVMS_NODE_SUFFIX}", "exe": "dotnet\\VmsLogger\\VmsLogger.exe", "protocol": "grpc", "appPort": "${LOGGER_VMS_PORT}",
-      "daprHttpPort": 3605, "daprGrpcPort": 41006, "daprInternalGrpcPort": 19016, "metricsPort": 9195, "placement": false },
+      "daprHttpPort": 3605, "daprGrpcPort": 19036, "daprInternalGrpcPort": 19016, "metricsPort": 9195, "placement": false },
     { "appId": "vmsfs${TAVMS_NODE_SUFFIX}", "exe": "dotnet\\VmsFs\\VmsFs.exe", "protocol": "grpc", "appPort": "${FS_VMS_PORT}",
-      "daprHttpPort": 3604, "daprGrpcPort": 41005, "daprInternalGrpcPort": 19015, "metricsPort": 9194, "placement": false },
+      "daprHttpPort": 3604, "daprGrpcPort": 19035, "daprInternalGrpcPort": 19015, "metricsPort": 9194, "placement": false },
     { "appId": "vmssingleton", "roles": ["standalone", "core"], "exe": "dotnet\\VmsSingleton\\VmsSingleton.exe", "protocol": "grpc", "appPort": "${SINGLETON_VMS_PORT}",
-      "daprHttpPort": 3613, "daprGrpcPort": 41014, "daprInternalGrpcPort": 19024, "metricsPort": 9203, "placement": true },
+      "daprHttpPort": 3613, "daprGrpcPort": 19041, "daprInternalGrpcPort": 19024, "metricsPort": 9203, "placement": true },
     { "appId": "vmsonvif${TAVMS_NODE_SUFFIX}", "exe": "dotnet\\VmsOnvif\\VmsOnvif.exe", "protocol": "grpc", "appPort": "${ONVIF_SRV_PORT}",
-      "daprHttpPort": 3602, "daprGrpcPort": 41003, "daprInternalGrpcPort": 19013, "metricsPort": 9192, "placement": true,
+      "daprHttpPort": 3602, "daprGrpcPort": 19033, "daprInternalGrpcPort": 19013, "metricsPort": 9192, "placement": true,
       "env": { "OWN_SERVER_ID": "vms${TAVMS_NODE_SUFFIX}" } },
     { "appId": "vmsonvif-actors${TAVMS_NODE_SUFFIX}", "exe": "dotnet\\VmsOnvifActors\\VmsOnvifActors.exe", "protocol": "http", "appPort": "${ONVIF_ACTORS_PORT}",
-      "daprHttpPort": 3603, "daprGrpcPort": 41004, "daprInternalGrpcPort": 19014, "metricsPort": 9193, "placement": true,
+      "daprHttpPort": 3603, "daprGrpcPort": 19034, "daprInternalGrpcPort": 19014, "metricsPort": 9193, "placement": true,
       "env": { "OWN_SERVER_ID": "vms${TAVMS_NODE_SUFFIX}" } },
     { "appId": "vmsanalyticssingleton", "roles": ["standalone", "core"], "exe": "dotnet\\VmsAnalyticsSingleton\\VmsAnalyticsSingleton.exe", "protocol": "grpc", "appPort": "${ANALYTICS_VMS_PORT}",
-      "daprHttpPort": 3610, "daprGrpcPort": 41011, "daprInternalGrpcPort": 19021, "metricsPort": 9200, "placement": false },
+      "daprHttpPort": 3610, "daprGrpcPort": 19040, "daprInternalGrpcPort": 19021, "metricsPort": 9200, "placement": false },
     { "appId": "vmsptztrackingsingleton", "roles": ["standalone", "core"], "exe": "dotnet\\VmsPtzTrackingSingleton\\VmsPtzTrackingSingleton.exe", "protocol": "grpc", "appPort": "${PTZ_TRACKING_VMS_PORT}",
-      "daprHttpPort": 3616, "daprGrpcPort": 41017, "daprInternalGrpcPort": 19027, "metricsPort": 9206, "placement": true },
+      "daprHttpPort": 3616, "daprGrpcPort": 19042, "daprInternalGrpcPort": 19027, "metricsPort": 9206, "placement": true },
     { "appId": "vms${TAVMS_NODE_SUFFIX}", "exe": "vms\\vms.exe", "protocol": "grpc", "appPort": "${GRPC_VMS_PORT}",
-      "daprHttpPort": 3607, "daprGrpcPort": 41008, "daprInternalGrpcPort": 19018, "metricsPort": 9197, "placement": false },
+      "daprHttpPort": 3607, "daprGrpcPort": 19038, "daprInternalGrpcPort": 19018, "metricsPort": 9197, "placement": false },
     // On every machine: an operator opens any of them and sees the whole deployment. Nothing calls
     // it by app id; a node's carries its name like the rest of the node's.
     { "appId": "web-vms${TAVMS_NODE_SUFFIX}", "exe": "dotnet\\web_srv.Server\\web_srv.Server.exe", "protocol": "http", "appPort": "${WEB_VMS_PORT}",
-      "daprHttpPort": 3600, "daprGrpcPort": 41001, "daprInternalGrpcPort": 19011, "metricsPort": 9190, "placement": false }
+      "daprHttpPort": 3600, "daprGrpcPort": 19031, "daprInternalGrpcPort": 19011, "metricsPort": 9190, "placement": false }
   ]
 }
