@@ -3,9 +3,13 @@
 # and profile; docker-compose.yml stays the single-machine deployment.
 #
 # Every container runs in the host's network, as TaVmsHost runs every process on one localhost on
-# Windows: each sidecar has ports of its own (the same numbers as windows/config/services.json),
-# its API and metrics on the loopback and its internal port on DAPR_HOST_IP, the address other
-# machines reach it at. Apps listen on the loopback and are reached by their own sidecar only.
+# Windows: each sidecar has ports of its own (the same numbers as windows/config/services.json and
+# ta_vms/dotnet/dapr.yaml: app-facing gRPC is 19031-19043, one number per app, below both the Linux
+# ephemeral and the Windows dynamic ranges), its API and metrics on the loopback and its internal
+# port on DAPR_HOST_IP, the address other machines reach it at. Apps listen on the loopback and are
+# reached by their own sidecar only. Core and node reuse the same numbers because each machine runs
+# one instance of each corresponding service: the core runs its node services under the standalone
+# app ids, and further nodes run theirs under node-specific ids on separate machines.
 #
 # The core runs everything docker-compose.yml runs, apart from what has no place in a distributed
 # deployment yet (the analytics worker and roitrc), and is a node too, with
@@ -240,7 +244,7 @@ services:
   vmscfg:
     <<: [*core, *app]
     image: treealarm/vmscfg:latest
-    environment: { APP_ID: vmscfg, DAPR_HTTP_PORT: "3601", DAPR_GRPC_PORT: "41002" }
+    environment: { APP_ID: vmscfg, DAPR_HTTP_PORT: "3601", DAPR_GRPC_PORT: "19032" }
     depends_on:
       db-init: { condition: service_completed_successfully }
       rabbitmq: { condition: service_healthy }
@@ -248,7 +252,7 @@ services:
     <<: [*core, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/vmscfg.token }
     command: ["./daprd", "-app-id", "vmscfg", "-app-port", "${CFG_VMS_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3601", "-dapr-grpc-port", "41002", "-dapr-internal-grpc-port", "19012", "-metrics-port", "9191",
+              "-dapr-http-port", "3601", "-dapr-grpc-port", "19032", "-dapr-internal-grpc-port", "19012", "-metrics-port", "9191",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-resources-path", "/dist/components", "-config", "/dist/dapr/vmscfg.yaml"]
@@ -259,7 +263,7 @@ services:
   vmsmap:
     <<: [*core, *app]
     image: treealarm/vmsmap:latest
-    environment: { APP_ID: vmsmap, DAPR_HTTP_PORT: "3617", DAPR_GRPC_PORT: "51018" }
+    environment: { APP_ID: vmsmap, DAPR_HTTP_PORT: "3617", DAPR_GRPC_PORT: "19043" }
     depends_on:
       db-init: { condition: service_completed_successfully }
       rabbitmq: { condition: service_healthy }
@@ -267,7 +271,7 @@ services:
     <<: [*core, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/vmsmap.token }
     command: ["./daprd", "-app-id", "vmsmap", "-app-port", "${MAP_VMS_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3617", "-dapr-grpc-port", "51018", "-dapr-internal-grpc-port", "19028", "-metrics-port", "9207",
+              "-dapr-http-port", "3617", "-dapr-grpc-port", "19043", "-dapr-internal-grpc-port", "19028", "-metrics-port", "9207",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-resources-path", "/dist/components", "-config", "/dist/dapr/vmsmap.yaml"]
@@ -276,7 +280,7 @@ services:
   vmsutils:
     <<: [*core, *app]
     image: treealarm/vmsutils:latest
-    environment: { APP_ID: vmsutils, DAPR_HTTP_PORT: "3606", DAPR_GRPC_PORT: "41007" }
+    environment: { APP_ID: vmsutils, DAPR_HTTP_PORT: "3606", DAPR_GRPC_PORT: "19037" }
     depends_on:
       db-init: { condition: service_completed_successfully }
       rabbitmq: { condition: service_healthy }
@@ -284,7 +288,7 @@ services:
     <<: [*core, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/vmsutils.token }
     command: ["./daprd", "-app-id", "vmsutils", "-app-port", "${UTILS_VMS_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3606", "-dapr-grpc-port", "41007", "-dapr-internal-grpc-port", "19017", "-metrics-port", "9196",
+              "-dapr-http-port", "3606", "-dapr-grpc-port", "19037", "-dapr-internal-grpc-port", "19017", "-metrics-port", "9196",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-resources-path", "/dist/components", "-config", "/dist/dapr/vmsutils.yaml"]
@@ -293,7 +297,7 @@ services:
   vmssingleton:
     <<: [*core, *app]
     image: treealarm/vmssingleton:latest
-    environment: { APP_ID: vmssingleton, DAPR_HTTP_PORT: "3613", DAPR_GRPC_PORT: "41014" }
+    environment: { APP_ID: vmssingleton, DAPR_HTTP_PORT: "3613", DAPR_GRPC_PORT: "19041" }
     depends_on:
       db-init: { condition: service_completed_successfully }
       rabbitmq: { condition: service_healthy }
@@ -301,7 +305,7 @@ services:
     <<: [*core, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/vmssingleton.token }
     command: ["./daprd", "-app-id", "vmssingleton", "-app-port", "${SINGLETON_VMS_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3613", "-dapr-grpc-port", "41014", "-dapr-internal-grpc-port", "19024", "-metrics-port", "9203",
+              "-dapr-http-port", "3613", "-dapr-grpc-port", "19041", "-dapr-internal-grpc-port", "19024", "-metrics-port", "9203",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-placement-host-address", "${CORE_ADDRESS}:${DAPR_PLACEMENT_PORT}",
@@ -311,7 +315,7 @@ services:
   vmsanalyticssingleton:
     <<: [*core, *app]
     image: treealarm/vmsanalyticssingleton:latest
-    environment: { APP_ID: vmsanalyticssingleton, DAPR_HTTP_PORT: "3610", DAPR_GRPC_PORT: "41011" }
+    environment: { APP_ID: vmsanalyticssingleton, DAPR_HTTP_PORT: "3610", DAPR_GRPC_PORT: "19040" }
     depends_on:
       db-init: { condition: service_completed_successfully }
       rabbitmq: { condition: service_healthy }
@@ -319,7 +323,7 @@ services:
     <<: [*core, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/vmsanalyticssingleton.token }
     command: ["./daprd", "-app-id", "vmsanalyticssingleton", "-app-port", "${ANALYTICS_VMS_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3610", "-dapr-grpc-port", "41011", "-dapr-internal-grpc-port", "19021", "-metrics-port", "9200",
+              "-dapr-http-port", "3610", "-dapr-grpc-port", "19040", "-dapr-internal-grpc-port", "19021", "-metrics-port", "9200",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-resources-path", "/dist/components", "-config", "/dist/dapr/vmsanalyticssingleton.yaml"]
@@ -328,7 +332,7 @@ services:
   vmsptztrackingsingleton:
     <<: [*core, *app]
     image: treealarm/vmsptztrackingsingleton:latest
-    environment: { APP_ID: vmsptztrackingsingleton, DAPR_HTTP_PORT: "3616", DAPR_GRPC_PORT: "41017" }
+    environment: { APP_ID: vmsptztrackingsingleton, DAPR_HTTP_PORT: "3616", DAPR_GRPC_PORT: "19042" }
     depends_on:
       db-init: { condition: service_completed_successfully }
       rabbitmq: { condition: service_healthy }
@@ -336,7 +340,7 @@ services:
     <<: [*core, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/vmsptztrackingsingleton.token }
     command: ["./daprd", "-app-id", "vmsptztrackingsingleton", "-app-port", "${PTZ_TRACKING_VMS_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3616", "-dapr-grpc-port", "41017", "-dapr-internal-grpc-port", "19027", "-metrics-port", "9206",
+              "-dapr-http-port", "3616", "-dapr-grpc-port", "19042", "-dapr-internal-grpc-port", "19027", "-metrics-port", "9206",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-placement-host-address", "${CORE_ADDRESS}:${DAPR_PLACEMENT_PORT}",
@@ -346,13 +350,13 @@ services:
   web_vms:
     <<: [*core, *app]
     image: treealarm/web_vms:latest
-    environment: { APP_ID: web-vms, DAPR_HTTP_PORT: "3600", DAPR_GRPC_PORT: "41001" }
+    environment: { APP_ID: web-vms, DAPR_HTTP_PORT: "3600", DAPR_GRPC_PORT: "19031" }
     depends_on: [vmscfg, keycloak]
   web_vms-dapr:
     <<: [*core, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/web-vms.token }
     command: ["./daprd", "-app-id", "web-vms", "-app-port", "${WEB_VMS_PORT}", "-app-protocol", "http",
-              "-dapr-http-port", "3600", "-dapr-grpc-port", "41001", "-dapr-internal-grpc-port", "19011", "-metrics-port", "9190",
+              "-dapr-http-port", "3600", "-dapr-grpc-port", "19031", "-dapr-internal-grpc-port", "19011", "-metrics-port", "9190",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-resources-path", "/dist/components", "-config", "/dist/dapr/web-vms.yaml"]
@@ -363,13 +367,13 @@ services:
   vms:
     <<: [*core, *app]
     image: treealarm/vms:latest
-    environment: { APP_ID: vms, DAPR_HTTP_PORT: "3607", DAPR_GRPC_PORT: "41008" }
+    environment: { APP_ID: vms, DAPR_HTTP_PORT: "3607", DAPR_GRPC_PORT: "19038" }
     depends_on: [vmscfg, mediamtx]
   vms-dapr:
     <<: [*core, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/vms.token }
     command: ["./daprd", "-app-id", "vms", "-app-port", "${GRPC_VMS_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3607", "-dapr-grpc-port", "41008", "-dapr-internal-grpc-port", "19018", "-metrics-port", "9197",
+              "-dapr-http-port", "3607", "-dapr-grpc-port", "19038", "-dapr-internal-grpc-port", "19018", "-metrics-port", "9197",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-resources-path", "/dist/components", "-config", "/dist/dapr/vms.yaml"]
@@ -378,7 +382,7 @@ services:
   vmsfs:
     <<: [*core, *app]
     image: treealarm/vmsfs:latest
-    environment: { APP_ID: vmsfs, DAPR_HTTP_PORT: "3604", DAPR_GRPC_PORT: "41005" }
+    environment: { APP_ID: vmsfs, DAPR_HTTP_PORT: "3604", DAPR_GRPC_PORT: "19035" }
     depends_on:
       db-init: { condition: service_completed_successfully }
       rabbitmq: { condition: service_healthy }
@@ -386,7 +390,7 @@ services:
     <<: [*core, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/vmsfs.token }
     command: ["./daprd", "-app-id", "vmsfs", "-app-port", "${FS_VMS_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3604", "-dapr-grpc-port", "41005", "-dapr-internal-grpc-port", "19015", "-metrics-port", "9194",
+              "-dapr-http-port", "3604", "-dapr-grpc-port", "19035", "-dapr-internal-grpc-port", "19015", "-metrics-port", "9194",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-resources-path", "/dist/components", "-config", "/dist/dapr/vmsfs.yaml"]
@@ -395,13 +399,13 @@ services:
   vmsonvif:
     <<: [*core, *app]
     image: treealarm/vmsonvif:latest
-    environment: { APP_ID: vmsonvif, OWN_SERVER_ID: vms, DAPR_HTTP_PORT: "3602", DAPR_GRPC_PORT: "41003" }
+    environment: { APP_ID: vmsonvif, OWN_SERVER_ID: vms, DAPR_HTTP_PORT: "3602", DAPR_GRPC_PORT: "19033" }
     depends_on: [vmscfg]
   vmsonvif-dapr:
     <<: [*core, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/vmsonvif.token }
     command: ["./daprd", "-app-id", "vmsonvif", "-app-port", "${ONVIF_SRV_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3602", "-dapr-grpc-port", "41003", "-dapr-internal-grpc-port", "19013", "-metrics-port", "9192",
+              "-dapr-http-port", "3602", "-dapr-grpc-port", "19033", "-dapr-internal-grpc-port", "19013", "-metrics-port", "9192",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-placement-host-address", "${CORE_ADDRESS}:${DAPR_PLACEMENT_PORT}",
@@ -411,13 +415,13 @@ services:
   vmsonvif-actors:
     <<: [*core, *app]
     image: treealarm/vmsonvif-actors:latest
-    environment: { APP_ID: vmsonvif-actors, OWN_SERVER_ID: vms, DAPR_HTTP_PORT: "3603", DAPR_GRPC_PORT: "41004" }
+    environment: { APP_ID: vmsonvif-actors, OWN_SERVER_ID: vms, DAPR_HTTP_PORT: "3603", DAPR_GRPC_PORT: "19034" }
     depends_on: [vmscfg]
   vmsonvif-actors-dapr:
     <<: [*core, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/vmsonvif-actors.token }
     command: ["./daprd", "-app-id", "vmsonvif-actors", "-app-port", "${ONVIF_ACTORS_PORT}", "-app-protocol", "http",
-              "-dapr-http-port", "3603", "-dapr-grpc-port", "41004", "-dapr-internal-grpc-port", "19014", "-metrics-port", "9193",
+              "-dapr-http-port", "3603", "-dapr-grpc-port", "19034", "-dapr-internal-grpc-port", "19014", "-metrics-port", "9193",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-placement-host-address", "${CORE_ADDRESS}:${DAPR_PLACEMENT_PORT}",
@@ -427,7 +431,7 @@ services:
   vmslogger:
     <<: [*core, *app]
     image: treealarm/vmslogger:latest
-    environment: { APP_ID: vmslogger, DAPR_HTTP_PORT: "3605", DAPR_GRPC_PORT: "41006" }
+    environment: { APP_ID: vmslogger, DAPR_HTTP_PORT: "3605", DAPR_GRPC_PORT: "19036" }
     depends_on:
       db-init: { condition: service_completed_successfully }
       rabbitmq: { condition: service_healthy }
@@ -435,7 +439,7 @@ services:
     <<: [*core, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/vmslogger.token }
     command: ["./daprd", "-app-id", "vmslogger", "-app-port", "${LOGGER_VMS_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3605", "-dapr-grpc-port", "41006", "-dapr-internal-grpc-port", "19016", "-metrics-port", "9195",
+              "-dapr-http-port", "3605", "-dapr-grpc-port", "19036", "-dapr-internal-grpc-port", "19016", "-metrics-port", "9195",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-resources-path", "/dist/components", "-config", "/dist/dapr/vmslogger.yaml"]
@@ -463,12 +467,12 @@ services:
   node-vms:
     <<: [*node, *app]
     image: treealarm/vms:latest
-    environment: { APP_ID: "vms-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3607", DAPR_GRPC_PORT: "41008" }
+    environment: { APP_ID: "vms-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3607", DAPR_GRPC_PORT: "19038" }
   node-vms-dapr:
     <<: [*node, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: "/dist/tokens/vms-${TAVMS_NODE_NAME}.token" }
     command: ["./daprd", "-app-id", "vms-${TAVMS_NODE_NAME}", "-app-port", "${GRPC_VMS_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3607", "-dapr-grpc-port", "41008", "-dapr-internal-grpc-port", "19018", "-metrics-port", "9197",
+              "-dapr-http-port", "3607", "-dapr-grpc-port", "19038", "-dapr-internal-grpc-port", "19018", "-metrics-port", "9197",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-resources-path", "/dist/components", "-config", "/dist/dapr/vms-${TAVMS_NODE_NAME}.yaml"]
@@ -477,12 +481,12 @@ services:
   node-vmsfs:
     <<: [*node, *app]
     image: treealarm/vmsfs:latest
-    environment: { APP_ID: "vmsfs-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3604", DAPR_GRPC_PORT: "41005" }
+    environment: { APP_ID: "vmsfs-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3604", DAPR_GRPC_PORT: "19035" }
   node-vmsfs-dapr:
     <<: [*node, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: "/dist/tokens/vmsfs-${TAVMS_NODE_NAME}.token" }
     command: ["./daprd", "-app-id", "vmsfs-${TAVMS_NODE_NAME}", "-app-port", "${FS_VMS_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3604", "-dapr-grpc-port", "41005", "-dapr-internal-grpc-port", "19015", "-metrics-port", "9194",
+              "-dapr-http-port", "3604", "-dapr-grpc-port", "19035", "-dapr-internal-grpc-port", "19015", "-metrics-port", "9194",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-resources-path", "/dist/components", "-config", "/dist/dapr/vmsfs-${TAVMS_NODE_NAME}.yaml"]
@@ -491,12 +495,12 @@ services:
   node-vmsonvif:
     <<: [*node, *app]
     image: treealarm/vmsonvif:latest
-    environment: { APP_ID: "vmsonvif-${TAVMS_NODE_NAME}", OWN_SERVER_ID: "vms-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3602", DAPR_GRPC_PORT: "41003" }
+    environment: { APP_ID: "vmsonvif-${TAVMS_NODE_NAME}", OWN_SERVER_ID: "vms-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3602", DAPR_GRPC_PORT: "19033" }
   node-vmsonvif-dapr:
     <<: [*node, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: "/dist/tokens/vmsonvif-${TAVMS_NODE_NAME}.token" }
     command: ["./daprd", "-app-id", "vmsonvif-${TAVMS_NODE_NAME}", "-app-port", "${ONVIF_SRV_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3602", "-dapr-grpc-port", "41003", "-dapr-internal-grpc-port", "19013", "-metrics-port", "9192",
+              "-dapr-http-port", "3602", "-dapr-grpc-port", "19033", "-dapr-internal-grpc-port", "19013", "-metrics-port", "9192",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-placement-host-address", "${CORE_ADDRESS}:${DAPR_PLACEMENT_PORT}",
@@ -506,12 +510,12 @@ services:
   node-vmsonvif-actors:
     <<: [*node, *app]
     image: treealarm/vmsonvif-actors:latest
-    environment: { APP_ID: "vmsonvif-actors-${TAVMS_NODE_NAME}", OWN_SERVER_ID: "vms-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3603", DAPR_GRPC_PORT: "41004" }
+    environment: { APP_ID: "vmsonvif-actors-${TAVMS_NODE_NAME}", OWN_SERVER_ID: "vms-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3603", DAPR_GRPC_PORT: "19034" }
   node-vmsonvif-actors-dapr:
     <<: [*node, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: "/dist/tokens/vmsonvif-actors-${TAVMS_NODE_NAME}.token" }
     command: ["./daprd", "-app-id", "vmsonvif-actors-${TAVMS_NODE_NAME}", "-app-port", "${ONVIF_ACTORS_PORT}", "-app-protocol", "http",
-              "-dapr-http-port", "3603", "-dapr-grpc-port", "41004", "-dapr-internal-grpc-port", "19014", "-metrics-port", "9193",
+              "-dapr-http-port", "3603", "-dapr-grpc-port", "19034", "-dapr-internal-grpc-port", "19014", "-metrics-port", "9193",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-placement-host-address", "${CORE_ADDRESS}:${DAPR_PLACEMENT_PORT}",
@@ -523,12 +527,12 @@ services:
   node-web_vms:
     <<: [*node, *app]
     image: treealarm/web_vms:latest
-    environment: { APP_ID: "web-vms-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3600", DAPR_GRPC_PORT: "41001", MT_ADMIN_PORT: "" }
+    environment: { APP_ID: "web-vms-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3600", DAPR_GRPC_PORT: "19031", MT_ADMIN_PORT: "" }
   node-web_vms-dapr:
     <<: [*node, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: "/dist/tokens/web-vms-${TAVMS_NODE_NAME}.token" }
     command: ["./daprd", "-app-id", "web-vms-${TAVMS_NODE_NAME}", "-app-port", "${WEB_VMS_PORT}", "-app-protocol", "http",
-              "-dapr-http-port", "3600", "-dapr-grpc-port", "41001", "-dapr-internal-grpc-port", "19011", "-metrics-port", "9190",
+              "-dapr-http-port", "3600", "-dapr-grpc-port", "19031", "-dapr-internal-grpc-port", "19011", "-metrics-port", "9190",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-resources-path", "/dist/components", "-config", "/dist/dapr/web-vms-${TAVMS_NODE_NAME}.yaml"]
@@ -541,12 +545,12 @@ services:
   node-vmslogger:
     <<: [*node, *app]
     image: treealarm/vmslogger:latest
-    environment: { APP_ID: "vmslogger-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3605", DAPR_GRPC_PORT: "41006" }
+    environment: { APP_ID: "vmslogger-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3605", DAPR_GRPC_PORT: "19036" }
   node-vmslogger-dapr:
     <<: [*node, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: "/dist/tokens/vmslogger-${TAVMS_NODE_NAME}.token" }
     command: ["./daprd", "-app-id", "vmslogger-${TAVMS_NODE_NAME}", "-app-port", "${LOGGER_VMS_PORT}", "-app-protocol", "grpc",
-              "-dapr-http-port", "3605", "-dapr-grpc-port", "41006", "-dapr-internal-grpc-port", "19016", "-metrics-port", "9195",
+              "-dapr-http-port", "3605", "-dapr-grpc-port", "19036", "-dapr-internal-grpc-port", "19016", "-metrics-port", "9195",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
               "-resources-path", "/dist/components", "-config", "/dist/dapr/vmslogger-${TAVMS_NODE_NAME}.yaml"]
