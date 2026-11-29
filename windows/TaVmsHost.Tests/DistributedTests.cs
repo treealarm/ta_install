@@ -361,6 +361,9 @@ public sealed class DistributedTests : IDisposable
           ports.Add(($"{infra.Name} {arg}", int.Parse(arg)));
       }
       Assert.DoesNotContain(ports, p => p.Item2 >= 49152);
+      // daprd's listeners share the localhost with the app: keep them out of the ephemeral range.
+      Assert.DoesNotContain(config.Manifest.Apps,
+        a => a.DaprGrpcPort >= 32768 || a.DaprInternalGrpcPort >= 32768);
       var sidecarPorts = config.Manifest.Apps
         .SelectMany(a => new[] { a.DaprHttpPort, a.DaprGrpcPort, a.DaprInternalGrpcPort, a.MetricsPort, config.AppPort(a) })
         .ToList();

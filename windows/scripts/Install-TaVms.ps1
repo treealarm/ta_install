@@ -459,8 +459,8 @@ function Set-FirewallRules {
   if ($TheRole -eq 'standalone') { return }
 
   # Every machine: the sidecars' internal gRPC ports (services.json), mutual TLS between them, and
-  # Consul's gossip.
-  New-NetFirewallRule @deployment -DisplayName 'TreeAlarm VMS - Dapr sidecars' -Protocol TCP -LocalPort '19011-19027' `
+  # Consul's gossip. Internal only: the app-facing gRPC ports (19031-19043) stay on the loopback.
+  New-NetFirewallRule @deployment -DisplayName 'TreeAlarm VMS - Dapr sidecars' -Protocol TCP -LocalPort '19011-19028' `
     -Program (Join-Path $InstallDir 'dapr\daprd.exe') | Out-Null
   foreach ($protocol in 'TCP', 'UDP') {
     New-NetFirewallRule @deployment -DisplayName "TreeAlarm VMS - Consul gossip ($protocol)" -Protocol $protocol -LocalPort 8301 `

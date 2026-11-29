@@ -223,8 +223,10 @@ VmsCfg gives the node's cameras the node's MediaMTX. Without a MediaMTX of its o
 publish to the core's.
 
 - **Every container runs in the host's network**, with a port of its own per sidecar, as on
-  Windows. Apps and the sidecars' API listen on the loopback; what other machines reach is each
-  sidecar's internal gRPC port on the machine's address.
+  Windows: app-facing gRPC is the fixed table 19031–19043 (the same numbers as
+  `dotnet/dapr.yaml` and `windows/config/services.json`), below both dynamic ranges; internal gRPC
+  is 19011–19028. Apps and the sidecars' API listen on the loopback; what other machines reach is
+  each sidecar's internal gRPC port on the machine's address.
 - **App ids are found through HashiCorp Consul**: a server on the core, an agent on each node,
   gossip encrypted with the deployment's key.
 - **Sidecars talk over mutual TLS**, with certificates from Dapr Sentry on the core. Sentry signs a
@@ -243,7 +245,7 @@ publish to the core's.
 - **Firewall on the core**: let the nodes reach PostgreSQL (`POSTGRES_PORT`), RabbitMQ
   (`RABBITMQ_PORT`), Keycloak (`KEYCLOAK_PORT`), Dapr placement (6050) and Sentry (6055), Consul
   (8300, 8301 TCP/UDP), MediaMTX (RTSP 8554, API 9997, WHEP 8889) and the sidecars' internal ports
-  (19011–19027); browsers need web, mt_admin and MediaMTX's WebRTC (8189/UDP). On a node: the other
+  (19011–19028); browsers need web, mt_admin and MediaMTX's WebRTC (8189/UDP). On a node: the other
   machines need Consul (8301 TCP/UDP), the sidecars' internal ports and, with its MediaMTX, its API
   and WHEP (9997, 8889); browsers need web and, with its MediaMTX, 8189/UDP. With
   `network_mode: host` Docker publishes nothing itself, so ufw or nftables rules apply as written.

@@ -78,13 +78,30 @@ public sealed class StackConfigTests : IDisposable
     Assert.Empty(ports.Where(p => p.Value >= 49152).Select(p => $"{p.Key}={p.Value}"));
   }
 
+  // daprd's app-facing and internal gRPC ports share the netns (or this one localhost) with the
+  // app, so an outgoing socket the OS picks a local port for must not be able to take them.
+  [Fact]
+  public void Every_dapr_listener_port_is_below_the_default_dynamic_ranges()
+  {
+    var config = Load();
+    var offending = config.Manifest.Apps
+      .SelectMany(a => new[]
+      {
+        ($"{a.AppId}.daprGrpcPort", a.DaprGrpcPort),
+        ($"{a.AppId}.daprInternalGrpcPort", a.DaprInternalGrpcPort),
+      })
+      .Where(p => p.Item2 >= 32768)
+      .Select(p => $"{p.Item1}={p.Item2}");
+    Assert.Empty(offending);
+  }
+
   [Fact]
   public void An_app_gets_the_shared_env_plus_its_own_identity_and_sidecar()
   {
     var config = Load();
     var onvif = config.App(config.Manifest.Apps.Single(a => a.AppId == "vmsonvif"));
     Assert.Equal("vmsonvif", onvif.Env["APP_ID"]);
-    Assert.Equal("41003", onvif.Env["DAPR_GRPC_PORT"]);
+    Assert.Equal("19033", onvif.Env["DAPR_GRPC_PORT"]);
     Assert.Equal("3602", onvif.Env["DAPR_HTTP_PORT"]);
     Assert.Equal("vms", onvif.Env["OWN_SERVER_ID"]);
     Assert.Equal("vmscfg", onvif.Env["DAPR_CFG_APP_ID"]);
