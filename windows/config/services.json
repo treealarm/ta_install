@@ -179,6 +179,9 @@
     // The map: the tree, states, events and rights. Replicable, but the installer runs one copy.
     { "appId": "vmsmap", "roles": ["standalone", "core"], "exe": "dotnet\\VmsMap\\VmsMap.exe", "protocol": "grpc", "appPort": "${MAP_VMS_PORT}",
       "daprHttpPort": 3617, "daprGrpcPort": 19043, "daprInternalGrpcPort": 19028, "metricsPort": 9207, "placement": false },
+    // The BACnet adapter: read-only panel polling; its panel list is configuration, not a database.
+    { "appId": "vmsbacnet", "roles": ["standalone", "core"], "exe": "dotnet\\VmsBacnet\\VmsBacnet.exe", "protocol": "http", "appPort": "${BACNET_SRV_PORT}",
+      "daprHttpPort": 3618, "daprGrpcPort": 19044, "daprInternalGrpcPort": 19029, "metricsPort": 9208, "placement": false },
     { "appId": "vmsutils", "roles": ["standalone", "core"], "exe": "dotnet\\VmsUtils\\VmsUtils.exe", "protocol": "grpc", "appPort": "${UTILS_VMS_PORT}",
       "daprHttpPort": 3606, "daprGrpcPort": 19037, "daprInternalGrpcPort": 19017, "metricsPort": 9196, "placement": false },
     // A node's own, and the core's as a node with the standalone app ids.

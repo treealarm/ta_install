@@ -436,6 +436,47 @@ services:
     depends_on:
       - vmsmap
 
+  vmsbacnet:
+    image: treealarm/vmsbacnet:latest
+    logging: *logging
+    env_file:
+      - .env
+    environment:
+      APP_ID: vmsbacnet
+      BACNET_PANELS_FILE: /config/panels.json
+    volumes:
+      - ./init_files/bacnet/panels.json:/config/panels.json:ro
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  vmsbacnet-dapr:
+    image: "daprio/daprd:latest"
+    logging: *logging
+    command:
+      - "./daprd"
+      - "-app-id"
+      - "vmsbacnet"
+      - "-app-port"
+      - "${BACNET_SRV_PORT}"
+      - "-app-protocol"
+      - "http"
+      - "-dapr-http-port"
+      - "3500"
+      - "-dapr-grpc-port"
+      - "${DAPR_GRPC_PORT}"
+      - "-dapr-internal-grpc-port"
+      - "${DAPR_INTERNAL_GRPC_PORT}"
+      - "-dapr-listen-addresses"
+      - "127.0.0.1"
+      - "-components-path"
+      - "/components"
+    volumes:
+      - ./init_files/dapr_components:/components
+    network_mode: "service:vmsbacnet"
+    depends_on:
+      - vmsbacnet
+
   vmsonvif:
     image: treealarm/vmsonvif:latest
     logging: *logging
