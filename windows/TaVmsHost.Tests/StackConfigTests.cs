@@ -207,7 +207,7 @@ public sealed class StackConfigTests : IDisposable
   {
     var config = Load();
     Assert.Equal(
-      ["vmscfg", "vmsmap", "vmsutils", "vmslogger", "vmsfs", "vmssingleton", "vmsonvif", "vmsonvif-actors",
+      ["vmscfg", "vmsmap", "vmsbacnet", "vmsutils", "vmslogger", "vmsfs", "vmssingleton", "vmsonvif", "vmsonvif-actors",
        "vmsanalyticssingleton", "vmsptztrackingsingleton", "vms", "web-vms"],
       config.Manifest.Apps.Select(a => a.AppId));
     Assert.Equal("vms", config.App(config.Manifest.Apps.Single(a => a.AppId == "vmsonvif-actors")).Env["OWN_SERVER_ID"]);
