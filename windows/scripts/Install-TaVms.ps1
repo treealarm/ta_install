@@ -111,6 +111,19 @@ function Get-FreePort([int] $start) {
   throw "no free port in $start..$($start + 49)"
 }
 
+# The interface BACnet/IP broadcasts on. The panels are on the network this machine routes to, so
+# the one holding the default route; a machine with its panels elsewhere overrides this in site.env.
+# $null when the machine has no default route, which leaves the choice to the stack: right when
+# there is only one interface to choose from.
+function Get-PanelNetworkAddress {
+  $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+    Sort-Object -Property RouteMetric | Select-Object -First 1
+  if (-not $route) { return $null }
+  Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    Where-Object { $_.IPAddress -notlike '169.254.*' } |
+    Select-Object -ExpandProperty IPAddress -First 1
+}
+
 # Values come from TaVmsHost itself, so that one parser reads the env files.
 function Get-StackValue([string] $key) {
   $value = & (Join-Path $InstallDir 'host\TaVmsHost.exe') env $key --data $DataDir
@@ -237,6 +250,12 @@ function New-SiteEnv([string] $path) {
     # Keycloak's own administrator (master realm). Keycloak takes it on its first start only.
     KEYCLOAK_ADMIN_PASSWORD   = { New-Secret }
   } }
+  # The interface BACnet/IP binds to, where this machine has a default route to name: a Windows box
+  # with Hyper-V, Docker or a VPN has several, and the stack refuses to guess between them.
+  if ($TheRole -ne 'node') {
+    $panelAddress = Get-PanelNetworkAddress
+    if ($panelAddress) { $generated['BACNET_LOCAL_IP'] = { $panelAddress } }
+  }
 
   if (Test-Path $path) {
     $present = @(Get-Content $path | Where-Object { $_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=' } | ForEach-Object { $Matches[1] })
