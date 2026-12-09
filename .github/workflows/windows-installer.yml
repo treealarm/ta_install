@@ -274,7 +274,7 @@ jobs:
           $null = $setup.Handle
           $setup.WaitForExit()
           if ($setup.ExitCode -ne 0) { throw "$tag setup exited with $($setup.ExitCode)" }
-          (Get-FileHash 'C:\ProgramData\TreeAlarm\VMS\config\site.env').Hash | Set-Content "$env:RUNNER_TEMP\site.env.hash"
+          Copy-Item 'C:\ProgramData\TreeAlarm\VMS\config\site.env' "$env:RUNNER_TEMP\site.env.before"
 
       - name: Upgrade
         timeout-minutes: 20
@@ -288,7 +288,11 @@ jobs:
           $services = Get-Service TaVmsHost, TaVms.Postgres, TaVms.RabbitMQ
           $services | Format-Table Name, Status
           if ($services | Where-Object Status -ne 'Running') { throw 'a service is not running after the upgrade' }
-          if ((Get-FileHash 'C:\ProgramData\TreeAlarm\VMS\config\site.env').Hash -ne (Get-Content "$env:RUNNER_TEMP\site.env.hash")) {
+          $before = @(Get-Content "$env:RUNNER_TEMP\site.env.before")
+          $after = @(Get-Content 'C:\ProgramData\TreeAlarm\VMS\config\site.env')
+          # Every setting it had, unchanged: an upgrade keeps them and adds only the ones this
+          # version introduced. A regenerated password or port would change a line.
+          if ($after.Count -lt $before.Count -or ($before.Count -gt 0 -and (Compare-Object $before $after[0..($before.Count - 1)]))) {
             throw 'the upgrade rewrote site.env'
           }
           $uninstall = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
@@ -385,9 +389,13 @@ jobs:
 
           $hostExe = 'C:\Program Files\TreeAlarm VMS\host\TaVmsHost.exe'
           $siteEnv = 'C:\ProgramData\TreeAlarm\VMS\config\site.env'
-          $before = Get-Content "$env:RUNNER_TEMP\site.env.before"
+          $before = @(Get-Content "$env:RUNNER_TEMP\site.env.before")
           $after = @(Get-Content $siteEnv | Where-Object { $_ -notmatch '^WEB_VMS_TLS_' })
-          if (Compare-Object $before $after) { throw 'the upgrade changed site.env beyond the TLS certificate' }
+          # The TLS certificate is this version's addition; a setting it introduces may be appended
+          # too. Everything the core had must still be there, unchanged.
+          if ($after.Count -lt $before.Count -or ($before.Count -gt 0 -and (Compare-Object $before $after[0..($before.Count - 1)]))) {
+            throw 'the upgrade changed site.env beyond the TLS certificate'
+          }
           foreach ($key in 'WEB_VMS_TLS_CERT', 'WEB_VMS_TLS_KEY') {
             $value = & $hostExe env $key
             if (-not $value -or -not (Test-Path $value)) { throw "site.env names no usable $key ($value)" }
