@@ -274,6 +274,14 @@ function Initialize-DataDirectories {
   foreach ($d in 'config', 'dapr', 'postgres', 'rabbitmq', 'logs', 'host-logs') {
     New-Item -ItemType Directory -Force (Join-Path $DataDir $d) | Out-Null
   }
+  # The BACnet panel list is configuration an administrator edits, so the running copy lives in the
+  # data directory, which upgrades keep; the installation directory holds the seed. Written only
+  # when missing: a list edited after the install must not be replaced by an upgrade.
+  $panels = Join-Path $DataDir 'config\bacnet\panels.json'
+  if (-not (Test-Path $panels)) {
+    New-Item -ItemType Directory -Force (Split-Path $panels) | Out-Null
+    Copy-Item (Join-Path $InstallDir 'config\bacnet\panels.json') $panels
+  }
   # The services write logs, components and their own state under the data directory.
   Grant-Access $DataDir @("${SidLocalService}:(OI)(CI)M")
   # site.env and the generated components hold passwords: administrators and the services only.
