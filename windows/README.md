@@ -161,7 +161,6 @@ reverse order. From an elevated console:
 | `C:\Program Files\TreeAlarm VMS\` | the program; replaced by every upgrade |
 | `…\config\ta_vms.env`, `windows.env` | defaults: this repository's `.env`, and what differs on Windows |
 | `C:\ProgramData\TreeAlarm\VMS\config\site.env` | this machine's settings and generated passwords; kept by upgrades |
-| `C:\ProgramData\TreeAlarm\VMS\config\bacnet\panels.json` | the BACnet panels polled; seeded by the installer, kept by upgrades |
 | `C:\ProgramData\TreeAlarm\VMS\logs\` | the services' own logs (the Logs tab in the web UI reads these) |
 | `C:\ProgramData\TreeAlarm\VMS\host-logs\` | the supervisor's log and every process's console output |
 | `C:\ProgramData\TreeAlarm\VMS\install-logs\` | one log per install or upgrade |
