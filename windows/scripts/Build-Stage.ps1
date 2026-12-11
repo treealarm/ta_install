@@ -192,8 +192,6 @@ Remove-Item (Join-Path $Stage 'keycloak\data\tmp') -Recurse -Force -ErrorAction 
 $config = New-Item -ItemType Directory -Force (Join-Path $Stage 'config')
 Copy-Item (Join-Path $repo '.env') (Join-Path $config 'ta_vms.env')
 Copy-Item (Join-Path $windows 'config\windows.env'), (Join-Path $windows 'config\services.json') $config
-$bacnet = New-Item -ItemType Directory -Force (Join-Path $config 'bacnet')
-Copy-Item (Join-Path $repo 'init_files\bacnet\panels.json') (Join-Path $bacnet 'panels.json') -Force
 # What every role runs has to be in the stage, apps and the rest alike: a missing one would only
 # show on a customer's machine of that role.
 foreach ($infra in (Get-Content (Join-Path $windows 'config\services.json') -Raw | ConvertFrom-Json).infrastructure) {

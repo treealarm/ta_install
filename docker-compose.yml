@@ -443,9 +443,6 @@ services:
       - .env
     environment:
       APP_ID: vmsbacnet
-      BACNET_PANELS_FILE: /config/panels.json
-    volumes:
-      - ./init_files/bacnet/panels.json:/config/panels.json:ro
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -460,7 +457,7 @@ services:
       - "-app-port"
       - "${BACNET_SRV_PORT}"
       - "-app-protocol"
-      - "http"
+      - "grpc"
       - "-dapr-http-port"
       - "3500"
       - "-dapr-grpc-port"
