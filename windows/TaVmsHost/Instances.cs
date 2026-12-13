@@ -407,16 +407,20 @@ internal static class Instances
     }
     output.WriteLine("Restarting the TreeAlarm VMS service to apply the change...");
     var (stopCode, stopText) = Run("sc.exe", "stop TaVmsHost");
+    if (stopCode != 0)
+      throw new InvalidOperationException(
+        $"the instance list was written, but the TreeAlarm VMS service could not be stopped " +
+        $"({stopCode}: {stopText.Trim()}); run this from an elevated console, or start the service by hand");
     var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(60);
     while (!ServiceStopped() && DateTime.UtcNow < deadline) Thread.Sleep(500);
     if (!ServiceStopped())
       throw new InvalidOperationException(
         $"the TreeAlarm VMS service did not stop within 60 s ({stopText.Trim()}); start it by hand to apply the change");
     var (startCode, startText) = Run("sc.exe", "start TaVmsHost");
-    if (stopCode != 0 || startCode != 0)
+    if (startCode != 0)
       throw new InvalidOperationException(
-        $"the instance list was written, but the service did not restart (stop {stopCode}: {stopText.Trim()}; " +
-        $"start {startCode}: {startText.Trim()}); start the TreeAlarm VMS service to apply it");
+        $"the instance list was written, but the service did not start ({startCode}: {startText.Trim()}); " +
+        "start the TreeAlarm VMS service to apply it");
   }
 
   private static bool ServiceRunning() => ServiceState("RUNNING");
