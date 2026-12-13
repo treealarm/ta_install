@@ -78,6 +78,27 @@ EOF
 check "a new instance gets the next free block" test "$(jq -r '.sensor1.app' "$PORTS")" = 5205
 check "the existing instance keeps its block" test "$(jq -r '.bacnet1.app' "$PORTS")" = 5200
 
+have_compose=0
+if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then have_compose=1; fi
+merges_standalone() {
+  (cd "$WORK" && docker compose -f docker-compose.yml -f data/instances/docker-compose.instances.yml \
+    --project-name instances-render-test config >/dev/null 2>&1)
+}
+if ((have_compose)); then
+  check "the standalone files merge into one valid project" merges_standalone
+else
+  echo "skip the merged-config check: docker compose is not installed"
+fi
+
+# With nothing running the file must still be valid: --remove-orphans is what takes the previous
+# instance services away.
+definitions "$WORK/none.json" <<'EOF'
+[{"appId":"bacnet1","integrationId":"bacnet","managedBy":"defined","placementNode":"vms","desiredState":"stopped"}]
+EOF
+(cd "$WORK" && bash scripts/instances.sh render --definitions-file none.json >/dev/null)
+check "with nothing running the file is an empty services mapping" contains "services: {}" "$COMPOSE"
+if ((have_compose)); then check "the empty file merges too" merges_standalone; fi
+
 # A node: host networking, Consul configuration and Sentry token per sidecar.
 mkdir -p "$WORK/data/distributed"
 cat > "$WORK/data/distributed/distributed.env" <<'EOF'
@@ -97,16 +118,11 @@ check "a node names the core's Sentry" contains '-sentry-address' "$COMPOSE"
 check "a node writes the sidecar's Consul configuration" contains "daprHealth:bacnet1" "$WORK/data/distributed/dapr/bacnet1.yaml"
 check "a node's application gets its own Dapr ports" contains 'DAPR_GRPC_PORT: "5202"' "$COMPOSE"
 
-if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-  if (cd "$WORK" && docker compose -f docker-compose.yml -f data/instances/docker-compose.instances.yml \
-    --project-name instances-render-test config >/dev/null 2>&1); then
-    echo "ok   the standalone files merge into one valid project"
-  else
-    echo "FAIL the standalone files merge into one valid project" >&2
-    failures=$((failures + 1))
-  fi
-else
-  echo "skip the merged-config check: docker compose is not installed"
+if ((have_compose)); then
+  check "the node's files merge into one valid project" \
+    env TAVMS_UID=0 TAVMS_GID=0 bash -c "cd '$WORK' && docker compose -f docker-compose.distributed.yml \
+      --env-file .env --env-file data/distributed/distributed.env --profile node \
+      -f data/instances/docker-compose.instances.yml --project-name instances-render-test config >/dev/null 2>&1"
 fi
 
 if ((failures > 0)); then
