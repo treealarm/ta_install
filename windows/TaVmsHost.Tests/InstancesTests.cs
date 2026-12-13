@@ -6,6 +6,26 @@ namespace TaVmsHost.Tests;
 // StackConfig merges it, and the checks that must run before anything is written.
 public sealed class InstancesTests : IDisposable
 {
+  private const string Node = "vms";
+  private const string OtherNode = "vms-hall";
+  private const string Bacnet = "bacnet";
+  private const string Bacnet1 = "bacnet1";
+  private const string Bacnet2 = "bacnet2";
+  private const string SensorIntegration = "test";
+  private const string Sensor1 = "sensor1";
+  private const string WidgetIntegration = "widget";
+  private const string Widget1 = "widget1";
+  private const string SensorExe = @"dotnet\VmsTestSensor\VmsTestSensor.exe";
+  private const string SensorPortEnv = "TEST_SENSOR_PORT";
+  private const string Protocol = "grpc";
+  private const string FirstBlock = "5200";
+  private const string NextBlock = "5205";
+  private const int FirstDaprHttp = 5201;
+
+  private const string Running = "running";
+  private const string Stopped = "stopped";
+  private const string Defined = "defined";
+
   private readonly Installation _install = new();
 
   public InstancesTests() =>
@@ -22,34 +42,36 @@ public sealed class InstancesTests : IDisposable
     return path;
   }
 
-  private static object Instance(string appId, string integration, string state = "running", string node = "vms") =>
-    new { appId, integrationId = integration, managedBy = "defined", placementNode = node, desiredState = state };
+  private static object Instance(string appId, string integration, string state = Running, string node = Node) =>
+    new { appId, integrationId = integration, managedBy = Defined, placementNode = node, desiredState = state };
 
   private Instances.InstanceManifest Applied() =>
     Instances.InstanceManifest.Load(Instances.ManifestPath(_install.Data));
+
+  private StackConfig Configuration() => _install.Load(ignoreInstanceManifest: true);
 
   [Fact]
   public async Task Apply_writes_the_running_instances_and_their_port_block()
   {
     var definitions = Definitions(
-      Instance("bacnet1", "bacnet"),
-      Instance("bacnet2", "bacnet", state: "stopped"));
+      Instance(Bacnet1, Bacnet),
+      Instance(Bacnet2, Bacnet, state: Stopped));
     var output = new StringWriter();
 
-    Assert.Equal(0, await Instances.ApplyAsync(_install.Load(ignoreInstanceManifest: true), definitions, restart: false, output));
+    Assert.Equal(0, await Instances.ApplyAsync(Configuration(), definitions, restart: false, output));
 
     var manifest = Applied();
-    Assert.Equal("vms", manifest.Node);
+    Assert.Equal(Node, manifest.Node);
     var app = Assert.Single(manifest.Apps);
-    Assert.Equal("bacnet1", app.AppId);
+    Assert.Equal(Bacnet1, app.AppId);
     Assert.Equal(@"dotnet\VmsBacnet\VmsBacnet.exe", app.Exe);
-    Assert.Equal("grpc", app.Protocol);
-    Assert.Equal("5200", app.AppPort);
-    Assert.Equal("5200", app.Env!["BACNET_SRV_PORT"]);
-    Assert.Equal(5201, app.DaprHttpPort);
+    Assert.Equal(Protocol, app.Protocol);
+    Assert.Equal(FirstBlock, app.AppPort);
+    Assert.Equal(FirstBlock, app.Env!["BACNET_SRV_PORT"]);
+    Assert.Equal(FirstDaprHttp, app.DaprHttpPort);
 
-    Assert.Contains("bacnet1", output.ToString());
-    Assert.DoesNotContain("bacnet2", output.ToString());
+    Assert.Contains(Bacnet1, output.ToString());
+    Assert.DoesNotContain(Bacnet2, output.ToString());
   }
 
   [Fact]
@@ -57,34 +79,34 @@ public sealed class InstancesTests : IDisposable
   {
     // A second integration, so that two instances can be applied without breaking the one-bacnet
     // rule; its exe need not exist, nothing starts in this test.
-    AddAdapter("test", @"dotnet\VmsTestSensor\VmsTestSensor.exe", "TEST_SENSOR_PORT");
+    AddAdapter(SensorIntegration, SensorExe, SensorPortEnv);
 
     Assert.Equal(0, await Instances.ApplyAsync(
-      _install.Load(ignoreInstanceManifest: true), Definitions(Instance("bacnet1", "bacnet"), Instance("sensor1", "test")),
+      Configuration(), Definitions(Instance(Bacnet1, Bacnet), Instance(Sensor1, SensorIntegration)),
       restart: false, new StringWriter()));
 
     var first = Applied();
-    var bacnet = first.Apps.Single(a => a.AppId == "bacnet1");
-    var sensor = first.Apps.Single(a => a.AppId == "sensor1");
-    Assert.Equal("5200", bacnet.AppPort);
-    Assert.Equal("5205", sensor.AppPort);
+    var bacnet = first.Apps.Single(a => a.AppId == Bacnet1);
+    var sensor = first.Apps.Single(a => a.AppId == Sensor1);
+    Assert.Equal(FirstBlock, bacnet.AppPort);
+    Assert.Equal(NextBlock, sensor.AppPort);
 
     // bacnet1 is no longer placed (or was deleted); its block stays reserved, sensor1 keeps its own.
     Assert.Equal(0, await Instances.ApplyAsync(
-      _install.Load(ignoreInstanceManifest: true), Definitions(Instance("sensor1", "test")), restart: false, new StringWriter()));
+      Configuration(), Definitions(Instance(Sensor1, SensorIntegration)), restart: false, new StringWriter()));
 
     var second = Applied();
-    Assert.Equal("sensor1", Assert.Single(second.Apps).AppId);
-    Assert.Equal("5205", second.Apps[0].AppPort);
-    Assert.Contains("\"bacnet1\"", File.ReadAllText(Instances.PortsPath(_install.Data)));
+    Assert.Equal(Sensor1, Assert.Single(second.Apps).AppId);
+    Assert.Equal(NextBlock, second.Apps[0].AppPort);
+    Assert.Contains($"\"{Bacnet1}\"", File.ReadAllText(Instances.PortsPath(_install.Data)));
   }
 
   [Fact]
   public async Task Every_port_of_the_merged_manifest_stays_unique_and_below_the_dynamic_ranges()
   {
-    AddAdapter("test", @"dotnet\VmsTestSensor\VmsTestSensor.exe", "TEST_SENSOR_PORT");
+    AddAdapter(SensorIntegration, SensorExe, SensorPortEnv);
     await Instances.ApplyAsync(
-      _install.Load(ignoreInstanceManifest: true), Definitions(Instance("bacnet1", "bacnet"), Instance("sensor1", "test")),
+      Configuration(), Definitions(Instance(Bacnet1, Bacnet), Instance(Sensor1, SensorIntegration)),
       restart: false, new StringWriter());
 
     var config = _install.Load();
@@ -101,13 +123,13 @@ public sealed class InstancesTests : IDisposable
   [Fact]
   public async Task A_second_bacnet_on_one_machine_is_refused_and_nothing_is_written()
   {
-    var definitions = Definitions(Instance("bacnet1", "bacnet"), Instance("bacnet2", "bacnet"));
+    var definitions = Definitions(Instance(Bacnet1, Bacnet), Instance(Bacnet2, Bacnet));
 
     var error = await Assert.ThrowsAsync<InvalidOperationException>(
-      () => Instances.ApplyAsync(_install.Load(ignoreInstanceManifest: true), definitions, restart: false, new StringWriter()));
+      () => Instances.ApplyAsync(Configuration(), definitions, restart: false, new StringWriter()));
 
-    Assert.Contains("bacnet1", error.Message);
-    Assert.Contains("bacnet2", error.Message);
+    Assert.Contains(Bacnet1, error.Message);
+    Assert.Contains(Bacnet2, error.Message);
     Assert.False(File.Exists(Instances.ManifestPath(_install.Data)));
   }
 
@@ -115,10 +137,10 @@ public sealed class InstancesTests : IDisposable
   public async Task An_integration_without_an_adapter_is_refused_by_name()
   {
     var error = await Assert.ThrowsAsync<InvalidOperationException>(
-      () => Instances.ApplyAsync(_install.Load(ignoreInstanceManifest: true), Definitions(Instance("widget1", "widget")),
+      () => Instances.ApplyAsync(Configuration(), Definitions(Instance(Widget1, WidgetIntegration)),
         restart: false, new StringWriter()));
 
-    Assert.Contains("widget", error.Message);
+    Assert.Contains(WidgetIntegration, error.Message);
     Assert.Contains("adapters.json", error.Message);
   }
 
@@ -126,12 +148,12 @@ public sealed class InstancesTests : IDisposable
   public void An_instance_manifest_written_for_another_machine_refuses_to_load()
   {
     Directory.CreateDirectory(Instances.DirOf(_install.Data));
-    File.WriteAllText(Instances.ManifestPath(_install.Data), """
-      { "node": "vms-hall", "apps": [] }
+    File.WriteAllText(Instances.ManifestPath(_install.Data), $$"""
+      { "node": "{{OtherNode}}", "apps": [] }
       """);
 
     var error = Assert.Throws<InvalidOperationException>(() => _install.Load());
-    Assert.Contains("vms-hall", error.Message);
+    Assert.Contains(OtherNode, error.Message);
 
     // `instances apply` itself loads the configuration with the file ignored: it is here to
     // replace exactly this file.
@@ -147,7 +169,7 @@ public sealed class InstancesTests : IDisposable
     {
       ["image"] = $"treealarm/{integration}:latest",
       ["exe"] = exe,
-      ["protocol"] = "grpc",
+      ["protocol"] = Protocol,
       ["portEnv"] = portEnv,
     };
     File.WriteAllText(path, JsonSerializer.Serialize(adapters));
