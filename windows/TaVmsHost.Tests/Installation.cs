@@ -16,9 +16,12 @@ internal sealed class Installation : IDisposable
     Data = Directory.CreateTempSubdirectory("tavms-data").FullName;
 
     Directory.CreateDirectory(Path.Combine(Home, "config"));
+    Directory.CreateDirectory(Path.Combine(Home, "config", "instances"));
     File.Copy(Path.Combine(repo, ".env"), Path.Combine(Home, "config", "ta_vms.env"));
     File.Copy(Path.Combine(repo, "windows", "config", "windows.env"), Path.Combine(Home, "config", "windows.env"));
     File.Copy(Path.Combine(repo, "windows", "config", "services.json"), Path.Combine(Home, "config", "services.json"));
+    File.Copy(Path.Combine(repo, "init_files", "instances", "adapters.json"),
+      Path.Combine(Home, "config", "instances", "adapters.json"));
 
     Directory.CreateDirectory(Path.Combine(Data, "config"));
     File.WriteAllLines(SiteEnv,
@@ -36,7 +39,8 @@ internal sealed class Installation : IDisposable
 
   public string SiteEnv => StackConfig.SiteEnvPath(Data);
 
-  public StackConfig Load() => StackConfig.Load(Home, Data);
+  public StackConfig Load(bool ignoreInstanceManifest = false) =>
+    StackConfig.Load(Home, Data, ignoreInstanceManifest);
 
   public void AppendSite(params string[] lines) => File.AppendAllLines(SiteEnv, lines);
 

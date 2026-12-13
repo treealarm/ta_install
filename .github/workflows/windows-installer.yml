@@ -23,6 +23,7 @@ on:
       - windows/**
       - .env
       - init_files/config/mediamtx.yml
+      - init_files/instances/**
       - .github/workflows/windows-installer.yml
   # Sent by ta_vms's windows workflow once it has replaced the asset above.
   repository_dispatch:

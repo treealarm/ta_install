@@ -56,7 +56,9 @@ internal sealed class StackConfig
     SiteEnvPath(data),
   ];
 
-  public static StackConfig Load(string home, string data)
+  // ignoreInstanceManifest is for `instances apply` itself: the file may be the one it was asked
+  // to replace, written for another node, and refusing to load it would make the repair impossible.
+  public static StackConfig Load(string home, string data, bool ignoreInstanceManifest = false)
   {
     var builtIns = new Dictionary<string, string>
     {
@@ -87,6 +89,20 @@ internal sealed class StackConfig
     if (role == Role.Core) env["TAVMS_DISTRIBUTED_DIR"] = DistributedDirOf(data);
 
     var services = Manifest.Load(ManifestPath(home));
+    // Administrator-defined integration instances placed on this machine (Instances.cs). They are
+    // the machine's own, not part of the shipped manifest: services.json stays what every
+    // installation of this version runs, and this file is what `instances apply` last wrote.
+    var instancesPath = Instances.ManifestPath(data);
+    if (!ignoreInstanceManifest && File.Exists(instancesPath))
+    {
+      var instances = Instances.InstanceManifest.Load(instancesPath);
+      var node = role == Role.Node ? "vms" + env["TAVMS_NODE_SUFFIX"] : "vms";
+      if (!string.Equals(instances.Node, node, StringComparison.Ordinal))
+        throw new InvalidOperationException(
+          $"{instancesPath} was written for deployment node '{instances.Node}', but this machine is '{node}': " +
+          "run 'TaVmsHost instances apply'");
+      services = services with { Apps = [.. services.Apps, .. instances.Apps] };
+    }
     var config = new StackConfig
     {
       Home = home,
