@@ -378,10 +378,29 @@ compose_command() {
   compose+=(-f "$COMPOSE_FILE")
 }
 
+# The app ids the installation's own base files already use, with a node's name expanded. An
+# instance may not take one: two sidecars with the same app id would resolve to each other.
+reserved_app_ids() {
+  local node_name suffix
+  node_name=$(env_value TAVMS_NODE_NAME)
+  {
+    grep -h -A1 '^      - "-app-id"$' docker-compose.yml |
+      sed -n 's/^      - "\([a-z][a-z0-9._-]*\)"$/\1/p'
+    grep -h -oE '"-app-id", *"[a-z][a-z0-9._-]*"' docker-compose.distributed.yml |
+      sed -n 's/.*"\([a-z][a-z0-9._-]*\)"$/\1/p'
+    sed -n 's/^ *APP_ID: *\([a-z][a-z0-9._-]*\).*/\1/p' docker-compose.yml
+    if [[ -n $node_name ]]; then
+      suffix="-$node_name"
+      grep -h -oE '"-app-id", *"[a-z][a-z0-9._-]*-\$\{TAVMS_NODE_NAME\}"' docker-compose.distributed.yml |
+        sed -n 's/.*"\([a-z][a-z0-9._-]*\)-\${TAVMS_NODE_NAME}"/\1/p' | sed "s/\$/$suffix/"
+    fi
+  } | sort -u
+}
+
 # Reads, validates and renders everything; nothing outside data/instances and data/distributed is
 # written, and no process is touched.
 prepare() {
-  local definitions_file=$1 all running bacnet_count bacnet_apps app integration
+  local definitions_file=$1 all running bacnet_count bacnet_apps app integration reserved
   local -a apps
   if [[ -z $definitions_file ]]; then api_token; fi
   all=$(definitions_json "$definitions_file")
@@ -394,6 +413,14 @@ prepare() {
   fi
   running=$(jq -c --arg node "$deployment_node" \
     '[.[] | select(.desiredState == "running")] | sort_by(.appId)' <<<"$all")
+  # An app id that shadows one of the installation's services would make two sidecars answer to
+  # the same name; refuse it before anything is written.
+  reserved=$(reserved_app_ids)
+  while IFS= read -r app; do
+    if grep -qx -- "$app" <<<"$reserved"; then
+      die "app id '$app' is one of this installation's own services; choose another"
+    fi
+  done < <(jq -r '.[].appId' <<<"$running")
   # Every adapter must exist before any port is assigned or any file written.
   while IFS=$'\t' read -r app integration; do
     adapter_of "$integration" > /dev/null

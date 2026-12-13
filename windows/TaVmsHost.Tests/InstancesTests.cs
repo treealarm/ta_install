@@ -15,6 +15,7 @@ public sealed class InstancesTests : IDisposable
   private const string Sensor1 = "sensor1";
   private const string WidgetIntegration = "widget";
   private const string Widget1 = "widget1";
+  private const string ServiceAppId = "vmsfs";
   private const string SensorExe = @"dotnet\VmsTestSensor\VmsTestSensor.exe";
   private const string SensorPortEnv = "TEST_SENSOR_PORT";
   private const string Protocol = "grpc";
@@ -142,6 +143,17 @@ public sealed class InstancesTests : IDisposable
 
     Assert.Contains(WidgetIntegration, error.Message);
     Assert.Contains("adapters.json", error.Message);
+  }
+
+  [Fact]
+  public async Task An_app_id_of_an_installation_service_is_refused()
+  {
+    var error = await Assert.ThrowsAsync<InvalidOperationException>(
+      () => Instances.ApplyAsync(Configuration(), Definitions(Instance(ServiceAppId, Bacnet)),
+        restart: false, new StringWriter()));
+
+    Assert.Contains(ServiceAppId, error.Message);
+    Assert.False(File.Exists(Instances.ManifestPath(_install.Data)));
   }
 
   [Fact]

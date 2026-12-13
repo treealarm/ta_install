@@ -65,6 +65,13 @@ EOF
 check "two bacnet instances on one machine are refused" when_refused "$WORK/two-bacnet.json"
 check "the refusal names both app ids" contains "bacnet1, bacnet2" "$WORK/error.txt"
 
+# An instance may not take the app id of a service the installation already runs.
+definitions "$WORK/reserved.json" <<'EOF'
+[{"appId":"vmsfs","integrationId":"bacnet","managedBy":"defined","placementNode":"vms","desiredState":"running"}]
+EOF
+check "an installation service's app id is refused" when_refused "$WORK/reserved.json"
+check "the refusal names it" contains "vmsfs" "$WORK/error.txt"
+
 # A second integration, so a new block can be allocated; the image need not exist for a render.
 jq '. + {"test": {"image": "treealarm/vmstestsensor:latest", "exe": "dotnet\\VmsTestSensor\\VmsTestSensor.exe", "protocol": "grpc", "portEnv": "TEST_SENSOR_PORT"}}' \
   "$WORK/init_files/instances/adapters.json" > "$WORK/adapters.tmp" && mv "$WORK/adapters.tmp" "$WORK/init_files/instances/adapters.json"
