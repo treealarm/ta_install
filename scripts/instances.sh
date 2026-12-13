@@ -61,6 +61,10 @@ if [[ -f "$DIST/distributed.env" ]]; then
   role=$(sed -n 's/^TAVMS_ROLE=//p' "$DIST/distributed.env" | tail -n1)
   node_name=$(sed -n 's/^TAVMS_NODE_NAME=//p' "$DIST/distributed.env" | tail -n1)
 fi
+case $role in
+  standalone | core | node) ;;
+  *) die "$DIST/distributed.env: TAVMS_ROLE='$role' is not standalone, core or node" ;;
+esac
 if [[ $role == node ]]; then
   [[ -n $node_name ]] || die "TAVMS_ROLE=node, but $DIST/distributed.env names no TAVMS_NODE_NAME"
   deployment_node="vms-$node_name"
@@ -69,11 +73,16 @@ else
 fi
 
 web_url="http://127.0.0.1:$(env_value WEB_VMS_PORT)"
-if [[ -f "$DIST/distributed.env" ]]; then
-  keycloak_url=$(env_value KEYCLOAK_URL)
-else
-  # .env names Keycloak by its compose name; from the host it is the published loopback port.
-  keycloak_url="http://127.0.0.1:$(env_value KEYCLOAK_PORT)"
+keycloak_url="http://127.0.0.1:$(env_value KEYCLOAK_PORT)"
+if [[ $role != standalone ]]; then
+  # distributed.env names the core's Keycloak by its address; on a node that is the only reachable
+  # one, and on the core it is the same machine. A file from before it named it falls back to the
+  # core's address rather than .env's compose-internal name.
+  core_keycloak=$(env_value KEYCLOAK_URL)
+  if [[ -z $core_keycloak || $core_keycloak == *"://keycloak:"* ]]; then
+    core_keycloak="http://$(env_value CORE_ADDRESS):$(env_value KEYCLOAK_PORT)"
+  fi
+  keycloak_url=$core_keycloak
 fi
 
 token=""
