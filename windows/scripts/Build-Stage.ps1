@@ -87,6 +87,11 @@ Remove-Item (Join-Path $Stage 'ta_vms-tmp') -Recurse -Force
 foreach ($app in (Get-Content (Join-Path $windows 'config\services.json') -Raw | ConvertFrom-Json).apps) {
   if (-not (Test-Path (Join-Path $Stage $app.exe))) { throw "services.json names $($app.exe), which the ta_vms build does not contain" }
 }
+# Every adapter an instance definition may be placed on must be shippable, or placement on a
+# Windows node would exist in the web and nowhere to run.
+foreach ($adapter in (Get-Content (Join-Path $repo 'init_files\instances\adapters.json') -Raw | ConvertFrom-Json).PSObject.Properties) {
+  if (-not (Test-Path (Join-Path $Stage $adapter.Value.exe))) { throw "adapters.json names $($adapter.Name) -> $($adapter.Value.exe), which the ta_vms build does not contain" }
+}
 
 # User administration.
 Expand-Into $MtAdminZip (Join-Path $Stage 'mt_admin') 'mt_admin'
@@ -192,6 +197,10 @@ Remove-Item (Join-Path $Stage 'keycloak\data\tmp') -Recurse -Force -ErrorAction 
 $config = New-Item -ItemType Directory -Force (Join-Path $Stage 'config')
 Copy-Item (Join-Path $repo '.env') (Join-Path $config 'ta_vms.env')
 Copy-Item (Join-Path $windows 'config\windows.env'), (Join-Path $windows 'config\services.json') $config
+# Which image and exe an integration runs as, for `TaVmsHost instances apply` (the same file
+# scripts/instances.sh reads on Linux).
+New-Item -ItemType Directory -Force (Join-Path $config 'instances') | Out-Null
+Copy-Item (Join-Path $repo 'init_files\instances\adapters.json') (Join-Path $config 'instances\adapters.json')
 # What every role runs has to be in the stage, apps and the rest alike: a missing one would only
 # show on a customer's machine of that role.
 foreach ($infra in (Get-Content (Join-Path $windows 'config\services.json') -Raw | ConvertFrom-Json).infrastructure) {

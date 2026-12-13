@@ -24,6 +24,44 @@ docker compose --env-file .env up -d
 Postgres, RabbitMQ, MediaMTX, Dapr sidecars, all `vms*`/`web_vms` services and the analytics worker
 come up together. The first start takes longer while images are pulled.
 
+## Integration instances
+
+Administration → Integrations defines an **instance** of an integration (`bacnet1`, say) and places
+it on a deployment node. A definition is not a process: applying it is a separate, deliberate step
+on the machine it is placed on (standalone and core are `vms`, a node is `vms-<name>`):
+
+```sh
+scripts/instances.sh apply      # or: scripts/distributed.sh instances apply
+scripts/instances.sh status
+```
+
+`apply` reads the running definitions placed on this machine from the local web, with an
+administrator's token (`TAVMS_INSTANCES_USER` / `TAVMS_INSTANCES_PASSWORD`, or asked for on the
+terminal; a standalone installation without Keycloak needs none). It renders
+`data/instances/docker-compose.instances.yml` — an adapter service and its daprd per instance — and
+runs it merged with the installation's compose file in one project with `--remove-orphans`, so a
+definition that was stopped or moved away is removed. `desired_state=stopped` keeps the definition
+but stops the process.
+
+- **Ports** are fixed per app id in `data/instances/ports.json`: a block of five from 5200 up (app,
+  Dapr HTTP, Dapr gRPC, internal gRPC, metrics), below the Linux ephemeral and Windows dynamic
+  ranges. A later `apply` keeps them; a removed instance leaves its block reserved.
+- **Adapters** are named in `init_files/instances/adapters.json` (image, exe, protocol, the variable
+  carrying the app port). An integration without an entry cannot be applied.
+- **One `bacnet` instance per machine**: the adapter holds one local BACnet/IP context and a fixed
+  UDP port. `apply` refuses a second running definition on one node, naming both app ids, before it
+  changes anything. Note that the fixed `vmsbacnet` service this compose file runs is a separate
+  process with the same context; a defined BACnet instance on a standalone installation or core
+  would conflict with it (see `ta_vms` `docs/future_plans/36-...`).
+- **Configuration changes take effect at the next `apply`**: an adapter reads its instance
+  configuration at startup. There is no live reload.
+
+In a deployment over several machines, `apply` also writes the instance sidecars' Consul
+configuration and asks the core for their Sentry tokens (`IssueAppToken` in VmsCfg, through the
+local web) before anything runs. A refusal at any check leaves the processes as they were. Run it
+as the same user that set the deployment up: the containers run as that user's uid, and the tokens
+and configurations under `data/distributed/` must stay readable by it.
+
 ## What you get
 
 - Web UI: `http://localhost:5134` (`WEB_VMS_PORT` in `.env`)

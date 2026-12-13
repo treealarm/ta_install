@@ -154,6 +154,41 @@ reverse order. From an elevated console:
 "C:\Program Files\TreeAlarm VMS\host\TaVmsHost.exe" check-db
 ```
 
+## Integration instances
+
+Administration → Integrations defines an instance of an integration and places it on a deployment
+node (standalone and core are `vms`, a node is `vms-<name>`). Applying it is a deliberate step on
+the machine it is placed on, from an elevated console:
+
+```
+"C:\Program Files\TreeAlarm VMS\host\TaVmsHost.exe" instances apply
+```
+
+It reads the running definitions placed on this machine from the local web, with an
+administrator's token (`TAVMS_INSTANCES_USER` / `TAVMS_INSTANCES_PASSWORD`, or asked for; a
+standalone installation without login needs none), and writes
+`%ProgramData%\TreeAlarm\VMS\instances\services.instances.json` — app id, exe, ports and
+environment — which `TaVmsHost run` merges with `config\services.json` at every start.
+`instances apply --no-restart` only writes. **In this version the service is restarted afterwards**:
+adding and removing processes in a running supervisor is left for later, and the restart takes the
+whole stack down for a few seconds.
+
+- **Adapters** are named in `config\instances\adapters.json` (image, exe, protocol, the variable
+  carrying the app port); the installer refuses to build a stage whose adapter exe it does not
+  contain. An integration without an entry cannot be applied.
+- **Ports** are fixed per app id in `instances\ports.json`: a block of five from 5200 up, below the
+  Windows dynamic range (49152+) and the Linux ephemeral range. A later apply keeps them.
+- **One `bacnet` instance per machine**: the adapter holds one local BACnet/IP context and a fixed
+  UDP port 47809, and on Windows processes share the host's network, so the conflict is real. `apply`
+  refuses a second running definition on one node and names both app ids, before changing anything.
+  The fixed `vmsbacnet` service this installation already runs holds the same context on a
+  standalone installation or core (see `ta_vms` `docs/future_plans/36-...`).
+- **A node or a core** also gets the instance sidecars' Consul configuration and a Sentry token per
+  app id, signed by the core's key on request through the local web; both are written before
+  anything runs, so a refusal leaves the processes as they were.
+- **A configuration change takes effect at the next `instances apply`** (and the restart): an
+  adapter reads its instance configuration at startup.
+
 ## Where things are
 
 | Path | What |
