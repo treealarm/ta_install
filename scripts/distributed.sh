@@ -7,6 +7,9 @@
 #     scripts/distributed.sh core <this machine's address>
 #     scripts/distributed.sh up | down | ps | logs ...    (compose with the right files)
 #     scripts/distributed.sh fingerprint                  (of the core's TLS certificate authority)
+#   scripts/distributed.sh instances apply | status | render
+#                                     (the administrator-defined instances placed on this machine;
+#                                      see scripts/instances.sh)
 #   On a node, asking the core's web for its package (VmsCfg keeps the deployment's nodes):
 #     scripts/distributed.sh join --core <core address[:web port]> --name <node> <this machine's address> [--no-mediamtx]
 #     scripts/distributed.sh up
@@ -402,6 +405,12 @@ case "${1:-}" in
   fingerprint)
     [[ -f "$DIST/tls/ca.crt" ]] || die "no $DIST/tls/ca.crt: on a core, 'distributed.sh up' makes it"
     tls_fingerprint ;;
+  instances)
+    # Administrator-defined integration instances on this machine: the same script the standalone
+    # installation runs, which reads data/distributed/distributed.env for the role and placement.
+    shift
+    exec "$(dirname "$0")/instances.sh" "$@"
+    ;;
   up|down|ps|logs|pull|restart|stop|start|config|exec)
     [[ -f "$DIST/distributed.env" ]] || die "run 'distributed.sh core' or 'distributed.sh join' first"
     if [[ $1 == up ]] && grep -qx 'TAVMS_ROLE=core' "$DIST/distributed.env"; then ensure_core_tls; fi

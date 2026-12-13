@@ -1,0 +1,445 @@
+#!/usr/bin/env bash
+# Applies the administrator-defined integration instances placed on this machine.
+#
+# An instance is a definition in the web's Integrations page (managed_by = defined) plus a
+# placement row naming a deployment node. This script reads the definitions whose placement names
+# this machine and makes the local deployment match them: an adapter container and its Dapr sidecar
+# per running instance, in a generated compose file beside the installation's own.
+#
+#   scripts/instances.sh apply      read, validate, render, then `docker compose up -d`
+#   scripts/instances.sh status     what is applied on this machine and what the containers say
+#   scripts/instances.sh render     only read and render; no tokens, no docker (for a dry run)
+#
+# The definition is read from the local web (http://127.0.0.1:WEB_VMS_PORT), with an
+# administrator's token from Keycloak: TAVMS_INSTANCES_USER and TAVMS_INSTANCES_PASSWORD, or asked
+# for on the terminal. VmsCfg stays the only writer; this script never touches the database.
+#
+# Placement: a standalone installation or a core is deployment node "vms"; a node is
+# "vms-<name>". A definition with no placement row is applied on no machine.
+#
+# Ports: each instance gets a block of five (app, Dapr HTTP, Dapr gRPC, internal gRPC, metrics),
+# allocated from 5200 up and kept in data/instances/ports.json, so that a later apply does not move
+# them. The block stays below both the Windows dynamic range (49152+) and the Linux ephemeral range
+# (32768+).
+#
+# Every check runs before anything changes: the adapter registry, the bacnet one-per-machine rule,
+# and (in a deployment over several machines) the Sentry tokens. A refusal leaves the processes as
+# they were.
+#
+# scripts/distributed.sh instances apply|status is the same command from the distributed side; this
+# script recognises data/distributed/distributed.env on its own.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+DIST=data/distributed
+INST=data/instances
+ADAPTERS=init_files/instances/adapters.json
+COMPOSE_FILE=$INST/docker-compose.instances.yml
+PORTS_FILE=$INST/ports.json
+
+# One block per instance: app port, Dapr HTTP, Dapr gRPC, internal gRPC, metrics. 5200 is above
+# every fixed port of .env (5134-5152) and below every range Docker or Windows hands out.
+PORTS_START=${INSTANCES_PORTS_START:-5200}
+PORTS_LIMIT=32768
+PORT_BLOCK=5
+
+COMPOSE_PROJECT=${COMPOSE_PROJECT_NAME:-$(basename "$PWD")}
+
+die() { echo "error: $*" >&2; exit 1; }
+
+# A value of this machine's environment, as distributed.sh reads them: .env first, the core's
+# values on top. Quotes are stripped; no generated value uses single quotes.
+env_value() {
+  { cat .env; if [[ -f "$DIST/distributed.env" ]]; then cat "$DIST/distributed.env"; fi; } |
+    sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" | tail -n1 | tr -d '"'
+}
+
+# What this machine is called in a placement row, and which compose file describes it.
+role=standalone
+node_name=""
+if [[ -f "$DIST/distributed.env" ]]; then
+  role=$(sed -n 's/^TAVMS_ROLE=//p' "$DIST/distributed.env" | tail -n1)
+  node_name=$(sed -n 's/^TAVMS_NODE_NAME=//p' "$DIST/distributed.env" | tail -n1)
+fi
+if [[ $role == node ]]; then
+  [[ -n $node_name ]] || die "TAVMS_ROLE=node, but $DIST/distributed.env names no TAVMS_NODE_NAME"
+  deployment_node="vms-$node_name"
+else
+  deployment_node=vms
+fi
+
+web_url="http://127.0.0.1:$(env_value WEB_VMS_PORT)"
+if [[ -f "$DIST/distributed.env" ]]; then
+  keycloak_url=$(env_value KEYCLOAK_URL)
+else
+  # .env names Keycloak by its compose name; from the host it is the published loopback port.
+  keycloak_url="http://127.0.0.1:$(env_value KEYCLOAK_PORT)"
+fi
+
+token=""
+
+# An administrator's token, for the web's admin API. A deployment without Keycloak needs none: its
+# admin actions are open, and the Authorization header would only be empty noise.
+api_token() {
+  [[ -n $keycloak_url ]] || return 0
+  local user=${TAVMS_INSTANCES_USER:-${TAVMS_JOIN_USER:-}}
+  local pass=${TAVMS_INSTANCES_PASSWORD:-${TAVMS_JOIN_PASSWORD:-}}
+  if [[ -z $user ]]; then
+    [[ -t 0 ]] || die "set TAVMS_INSTANCES_USER and TAVMS_INSTANCES_PASSWORD to an administrator's"
+    read -rp "Administrator: " user
+    read -rsp "Password: " pass; echo
+  fi
+  local answer
+  answer=$(curl -fsS --max-time 15 -X POST \
+    "$keycloak_url/realms/$(env_value KEYCLOAK_REALM_NAME)/protocol/openid-connect/token" \
+    --data-urlencode grant_type=password \
+    --data-urlencode client_id="$(env_value KEYCLOAK_CLIENT_ID)" \
+    --data-urlencode username="$user" --data-urlencode password="$pass") ||
+    die "Keycloak at $keycloak_url did not issue a token: check the administrator's user name and password"
+  token=$(jq -r '.access_token // empty' <<<"$answer")
+  [[ -n $token ]] || die "Keycloak answered without an access token"
+}
+
+# One request to the web, its body on stdout. A non-2xx answer is a refusal, in the web's words.
+api() {
+  local method=$1 path=$2 body=${3:-} out status error
+  local args=(-sS --max-time 60 -X "$method")
+  [[ -n $token ]] && args+=(-H "Authorization: Bearer $token")
+  [[ -n $body ]] && args+=(-H 'Content-Type: application/json' --data-binary "$body")
+  out=$(mktemp)
+  status=$(curl "${args[@]}" -o "$out" -w '%{http_code}' "$web_url$path") || {
+    rm -f "$out"
+    die "no TreeAlarm VMS web answers at $web_url"
+  }
+  if [[ $status != 2* ]]; then
+    error=$(jq -r '.error // .' "$out" 2>/dev/null || cat "$out")
+    rm -f "$out"
+    die "$method $path: HTTP $status: $error"
+  fi
+  cat "$out"
+  rm -f "$out"
+}
+
+# The definitions placed on this machine, as one JSON array of
+# {integrationId, appId, desiredState}. --definitions-file replaces the web call, for a dry run
+# and for the render tests; the file has that array's shape.
+definitions_json() {
+  local file=$1 integrations body add integration definitions='[]'
+  if [[ -n $file ]]; then
+    [[ -f $file ]] || die "no definitions file at $file"
+    jq -c --arg n "$deployment_node" \
+      '[.[] | select(.managedBy == "defined" and .placementNode == $n)]' "$file"
+    return
+  fi
+  integrations=$(api GET /api/integrations)
+  while IFS= read -r integration; do
+    body=$(api GET "/api/integrations/$integration/instances")
+    add=$(jq -c --arg i "$integration" --arg n "$deployment_node" \
+      '[.[] | select(.managedBy == "defined" and .placementNode == $n)
+            | {integrationId: $i, appId: .appId, desiredState: .desiredState}]' <<<"$body")
+    definitions=$(jq -cn --argjson a "$definitions" --argjson b "$add" '$a + $b')
+  done < <(jq -r '.[] | select(.builtin != true) | .id' <<<"$integrations")
+  printf '%s\n' "$definitions"
+}
+
+# The adapter of one integration, as a JSON object from the registry, or a refusal naming the
+# registry: an integration with no adapter cannot be applied on any machine of this kind.
+adapter_of() {
+  local integration=$1 adapter
+  adapter=$(jq -c --arg id "$integration" '.[$id] // empty' "$ADAPTERS")
+  [[ -n $adapter ]] || die "integration '$integration' has no adapter in $ADAPTERS: add its image, exe, protocol and portEnv before defining an instance of it"
+  echo "$adapter"
+}
+
+# Deterministic per-instance ports: an app id keeps the block it was first given, and a new one
+# takes the first free block. The file is rewritten only after every block is assigned.
+allocate_ports() {
+  local apps=("$@") json next=$PORTS_START app entry block i p
+  mkdir -p "$INST"
+  json=$([[ -f $PORTS_FILE ]] && cat "$PORTS_FILE" || echo '{}')
+  for app in "${apps[@]}"; do
+    [[ $(jq -r --arg a "$app" 'has($a)' <<<"$json") == true ]] && continue
+    while :; do
+      block=ok
+      for ((i = 0; i < PORT_BLOCK; i++)); do
+        p=$((next + i))
+        if [[ $(jq -r --argjson p "$p" '[to_entries[] | .value[]] | any(. == $p)' <<<"$json") == true ]]; then
+          block=no
+          break
+        fi
+      done
+      [[ $block == ok ]] && break
+      next=$((next + PORT_BLOCK))
+      ((next + PORT_BLOCK <= PORTS_LIMIT)) ||
+        die "no free port block of $PORT_BLOCK below $PORTS_LIMIT: remove old entries from $PORTS_FILE"
+    done
+    json=$(jq -c --arg a "$app" --argjson s "$next" \
+      '.[$a] = {app: $s, daprHttp: ($s + 1), daprGrpc: ($s + 2), daprInternal: ($s + 3), metrics: ($s + 4)}' <<<"$json")
+    next=$((next + PORT_BLOCK))
+  done
+  printf '%s\n' "$json" | jq . > "$PORTS_FILE.tmp"
+  mv "$PORTS_FILE.tmp" "$PORTS_FILE"
+}
+
+port() { jq -r --arg a "$1" --arg k "$2" '.[$a][$k]' "$PORTS_FILE"; }
+
+# The Consul-backed sidecar configuration of a deployment over several machines, as
+# distributed.sh writes it for the installation's own services: the sidecar registers itself and
+# its health check is the one Consul calls.
+write_sidecar_config() {
+  local app=$1 http_port=$2
+  mkdir -p "$DIST/dapr"
+  cat > "$DIST/dapr/$app.yaml" <<EOF
+apiVersion: dapr.io/v1alpha1
+kind: Configuration
+metadata:
+  name: $app
+spec:
+  nameResolution:
+    component: "consul"
+    configuration:
+      client:
+        address: "127.0.0.1:8500"
+      selfRegister: true
+      selfDeregister: true
+      useCache: true
+      checks:
+        - name: "Dapr Health Status"
+          checkID: "daprHealth:$app"
+          interval: "5s"
+          http: "http://127.0.0.1:$http_port/v1.0/healthz"
+EOF
+}
+
+# The Sentry token for an app id's sidecar. Tokens do not expire, so one already written is
+# reused; the core signs a new one through its web when this machine has none.
+ensure_token() {
+  local app=$1 file="$DIST/tokens/$app.token"
+  [[ -s $file ]] && return 0
+  mkdir -p "$DIST/tokens"
+  local answer
+  answer=$(api POST /api/deployment/app-token "{\"appId\":\"$app\"}")
+  jq -r '.token // empty' <<<"$answer" > "$file.tmp"
+  [[ -s $file.tmp ]] || { rm -f "$file.tmp"; die "the web returned no Sentry token for '$app'"; }
+  chmod 600 "$file.tmp"
+  mv "$file.tmp" "$file"
+}
+
+LOG_OPTIONS='driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"'
+
+# The generated compose file: one adapter service and one sidecar per running instance. It only
+# adds services; the installation's own file stays the base, and both form one project so that
+# --remove-orphans takes away exactly the instances that are no longer applied.
+render_compose() {
+  local definitions=$1 app integration desired adapter image protocol portEnv
+  local app_port dapr_http dapr_grpc dapr_internal metrics
+  mkdir -p "$INST"
+  {
+    echo "# Generated by scripts/instances.sh apply: administrator-defined integration instances"
+    echo "# placed on this machine ($deployment_node). Do not edit; change the definition in the web."
+    echo "services:"
+    while IFS=$'\t' read -r app integration; do
+      adapter=$(adapter_of "$integration")
+      image=$(jq -r .image <<<"$adapter")
+      protocol=$(jq -r .protocol <<<"$adapter")
+      portEnv=$(jq -r .portEnv <<<"$adapter")
+      app_port=$(port "$app" app)
+      dapr_http=$(port "$app" daprHttp)
+      dapr_grpc=$(port "$app" daprGrpc)
+      dapr_internal=$(port "$app" daprInternal)
+      metrics=$(port "$app" metrics)
+
+      echo "  vmsinst-$app:"
+      echo "    image: \"$image\""
+      echo "    logging:"
+      echo "      $LOG_OPTIONS"
+      if [[ $role == standalone ]]; then
+        echo "    env_file:"
+        echo "      - .env"
+      else
+        echo "    network_mode: host"
+        echo "    env_file:"
+        echo "      - .env"
+        echo "      - $DIST/distributed.env"
+        echo "    volumes:"
+        echo "      - ./data:/data"
+      fi
+      echo "    environment:"
+      echo "      APP_ID: \"$app\""
+      echo "      $portEnv: \"$app_port\""
+      echo "      DAPR_HTTP_PORT: \"$dapr_http\""
+      echo "      DAPR_GRPC_PORT: \"$dapr_grpc\""
+      if [[ $role == standalone ]]; then
+        echo "    depends_on:"
+        echo "      - rabbitmq"
+      fi
+      echo "  vmsinst-$app-dapr:"
+      echo "    image: \"daprio/daprd:latest\""
+      echo "    logging:"
+      echo "      $LOG_OPTIONS"
+      if [[ $role == standalone ]]; then
+        echo "    command:"
+        echo "      - \"./daprd\""
+        echo "      - \"-app-id\""
+        echo "      - \"$app\""
+        echo "      - \"-app-port\""
+        echo "      - \"$app_port\""
+        echo "      - \"-app-protocol\""
+        echo "      - \"$protocol\""
+        echo "      - \"-dapr-http-port\""
+        echo "      - \"$dapr_http\""
+        echo "      - \"-dapr-grpc-port\""
+        echo "      - \"$dapr_grpc\""
+        echo "      - \"-dapr-internal-grpc-port\""
+        echo "      - \"$dapr_internal\""
+        echo "      - \"-metrics-port\""
+        echo "      - \"$metrics\""
+        echo "      - \"-dapr-listen-addresses\""
+        echo "      - \"127.0.0.1\""
+        echo "      - \"-components-path\""
+        echo "      - \"/components\""
+        echo "    volumes:"
+        echo "      - ./init_files/dapr_components:/components"
+        echo "    network_mode: \"service:vmsinst-$app\""
+      else
+        echo "    network_mode: host"
+        echo "    user: \"\${TAVMS_UID}:\${TAVMS_GID}\""
+        echo "    volumes:"
+        echo "      - ./data/distributed:/dist:ro"
+        echo "    environment:"
+        echo "      DAPR_HOST_IP: \"\${DAPR_HOST_IP}\""
+        echo "      DAPR_TRUST_ANCHORS: \"\${DAPR_TRUST_ANCHORS}\""
+        echo "      DAPR_SENTRY_TOKEN_FILE: \"/dist/tokens/$app.token\""
+        echo "    command:"
+        echo "      - \"./daprd\""
+        echo "      - \"-app-id\""
+        echo "      - \"$app\""
+        echo "      - \"-app-port\""
+        echo "      - \"$app_port\""
+        echo "      - \"-app-protocol\""
+        echo "      - \"$protocol\""
+        echo "      - \"-dapr-http-port\""
+        echo "      - \"$dapr_http\""
+        echo "      - \"-dapr-grpc-port\""
+        echo "      - \"$dapr_grpc\""
+        echo "      - \"-dapr-internal-grpc-port\""
+        echo "      - \"$dapr_internal\""
+        echo "      - \"-metrics-port\""
+        echo "      - \"$metrics\""
+        echo "      - \"-dapr-listen-addresses\""
+        echo "      - \"127.0.0.1\""
+        echo "      - \"-dapr-internal-grpc-listen-address\""
+        echo "      - \"\${DAPR_HOST_IP}\""
+        echo "      - \"-metrics-listen-address\""
+        echo "      - \"127.0.0.1\""
+        echo "      - \"-enable-mtls\""
+        echo "      - \"-sentry-address\""
+        echo "      - \"\${CORE_ADDRESS}:\${DAPR_SENTRY_PORT}\""
+        echo "      - \"-resources-path\""
+        echo "      - \"/dist/components\""
+        echo "      - \"-config\""
+        echo "      - \"/dist/dapr/$app.yaml\""
+      fi
+      echo "    depends_on:"
+      echo "      - vmsinst-$app"
+    done < <(jq -r '.[] | [.appId, .integrationId] | @tsv' <<<"$definitions")
+  } > "$COMPOSE_FILE.tmp"
+  mv "$COMPOSE_FILE.tmp" "$COMPOSE_FILE"
+}
+
+compose_command() {
+  compose=(docker compose --project-name "$COMPOSE_PROJECT" --env-file .env)
+  if [[ $role == standalone ]]; then
+    compose+=(-f docker-compose.yml)
+  else
+    compose+=(-f docker-compose.distributed.yml --env-file "$DIST/distributed.env" --profile "$role")
+    if [[ $role == node && $(env_value TAVMS_MEDIAMTX) == 1 ]]; then
+      compose+=(--profile node-mediamtx)
+    fi
+  fi
+  compose+=(-f "$COMPOSE_FILE")
+}
+
+# Reads, validates and renders everything; nothing outside data/instances and data/distributed is
+# written, and no process is touched.
+prepare() {
+  local definitions_file=$1 all running bacnet_count bacnet_apps app integration
+  local -a apps
+  if [[ -z $definitions_file ]]; then api_token; fi
+  all=$(definitions_json "$definitions_file")
+  # The one-per-machine rule of an adapter with a fixed local context: two BACnet instances on one
+  # machine would fight over its UDP port. Both app ids are named, and neither is started.
+  bacnet_count=$(jq '[.[] | select(.integrationId == "bacnet" and .desiredState == "running")] | length' <<<"$all")
+  if ((bacnet_count > 1)); then
+    bacnet_apps=$(jq -r '[.[] | select(.integrationId == "bacnet" and .desiredState == "running") | .appId] | join(", ")' <<<"$all")
+    die "only one bacnet instance may run on $deployment_node (the adapter holds one local BACnet/IP context and a fixed UDP port); refusing to apply $bacnet_apps"
+  fi
+  running=$(jq -c --arg node "$deployment_node" \
+    '[.[] | select(.desiredState == "running")] | sort_by(.appId)' <<<"$all")
+  # Every adapter must exist before any port is assigned or any file written.
+  while IFS=$'\t' read -r app integration; do
+    adapter_of "$integration" > /dev/null
+  done < <(jq -r '.[] | [.appId, .integrationId] | @tsv' <<<"$running")
+  mapfile -t apps < <(jq -r '.[].appId' <<<"$running")
+  allocate_ports "${apps[@]}"
+  if [[ $role != standalone ]]; then
+    while IFS= read -r app; do
+      write_sidecar_config "$app" "$(port "$app" daprHttp)"
+    done < <(jq -r '.[].appId' <<<"$running")
+  fi
+  render_compose "$running"
+  printf '%s\n' "$running" > "$INST/applied.json"
+}
+
+cmd_apply() {
+  local definitions_file=${1:-} app
+  prepare "$definitions_file"
+  if [[ $role != standalone ]]; then
+    while IFS= read -r app; do
+      ensure_token "$app"
+    done < <(jq -r '.[].appId' <<<"$(cat "$INST/applied.json")")
+  fi
+  compose_command
+  echo "Applying integration instances on $deployment_node:"
+  jq -r '.[] | "  \(.appId) (\(.integrationId))"' "$INST/applied.json"
+  if [[ $(jq length "$INST/applied.json") == 0 ]]; then echo "  (none)"; fi
+  "${compose[@]}" up -d --remove-orphans
+}
+
+cmd_render() {
+  prepare "${1:-}"
+  echo "$COMPOSE_FILE"
+}
+
+cmd_status() {
+  api_token
+  local all running
+  all=$(definitions_json "")
+  running=$(jq -r '.[] | select(.desiredState == "running") | .appId' <<<"$all")
+  echo "machine: $deployment_node ($role)"
+  if [[ -z $running ]]; then
+    echo "no running instance definitions are placed on this machine"
+    return
+  fi
+  local states=""
+  if [[ -f $COMPOSE_FILE ]]; then
+    compose_command
+    states=$("${compose[@]}" ps --format json 2>/dev/null | jq -r 'if type == "array" then .[] else . end | "\(.Service) \(.State)"' || true)
+  fi
+  while IFS= read -r app; do
+    local state
+    state=$(awk -v s="vmsinst-$app" '$1 == s { print $2 }' <<<"$states")
+    printf '  %-24s %s\n' "$app" "${state:-not running}"
+  done <<<"$running"
+}
+
+definitions_file=""
+case "${1:-}" in
+  apply) shift; [[ ${1:-} == --definitions-file ]] && definitions_file=${2:?--definitions-file needs a path}; cmd_apply "$definitions_file" ;;
+  render) shift; [[ ${1:-} == --definitions-file ]] && definitions_file=${2:?--definitions-file needs a path}; cmd_render "$definitions_file" ;;
+  status) shift; cmd_status ;;
+  *) sed -n '2,40p' "$0"; exit 2 ;;
+esac
