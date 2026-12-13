@@ -20,6 +20,9 @@
 //                                      MediaMTX the node's cameras publish to the core's
 //   TaVmsHost ensure                   on the core: bring its own files up to date with this
 //                                      version (Distributed.cs); the installer runs it every time
+//   TaVmsHost instances apply [--no-restart] [--definitions-file <file>]
+//                                      make the process list match the integration instances
+//                                      placed on this machine (Instances.cs)
 //
 // The installation lives in the directory above this executable (<home>\host\TaVmsHost.exe); its
 // data in --data, %ProgramData%\TreeAlarm\VMS unless told otherwise.
@@ -63,6 +66,8 @@ switch (positional)
     return RunDistributed(home, data, c => Distributed.Join(c, Path.GetFullPath(package), RequireLocal(address), mediaMtx: true, Console.Out));
   case ["join", var package, var address, "--no-mediamtx"]:
     return RunDistributed(home, data, c => Distributed.Join(c, Path.GetFullPath(package), RequireLocal(address), mediaMtx: false, Console.Out));
+  case ["instances", "apply", .. var options]:
+    return await RunInstancesAsync(home, data, options);
   case ["ensure"]:
     return RunDistributed(home, data, c => Distributed.EnsureCoreFiles(c, Console.Out));
   case ["fingerprint"]:
@@ -72,7 +77,7 @@ switch (positional)
     Native.SendCtrlC(int.Parse(pid, System.Globalization.CultureInfo.InvariantCulture));
     return 0;
   default:
-    Console.Error.WriteLine("usage: TaVmsHost [run] | status | restart <name> | check-db | env <KEY> | core <address> | join (<package> | --core <core[:port]> --name <node>) <address> [--no-mediamtx] | ensure | fingerprint   [--data <dir>]");
+    Console.Error.WriteLine("usage: TaVmsHost [run] | status | restart <name> | check-db | env <KEY> | core <address> | join (<package> | --core <core[:port]> --name <node>) <address> [--no-mediamtx] | ensure | instances apply [--no-restart] [--definitions-file <file>] | fingerprint   [--data <dir>]");
     return 2;
 }
 
@@ -144,6 +149,41 @@ static async Task<int> RunAsync(string home, string data)
   finally
   {
     await Log.CloseAndFlushAsync();
+  }
+}
+
+// `instances apply`: read the definitions placed on this machine, write the instance manifest,
+// then restart the service (v1) or ask for that. The instance manifest is ignored while loading
+// the configuration: the file is what this command is here to replace, even when it names another
+// machine.
+static async Task<int> RunInstancesAsync(string home, string data, IReadOnlyList<string> options)
+{
+  try
+  {
+    var restart = true;
+    string? definitionsFile = null;
+    for (var i = 0; i < options.Count; i++)
+    {
+      switch (options[i])
+      {
+        case "--no-restart":
+          restart = false;
+          break;
+        case "--definitions-file":
+          if (++i >= options.Count) throw new ArgumentException("--definitions-file needs a path");
+          definitionsFile = Path.GetFullPath(options[i]);
+          break;
+        default:
+          throw new ArgumentException($"unknown option '{options[i]}': expected --no-restart or --definitions-file <file>");
+      }
+    }
+    var config = StackConfig.Load(home, data, ignoreInstanceManifest: true);
+    return await Instances.ApplyAsync(config, definitionsFile, restart, Console.Out);
+  }
+  catch (Exception ex)
+  {
+    Console.Error.WriteLine(ex.Message);
+    return 1;
   }
 }
 

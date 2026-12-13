@@ -1,0 +1,8 @@
+{
+  "bacnet": {
+    "image": "treealarm/vmsbacnet:latest",
+    "exe": "dotnet\\VmsBacnet\\VmsBacnet.exe",
+    "protocol": "grpc",
+    "portEnv": "BACNET_SRV_PORT"
+  }
+}

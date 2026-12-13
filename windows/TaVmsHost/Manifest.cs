@@ -14,7 +14,7 @@ internal sealed record Manifest(
   IReadOnlyList<InfraProcess> Infrastructure,
   IReadOnlyList<DaprApp> Apps)
 {
-  private static readonly JsonSerializerOptions Options = new()
+  internal static readonly JsonSerializerOptions Options = new()
   {
     PropertyNameCaseInsensitive = true,
     ReadCommentHandling = JsonCommentHandling.Skip,
