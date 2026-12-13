@@ -36,7 +36,7 @@ public sealed class InstancesTests : IDisposable
       Instance("bacnet2", "bacnet", state: "stopped"));
     var output = new StringWriter();
 
-    Assert.Equal(0, await Instances.ApplyAsync(_install.Load(), definitions, restart: false, output));
+    Assert.Equal(0, await Instances.ApplyAsync(_install.Load(ignoreInstanceManifest: true), definitions, restart: false, output));
 
     var manifest = Applied();
     Assert.Equal("vms", manifest.Node);
@@ -60,7 +60,7 @@ public sealed class InstancesTests : IDisposable
     AddAdapter("test", @"dotnet\VmsTestSensor\VmsTestSensor.exe", "TEST_SENSOR_PORT");
 
     Assert.Equal(0, await Instances.ApplyAsync(
-      _install.Load(), Definitions(Instance("bacnet1", "bacnet"), Instance("sensor1", "test")),
+      _install.Load(ignoreInstanceManifest: true), Definitions(Instance("bacnet1", "bacnet"), Instance("sensor1", "test")),
       restart: false, new StringWriter()));
 
     var first = Applied();
@@ -71,7 +71,7 @@ public sealed class InstancesTests : IDisposable
 
     // bacnet1 is no longer placed (or was deleted); its block stays reserved, sensor1 keeps its own.
     Assert.Equal(0, await Instances.ApplyAsync(
-      _install.Load(), Definitions(Instance("sensor1", "test")), restart: false, new StringWriter()));
+      _install.Load(ignoreInstanceManifest: true), Definitions(Instance("sensor1", "test")), restart: false, new StringWriter()));
 
     var second = Applied();
     Assert.Equal("sensor1", Assert.Single(second.Apps).AppId);
@@ -84,7 +84,7 @@ public sealed class InstancesTests : IDisposable
   {
     AddAdapter("test", @"dotnet\VmsTestSensor\VmsTestSensor.exe", "TEST_SENSOR_PORT");
     await Instances.ApplyAsync(
-      _install.Load(), Definitions(Instance("bacnet1", "bacnet"), Instance("sensor1", "test")),
+      _install.Load(ignoreInstanceManifest: true), Definitions(Instance("bacnet1", "bacnet"), Instance("sensor1", "test")),
       restart: false, new StringWriter());
 
     var config = _install.Load();
@@ -104,7 +104,7 @@ public sealed class InstancesTests : IDisposable
     var definitions = Definitions(Instance("bacnet1", "bacnet"), Instance("bacnet2", "bacnet"));
 
     var error = await Assert.ThrowsAsync<InvalidOperationException>(
-      () => Instances.ApplyAsync(_install.Load(), definitions, restart: false, new StringWriter()));
+      () => Instances.ApplyAsync(_install.Load(ignoreInstanceManifest: true), definitions, restart: false, new StringWriter()));
 
     Assert.Contains("bacnet1", error.Message);
     Assert.Contains("bacnet2", error.Message);
@@ -115,7 +115,7 @@ public sealed class InstancesTests : IDisposable
   public async Task An_integration_without_an_adapter_is_refused_by_name()
   {
     var error = await Assert.ThrowsAsync<InvalidOperationException>(
-      () => Instances.ApplyAsync(_install.Load(), Definitions(Instance("widget1", "widget")),
+      () => Instances.ApplyAsync(_install.Load(ignoreInstanceManifest: true), Definitions(Instance("widget1", "widget")),
         restart: false, new StringWriter()));
 
     Assert.Contains("widget", error.Message);
