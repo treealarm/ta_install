@@ -390,10 +390,12 @@ jobs:
 
           $hostExe = 'C:\Program Files\TreeAlarm VMS\host\TaVmsHost.exe'
           $siteEnv = 'C:\ProgramData\TreeAlarm\VMS\config\site.env'
-          $before = @(Get-Content "$env:RUNNER_TEMP\site.env.before")
+          $before = @(Get-Content "$env:RUNNER_TEMP\site.env.before" | Where-Object { $_ -notmatch '^WEB_VMS_TLS_' })
           $after = @(Get-Content $siteEnv | Where-Object { $_ -notmatch '^WEB_VMS_TLS_' })
-          # The TLS certificate is this version's addition; a setting it introduces may be appended
-          # too. Everything the core had must still be there, unchanged.
+          # The TLS certificate is the addition the upgrade makes to an older core, and a release
+          # that already has it wrote the keys before the upgrade: strip them from both sides. A
+          # setting this version introduces may be appended too. Everything else the core had must
+          # still be there, unchanged.
           if ($after.Count -lt $before.Count -or ($before.Count -gt 0 -and (Compare-Object $before $after[0..($before.Count - 1)]))) {
             throw 'the upgrade changed site.env beyond the TLS certificate'
           }
