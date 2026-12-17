@@ -273,8 +273,6 @@ internal static class Distributed
       ("RABBITMQ_HOST", CoreService(core, "RABBITMQ_HOST", shared["CORE_ADDRESS"])),
       ("VMS_MTX_HOST", CoreService(core, "VMS_MTX_HOST", shared["CORE_ADDRESS"])),
       ("KEYCLOAK_URL", CoreService(core, "KEYCLOAK_URL", KeycloakUrl(shared["CORE_ADDRESS"], core["KEYCLOAK_PORT"]))),
-      // User administration (mt_admin) runs on the core only: this machine's web offers no link to it.
-      ("MT_ADMIN_PORT", ""),
       // services.json "when" of mediamtx.
       ("TAVMS_MEDIAMTX", mediaMtx ? "1" : "0"),
     ];

@@ -14,10 +14,10 @@ for Intel or AMD graphics on Windows yet.
 
 **Login** goes through a Keycloak that the installer ships with its Java runtime, on the loopback
 (`127.0.0.1:5160`). The first sign-in is `admin` / `admin`; nothing makes anyone change a
-password, and whoever wants to does it in the web UI. Users are added at `http://<this machine>:8013`
-(`mt_admin`), by the web UI's administrators: new users, password resets, the administrator role. Keycloak's own administrator is `admin` with the password
-generated into `site.env` (`KEYCLOAK_ADMIN_PASSWORD`); its console is at `http://127.0.0.1:5160` on
-this machine.
+password, and administrators change theirs in the web UI. Users are added, removed, given realm
+roles and given a new password in the web UI under Admin → System → Users, by its administrators.
+Keycloak's own administrator is `admin` with the password generated into `site.env`
+(`KEYCLOAK_ADMIN_PASSWORD`); its console is at `http://127.0.0.1:5160` on this machine.
 
 ## Install
 
@@ -250,7 +250,7 @@ ta_vms build: `gh workflow run windows-installer.yml`.
   are on the loopback too, and its internal port on `DAPR_HOST_IP`, which is the loopback here.
   daprd listens on every address unless told otherwise, and its API calls any service and reads
   and writes the state store without asking who calls. What the LAN does reach is in the firewall
-  rules: web_srv, mt_admin, RTSP, WebRTC media and ONVIF discovery. RabbitMQ's node is
+  rules: web_srv, RTSP, WebRTC media and ONVIF discovery. RabbitMQ's node is
   `tavms@localhost`, with its Erlang distribution (25672) and epmd (4369) on the loopback, set on
   erl's command line (`rabbitmq-env-conf.bat` in its data directory), since the Windows service
   starts distribution before it reads its configuration.

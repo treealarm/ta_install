@@ -202,16 +202,6 @@ services:
       db-init:
         condition: service_completed_successfully
 
-  mt_admin:
-    <<: [*core, *app]
-    image: treealarm/mt_admin:latest
-    environment:
-      MT_ADMIN_REALM: "${KEYCLOAK_REALM_NAME}"
-      HTTP_ADMIN_PORT: "${MT_ADMIN_PORT}"
-      ASPNETCORE_ENVIRONMENT: Production
-    depends_on:
-      - keycloak
-
   # The core's MediaMTX, and a node's (node-mediamtx) unless the node was joined with
   # --no-mediamtx: its cameras then publish to this one. The Control API and WHEP listener are on the
   # machine's address, where VmsUtils and every machine's web reach them through the MediaMTX rows in
@@ -522,12 +512,11 @@ services:
               "-resources-path", "/dist/components", "-config", "/dist/dapr/vmsonvif-actors-${TAVMS_NODE_NAME}.yaml"]
     depends_on: [node-vmsonvif-actors, consul-agent]
 
-  # An operator opens any machine's web and sees the whole deployment. User administration (mt_admin)
-  # is the core's: no link to it from here.
+  # An operator opens any machine's web and sees the whole deployment; users are managed there too.
   node-web_vms:
     <<: [*node, *app]
     image: treealarm/web_vms:latest
-    environment: { APP_ID: "web-vms-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3600", DAPR_GRPC_PORT: "19031", MT_ADMIN_PORT: "" }
+    environment: { APP_ID: "web-vms-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3600", DAPR_GRPC_PORT: "19031" }
   node-web_vms-dapr:
     <<: [*node, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: "/dist/tokens/web-vms-${TAVMS_NODE_NAME}.token" }

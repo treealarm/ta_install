@@ -39,7 +39,7 @@ public sealed class DistributedTests : IDisposable
   {
     var config = _core.Load();
     Assert.Equal(Role.Core, config.Role);
-    Assert.Equal(["consul-server", "sentry", "placement", "mediamtx", "keycloak", "mt_admin"],
+    Assert.Equal(["consul-server", "sentry", "placement", "mediamtx", "keycloak"],
       config.Manifest.Infrastructure.Select(i => i.Name));
 
     var consul = config.Infra(Infra(config, "consul-server"));
@@ -265,8 +265,6 @@ public sealed class DistributedTests : IDisposable
     Assert.Equal(url, web.Env["KEYCLOAK_URL"]);
     foreach (var key in new[] { "KEYCLOAK_ADMIN_PASSWORD", "KEYCLOAK_CLIENT_ID", "VMS_WHEP_SESSION_KEY" })
       Assert.Equal(core.Env[key], web.Env[key]);
-    // User administration is the core's: no link to it from a node's web.
-    Assert.Equal("", web.Env["MT_ADMIN_PORT"]);
   }
 
   [Fact]

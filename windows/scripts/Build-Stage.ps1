@@ -18,7 +18,6 @@
     rabbitmq\   RabbitMQ server
     keycloak\   Keycloak, built for PostgreSQL, with the realm to import in data\import
     jre\        the Java runtime Keycloak runs on
-    mt_admin\   the user administration (multitenant_admin, standalone mode)
     redist\     installers of the .NET, ASP.NET Core and VC++ runtimes, and redist.wxi describing
                 them; run by the bundle, not installed
     config\     ta_vms.env (= ../.env), windows.env, services.json
@@ -32,8 +31,6 @@
 #>
 param(
   [Parameter(Mandatory)] [string] $TaVmsZip,
-  # multitenant_admin's Windows build (its windows-build release): the user administration.
-  [Parameter(Mandatory)] [string] $MtAdminZip,
   [Parameter(Mandatory)] [string] $Stage,
   [Parameter(Mandatory)] [string] $Cache
 )
@@ -92,10 +89,6 @@ foreach ($app in (Get-Content (Join-Path $windows 'config\services.json') -Raw |
 foreach ($adapter in (Get-Content (Join-Path $repo 'init_files\instances\adapters.json') -Raw | ConvertFrom-Json).PSObject.Properties) {
   if (-not (Test-Path (Join-Path $Stage $adapter.Value.exe))) { throw "adapters.json names $($adapter.Name) -> $($adapter.Value.exe), which the ta_vms build does not contain" }
 }
-
-# User administration.
-Expand-Into $MtAdminZip (Join-Path $Stage 'mt_admin') 'mt_admin'
-if (-not (Test-Path (Join-Path $Stage 'mt_admin\mt_admin.Server.exe'))) { throw 'the mt_admin build carries no mt_admin.Server.exe' }
 
 # The supervisor.
 dotnet publish (Join-Path $windows 'TaVmsHost\TaVmsHost.csproj') -c Release -r win-x64 --self-contained false `

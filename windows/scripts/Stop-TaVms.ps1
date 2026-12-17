@@ -25,7 +25,8 @@ foreach ($name in 'TaVmsHost', 'TaVms.RabbitMQ', 'TaVms.Postgres') {
   }
 }
 
-# Only the component directories: nothing else in the installation directory runs.
+# Only the component directories: nothing else in the installation directory runs. mt_admin is
+# no longer shipped, but an upgrade over a version that had it still has to stop its process.
 $root = Resolve-Path $InstallDir -ErrorAction SilentlyContinue
 if ($root) {
   $prefixes = 'host', 'vms', 'dotnet', 'dapr', 'consul', 'mediamtx', 'pgsql', 'erlang', 'rabbitmq', 'keycloak', 'jre', 'mt_admin' |

@@ -37,8 +37,6 @@ env:
   TA_VMS_REPO: treealarm/ta_vms
   TA_VMS_RELEASE: windows-build
   TA_VMS_ASSET: ta_vms-windows-x64.zip
-  MT_ADMIN_REPO: treealarm/multitenant_admin
-  MT_ADMIN_ASSET: mt_admin-windows-x64.zip
   GH_TOKEN: ${{ github.token }}
 
 jobs:
@@ -47,7 +45,6 @@ jobs:
     timeout-minutes: 90
     outputs:
       ta_vms_commit: ${{ steps.download.outputs.commit }}
-      mt_admin_commit: ${{ steps.download.outputs.mt_admin_commit }}
     defaults:
       run:
         shell: pwsh
@@ -71,12 +68,6 @@ jobs:
           if (-not ("$notes" -match '\b[0-9a-f]{40}\b')) { throw "no commit in the notes of $env:TA_VMS_RELEASE" }
           "commit=$($Matches[0])" >> $env:GITHUB_OUTPUT
 
-          gh release download windows-build --repo $env:MT_ADMIN_REPO --pattern $env:MT_ADMIN_ASSET --dir $env:RUNNER_TEMP
-          if ($LASTEXITCODE -ne 0) { throw "cannot download $env:MT_ADMIN_ASSET from $env:MT_ADMIN_REPO" }
-          $notes = gh release view windows-build --repo $env:MT_ADMIN_REPO --json body -q .body
-          if (-not ("$notes" -match '\b[0-9a-f]{40}\b')) { throw "no commit in the notes of $env:MT_ADMIN_REPO windows-build" }
-          "mt_admin_commit=$($Matches[0])" >> $env:GITHUB_OUTPUT
-
       # Third-party downloads are keyed by versions.json: they change only when it does.
       - uses: actions/cache@v6
         with:
@@ -87,7 +78,6 @@ jobs:
         run: |
           .\windows\scripts\Build-Stage.ps1 `
             -TaVmsZip (Join-Path $env:RUNNER_TEMP $env:TA_VMS_ASSET) `
-            -MtAdminZip (Join-Path $env:RUNNER_TEMP $env:MT_ADMIN_ASSET) `
             -Stage (Join-Path $env:RUNNER_TEMP 'stage') `
             -Cache (Join-Path $env:RUNNER_TEMP 'downloads')
 
@@ -169,9 +159,9 @@ jobs:
           $token = ($r.Content | ConvertFrom-Json).access_token
           "ok   password changed"
 
-          $mtAdmin = Invoke-RestMethod "http://localhost:$(& $hostExe env MT_ADMIN_PORT)/api/config"
-          if (-not $mtAdmin.standalone) { throw "mt_admin is not in standalone mode: $($mtAdmin | ConvertTo-Json -Compress)" }
-          "ok   mt_admin, realm $($mtAdmin.realm)"
+          $users = Invoke-RestMethod "$base/api/admin/users" -Headers @{ Authorization = "Bearer $token" } -TimeoutSec 10
+          if (-not ($users | Where-Object { $_.username -eq 'admin' })) { throw 'the admin user is missing from /api/admin/users' }
+          "ok   admin API lists the realm users"
 
           $anonymous = Invoke-WebRequest "$base/api/recording-profiles" -SkipHttpErrorCheck
           if ($anonymous.StatusCode -ne 401) { throw "without a token /api/recording-profiles answered $($anonymous.StatusCode), not 401" }
@@ -303,6 +293,11 @@ jobs:
             Where-Object { $_.DisplayName -eq 'TreeAlarm VMS' -and -not $_.SystemComponent })
           if ($entries.Count -ne 1) { throw "$($entries.Count) visible 'TreeAlarm VMS' entries in Apps and Features, not 1" }
           "ok   upgraded to $($entries[0].DisplayVersion), site.env kept"
+          if (Test-Path 'C:\Program Files\TreeAlarm VMS\mt_admin') { throw 'the old mt_admin folder survived the upgrade' }
+          if (Get-NetFirewallRule -DisplayName 'TreeAlarm VMS - users' -ErrorAction SilentlyContinue) {
+            throw 'the old users firewall rule survived the upgrade'
+          }
+          "ok   old mt_admin folder and firewall rule are gone"
 
           # Keycloak's database survived: the realm is there, and admin still has its first password.
           $hostExe = 'C:\Program Files\TreeAlarm VMS\host\TaVmsHost.exe'
@@ -649,7 +644,6 @@ jobs:
       contents: write
     env:
       TA_VMS_COMMIT: ${{ needs.installer.outputs.ta_vms_commit }}
-      MT_ADMIN_COMMIT: ${{ needs.installer.outputs.mt_admin_commit }}
     steps:
       - uses: actions/checkout@v5
 
@@ -670,8 +664,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          export VERSION="${GITHUB_REF_NAME#v}" TAG="$GITHUB_REF_NAME" SHORT_COMMIT="${TA_VMS_COMMIT::7}" SHORT_MT_ADMIN="${MT_ADMIN_COMMIT::7}"
-          envsubst '$TAG $TA_VMS_COMMIT $SHORT_COMMIT $MT_ADMIN_COMMIT $SHORT_MT_ADMIN' > "$RUNNER_TEMP/notes.md" <<'EOF'
+          export VERSION="${GITHUB_REF_NAME#v}" TAG="$GITHUB_REF_NAME" SHORT_COMMIT="${TA_VMS_COMMIT::7}"
+          envsubst '$TAG $TA_VMS_COMMIT $SHORT_COMMIT' > "$RUNNER_TEMP/notes.md" <<'EOF'
           **TreeAlarm VMS is a video management system you run yourself.** It records, stores and plays back video from IP cameras over ONVIF and RTSP, streams live video to the browser over WebRTC, and runs on your own hardware with no cloud account. See the [ta_vms README](https://github.com/treealarm/ta_vms#readme).
 
           ### Downloads
@@ -679,9 +673,9 @@ jobs:
           - **ta_vms-x64.msi**: the same installation as a bare MSI, for Group Policy or Intune, on machines that already have the VC++, .NET 10 and ASP.NET Core 10 runtimes (setup.exe installs those itself).
           - **ta_vms-docker.zip**: the Docker Compose stack for Linux, with the analytics worker. Unzip, then `cd ta_vms && docker compose --env-file .env up -d`. It pulls the `treealarm/*:latest` images from Docker Hub, so it always runs the newest build; its README lists the defaults to replace before a real deployment.
 
-          The web interface opens on port 5134; the first sign-in is admin / admin, and the password can be changed in the web interface. Users are added on port 8013. Uninstalling, or `docker compose down`, keeps the data: `C:\ProgramData\TreeAlarm\VMS` on Windows, `./data` beside the compose file.
+          The web interface opens on port 5134; the first sign-in is admin / admin. The password and the realm's users are managed in the web interface. Uninstalling, or `docker compose down`, keeps the data: `C:\ProgramData\TreeAlarm\VMS` on Windows, `./data` beside the compose file.
 
-          The Windows installer is built from ta_vms [`$SHORT_COMMIT`](https://github.com/treealarm/ta_vms/commit/$TA_VMS_COMMIT) and multitenant_admin [`$SHORT_MT_ADMIN`](https://github.com/treealarm/multitenant_admin/commit/$MT_ADMIN_COMMIT).
+          The Windows installer is built from ta_vms [`$SHORT_COMMIT`](https://github.com/treealarm/ta_vms/commit/$TA_VMS_COMMIT).
           EOF
           cat "$RUNNER_TEMP/notes.md"
           gh release create "$TAG" dist/ta_vms-setup-x64.exe dist/ta_vms-x64.msi dist/ta_vms-docker.zip \

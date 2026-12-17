@@ -460,10 +460,6 @@ function Set-FirewallRules {
   # Every machine has a web: an operator opens any of them.
   New-NetFirewallRule @common -DisplayName 'TreeAlarm VMS - web' -Protocol TCP -LocalPort (Get-StackValue 'WEB_VMS_PORT') `
     -Program (Join-Path $InstallDir 'dotnet\web_srv.Server\web_srv.Server.exe') | Out-Null
-  if ($TheRole -ne 'node') {
-    New-NetFirewallRule @common -DisplayName 'TreeAlarm VMS - users' -Protocol TCP -LocalPort (Get-StackValue 'MT_ADMIN_PORT') `
-      -Program (Join-Path $InstallDir 'mt_admin\mt_admin.Server.exe') | Out-Null
-  }
   $mediaMtx = (Get-StackValue 'TAVMS_MEDIAMTX') -eq '1'
   if ($mediaMtx) {
     # A core's MediaMTX also takes the cameras of nodes that have none, published over RTSP.
@@ -558,6 +554,10 @@ New-Item -ItemType Directory -Force $logDir | Out-Null
 Start-Transcript -Path (Join-Path $logDir ('install-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))) | Out-Null
 try {
   Write-Host "Installing TreeAlarm VMS: $InstallDir, data in $DataDir"
+  # Older versions shipped a separate user administration (mt_admin). Nothing runs it any more;
+  # remove it when an upgrade left the folder behind, so only the web interface remains.
+  $staleAdmin = Join-Path $InstallDir 'mt_admin'
+  if (Test-Path $staleAdmin) { Remove-Item $staleAdmin -Recurse -Force -ErrorAction SilentlyContinue }
   New-Item -ItemType Directory -Force (Join-Path $DataDir 'config') | Out-Null
   $TheRole = Resolve-Role
   Write-Step "role: $TheRole"

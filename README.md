@@ -72,12 +72,11 @@ and configurations under `data/distributed/` must stay readable by it.
 
 **Login.** The stack runs its own Keycloak (`keycloak` service; its console on
 `http://127.0.0.1:8180`, `KEYCLOAK_PORT`). The first sign-in is `admin` / `admin`; nothing makes anyone
-change a password, and whoever wants to does it in the web UI.
+change a password, and administrators change theirs in the web UI.
 
-**Users** are added at `http://<host>:8013` (`MT_ADMIN_PORT`, the `mt_admin` service), by the
-administrators of the web UI: new users, password resets, the administrator role. A new user, and
-one whose password was reset, sets their own password at the next sign-in. Non-administrators see
-only the cameras granted to them on the web UI's Permissions page.
+**Users** are added, removed, given realm roles and given a new password in the web UI under
+Admin → System → Users, by the administrators of the web UI. Non-administrators see only the
+cameras granted to them on the web UI's Permissions page.
 
 ## Before a real deployment
 
@@ -250,9 +249,9 @@ with `core` (after `down` and moving `data/distributed` aside) to take nodes thi
 
 A node's services carry its name: `vms-hall`, `vmsfs-hall`, `vmsonvif-hall`, `vmsonvif-actors-hall`,
 `vmslogger-hall`, `web-vms-hall`. **Every machine has the web UI**, and each shows the whole
-deployment: open whichever is nearest; users log in at the core's Keycloak. User administration
-(mt_admin) is on the core only. A node's cameras are added with server `vms-hall`; ONVIF reaches
-them from the node.
+deployment: open whichever is nearest; users log in at the core's Keycloak and are managed from any
+machine's web under Admin → System → Users. A node's cameras are added with server `vms-hall`;
+ONVIF reaches them from the node.
 
 **A node runs its own MediaMTX** unless joined with `--no-mediamtx`, so that its cameras' live video
 goes from the node to the browser rather than through the core. The core registers it when the node
@@ -283,7 +282,7 @@ publish to the core's.
 - **Firewall on the core**: let the nodes reach PostgreSQL (`POSTGRES_PORT`), RabbitMQ
   (`RABBITMQ_PORT`), Keycloak (`KEYCLOAK_PORT`), Dapr placement (6050) and Sentry (6055), Consul
   (8300, 8301 TCP/UDP), MediaMTX (RTSP 8554, API 9997, WHEP 8889) and the sidecars' internal ports
-  (19011–19028); browsers need web, mt_admin and MediaMTX's WebRTC (8189/UDP). On a node: the other
+  (19011–19028); browsers need web and MediaMTX's WebRTC (8189/UDP). On a node: the other
   machines need Consul (8301 TCP/UDP), the sidecars' internal ports and, with its MediaMTX, its API
   and WHEP (9997, 8889); browsers need web and, with its MediaMTX, 8189/UDP. With
   `network_mode: host` Docker publishes nothing itself, so ufw or nftables rules apply as written.
