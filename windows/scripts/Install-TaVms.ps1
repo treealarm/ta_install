@@ -575,6 +575,12 @@ function Wait-WebInterface([int] $seconds = 180) {
 $logDir = Join-Path $DataDir 'install-logs'
 New-Item -ItemType Directory -Force $logDir | Out-Null
 Start-Transcript -Path (Join-Path $logDir ('install-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))) | Out-Null
+# The script stops TaVmsHost before reconfiguring PostgreSQL or re-registering RabbitMQ and starts
+# it again at the end. An MSI upgrade or repair has already stopped the services before this
+# script runs (TaVmsStopBeforeValidate), so this is false there: a failed install must not start
+# the host over the files the MSI rollback is about to restore. A manual run on a running machine
+# is where the host is ours to bring back.
+$hostWasRunning = (Get-Service $HostService -ErrorAction SilentlyContinue).Status -eq 'Running'
 try {
   Write-Host "Installing TreeAlarm VMS: $InstallDir, data in $DataDir"
   # Older versions shipped a separate user administration (mt_admin). Nothing runs it any more;
@@ -602,6 +608,26 @@ try {
 } catch {
   Write-Host "INSTALL FAILED: $_"
   Write-Host $_.ScriptStackTrace
+  # A failure after the host was stopped leaves it stopped. Start it again when it was running
+  # before this script and the services it depends on are up; when a dependency is down starting
+  # it would fail anyway, so say what is not running instead.
+  $deps = if ($TheRole -eq 'node') { @() } else { @($PostgresService, $RabbitService) }
+  $stopped = (@($HostService) + $deps) | Where-Object {
+    $svc = Get-Service $_ -ErrorAction SilentlyContinue
+    $svc -and $svc.Status -ne 'Running'
+  }
+  if ($hostWasRunning -and ($stopped -contains $HostService) -and -not ($deps | Where-Object { $stopped -contains $_ })) {
+    try {
+      Start-Service $HostService -ErrorAction Stop
+      Write-Host "$HostService started again"
+      $stopped = @($stopped | Where-Object { $_ -ne $HostService })
+    } catch {
+      Write-Host "$HostService could not be started again: $_"
+    }
+  }
+  if ($stopped) {
+    Write-Host "Services not running: $($stopped -join ', '). Start them with Start-Service once the cause is fixed."
+  }
   exit 1
 } finally {
   Stop-Transcript | Out-Null
