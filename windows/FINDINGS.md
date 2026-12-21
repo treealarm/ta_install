@@ -3,6 +3,55 @@
 What the installer did on real hardware, as opposed to the CI runner. Each entry says what was
 checked, what happened, why, and what was done about it. Newest run first.
 
+## 2026-12-21: Media Foundation on the legacy Intel Quick Sync MFT (192.168.1.82)
+
+The i5-3450 (Ivy Bridge, Intel HD Graphics 2500, driver 10.18.10.4358), replace the installed
+services with the Windows CI build of ta_vms' `media-foundation-intel-mft` branch
+(ta_roienc with the two fixes below), fresh databases (the November set aside as `*_nov09`).
+
+`transcode_device_test`, run on the box:
+- qsv declines: `no QSV runtime on the Intel d3d11va device`; vaapi is not in the build; nvenc
+  has no NVIDIA card.
+- mediafoundation H.264 -> H.264 reaches the legacy MFT
+  `Intel® Quick Sync Video H.264 Encoder MFT` (Intel Media SDK 6.15.6.2): decoded on `d3d11va`,
+  0 uploaded, 0 converted, 30 frames, 30 pictures right. 100 consecutive runs passed after the
+  fixes; before them one run in three produced one wrong picture (29 of 30 right).
+- mediafoundation HEVC Main -> H.264: the HD 2500 has no hardware HEVC decoder. libavcodec
+  offers `d3d11va`, the hwaccel fails to initialise and the decoder falls back to the CPU:
+  30 uploaded, 30 converted, 30 pictures right. The test reports this source as `skip` with the
+  reason -- there is no zero-copy path without a hardware decoder, but the hardware encoder
+  works; a CPU decode feeding it is a path vms accepts.
+
+Two defects in ta_roienc (roi_transcode, branch `media-foundation-intel-mft`):
+- **Frame lifetime.** mfenc drops its AVFrame as soon as an asynchronous MFT's ProcessInput
+  returns, while the MFT still reads the texture; the decoder's pool recycles the array slice
+  as soon as the AVBuffer reference is gone. Hardware frames submitted to the Media Foundation
+  engine are now kept alive until their packet is received.
+- **D3D11 ordering.** The MFT reads the input texture on a context of its own, so the decoder's
+  asynchronously queued write is not ordered against that read. On a recycled surface the MFT
+  sometimes encoded the previous occupant -- always four frames earlier, the pool's in-flight
+  depth (measured: output 5 showed frame 1, 12 showed 8, 14 showed 10, 26 showed 22) -- which
+  with retention alone still happened in about a third of runs. An event query queued on the
+  shared D3D11 context after the decode (and after an upload) and waited on before the frame is
+  handed to the MFT fixed it: 100 of 100 runs pass.
+
+Also fixed in `PictureDecoder`: when libavcodec retries `get_format` with software after a
+hwaccel fails to initialise (HEVC on this device), the hardware name was left set from the
+first offer; it is now cleared, so the report and vms log say `decoding on the CPU` instead of
+`d3d11va`.
+
+`vms` live check, same build: default order `vaapi -> nvenc -> qsv -> mediafoundation`; a
+1080p25 HEVC 4 Mbit/s stream (`testsrc2`, libx265) published into MediaMTX with `transcode_hevc`
+on logs `hw_transcode_processor: hevc -> h264, backend 'h264_mf (Media Foundation, no
+regions)', target 3888000 bit/s` and `decoding on the CPU, encoding on 'h264_mf (Media
+Foundation, no regions)'`; the pushed MediaMTX path is H.264 1920x1080 Constrained Baseline at
+25 fps and decodes cleanly (100 frames through ffmpeg, no errors). First frame took ~0.9 s to
+process once; no further stall warnings. Test camera removed and `transcode_hevc` turned back
+off; the box keeps the new build and the fresh databases.
+
+Not checked: the QSV encoder on Windows (no oneVPL runtime on this machine), HEVC 10-bit, and
+which adapter the MFT picks on a multi-GPU machine.
+
 ## 2026-12-21: Media Foundation hardware MFT (192.168.1.100)
 
 The core installation on the i5-750 with the GTX 1050 Ti (driver 582.53), its `vms` replaced by the
