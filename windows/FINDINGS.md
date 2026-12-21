@@ -3,6 +3,41 @@
 What the installer did on real hardware, as opposed to the CI runner. Each entry says what was
 checked, what happened, why, and what was done about it. Newest run first.
 
+## 2026-12-21: Media Foundation hardware MFT (192.168.1.100)
+
+The core installation on the i5-750 with the GTX 1050 Ti (driver 582.53), its `vms` replaced by the
+CI build of ta_vms' `media-foundation-encoder` branch (ta_vms 4ca3255, roi_transcode 98b9a45),
+`VMS_VIDEO_ENCODER=mediafoundation` and then `nvenc` for the comparison. Source: 1080p25 HEVC
+Main 4 Mbit/s (`testsrc2`, libx265) published from the LAN into the machine's MediaMTX,
+`transcode_hevc` on, one headless-Chrome viewer per stream from the Linux machine; vms and
+MediaMTX CPU and nvidia-smi sampled over 60 s.
+
+`transcode_device_test`, built by the windows workflow and run on the box: `nvenc` and
+`mediafoundation` both encode H.264 -> H.264 and HEVC Main -> H.264 from a `d3d11va` decode with
+0 frames uploaded, 0 converted and 30 pictures right; the log prints
+`MFT name: 'NVIDIA H.264 Encoder MFT'`. qsv declines (no Intel adapter) and vaapi is not in the
+build. On the GitHub runner the test skips mediafoundation with "no d3d11va device for Media
+Foundation: no Direct3D 11 adapter".
+
+| One stream | vms | MediaMTX | GPU enc/dec | viewer |
+|---|---|---|---|---|
+| NVENC | 5.5 % of a core | 9.6 % | 10 % / 8 % | 25–26 fps, 3.98–4.12 Mbit/s, jitter 12–13 ms, 0 lost |
+| Media Foundation | 4.0 % | 11.0 % | 10 % / 7 % | 25 fps, 3.87–3.95 Mbit/s, jitter 11–14 ms, 0 lost |
+
+| Four streams | vms | MediaMTX | GPU enc/dec | viewers |
+|---|---|---|---|---|
+| NVENC | 21.0 % | 27.1 % | 36 % / 30 % | 24–25 fps each, 3.83–4.10 Mbit/s, jitter 19–27 ms, 0 lost, 2 freezes on three viewers |
+| Media Foundation | 22.5 % | 30.0 % | 39 % / 31 % | 26–27 fps each, 4.04–4.15 Mbit/s, jitter 10–18 ms, 0 lost, up to 46 NACKs, at most 1 freeze |
+
+The encoder target is 3.888 Mbit/s. vms logs `decoding on d3d11va, encoding on 'h264_mf
+(Media Foundation, no regions)'`; the hardware MFT is guaranteed by `hw_encoding=1`
+(`MFT_ENUM_FLAG_HARDWARE`), and the engine's one-frame probe declines an MFT that opens but does
+not encode. It takes no regions and holds the bitrate with the MFT's own peak-constrained VBR.
+When `VMS_VIDEO_ENCODER` is unset, Media Foundation comes last in vms's order (after NVENC and
+QSV), so this machine still selects NVENC by default. Not checked: the Ivy Bridge at
+192.168.1.82 (whether legacy Intel MFT is reached or declined) and which adapter the MFT picks on
+a multi-GPU machine.
+
 ## 2026-12-21: services at boot before the network address (192.168.1.100)
 
 `leet`, a core with `DAPR_HOST_IP=192.168.1.100` (DHCP), installed from October 2026. The boot race
