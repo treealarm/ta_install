@@ -20,6 +20,30 @@ up the address later, while the service is Running. Checked on a temporary insta
 `Install-TaVms.ps1` now gives `TaVms.RabbitMQ` the same restart actions as `TaVmsHost`
 (`Set-RestartOnFailure`) and writes `listen_addresses = '*'` on a core.
 
+The same box then took a full upgrade from the installed 0.1.8 (October) to the 0.1.11 candidate
+from CI run 50808776841 (ta_install f13a14b): the bundle over the running installation, quiet,
+exit 0 in 381 s; the script ran 16:47:57–16:49:26, rewrote the old version's `tavms.conf` to `*`,
+re-registered RabbitMQ with its recovery actions, and `TaVmsHost` came up. PostgreSQL bound
+`0.0.0.0` and `::` on 5434, RabbitMQ loopback and 192.168.1.100; the web answers http on the
+loopback and https on the LAN address. The October databases predate VmsDb's `0000_init.sql`
+baselines: `ta_cfg`, `ta_fs` and `ta_analytics` made `vmscfg`, `vmsfs` and `vmsanalytics` exit with
+"has tables but no '0000_init.sql' baseline"; with the three databases dropped (dumped first) and
+the host restarted, their baselines applied and all 31 processes ran.
+
+Hand-running the installed script on the running core with an old `tavms.conf` worked: exit 0 in
+68 s, `TaVmsHost` stopped first, PostgreSQL restarted with the new configuration (`WARNING: Waiting
+for service 'TreeAlarm VMS' to stop...`), RabbitMQ re-registered and `TaVmsHost` started again.
+
+Running it a second time, with nothing changed, found a bug of its own: `TaVmsHost` stays running
+when the PostgreSQL configuration is unchanged, and because it depends on `TaVms.RabbitMQ`, the
+`Stop-Service TaVms.RabbitMQ` in `Install-RabbitMq` fails silently; `rabbitmq-service.bat remove`
+marks the still-running service for deletion and `install` fails with "The specified service has
+been marked for deletion" (exit 1). `Install-RabbitMq` now stops `TaVmsHost` before removing the
+old service too (`Install-HostService` starts it again at the end). With that, the second run:
+exit 0 in 66 s, PostgreSQL untouched (same service and listener PIDs), `TaVmsHost` and RabbitMQ
+restarted because the service is registered anew on every install, and the recovery actions set
+again.
+
 ## 2026-10-27, evening: the v0.1.8 candidate on the Ivy Bridge, then as the core of a Linux node
 
 192.168.1.82 (i5-3450, HD 2500, Wi-Fi): v0.1.7 installed fresh (151 s), a 1080p25 HEVC camera

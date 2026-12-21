@@ -148,7 +148,9 @@ exits, so the installer gives the service SCM restart actions (5 s, 10 s, then e
 reset period): it comes back as soon as the address exists, and `TaVmsHost` waits for it. PostgreSQL
 given a specific missing address logs a warning, keeps only the loopback socket and never picks the
 address up, so a core's `listen_addresses` is `*`; the firewall (local subnet) and `pg_hba.conf`
-(`samenet`, `scram-sha-256`) keep it to the nodes.
+(`samenet`, `scram-sha-256`) keep it to the nodes. Both `LocalSubnet` and `samenet` match every
+network the machine is directly attached to, so on a machine with a VPN, Hyper-V or several network
+cards PostgreSQL is reachable from all of those subnets, not only the deployment's.
 
 `TaVmsHost` is a supervisor (`windows/TaVmsHost`). It waits until PostgreSQL and RabbitMQ answer,
 creates the databases `POSTGRES_*_DB` names, writes the Dapr components, and then starts Dapr

@@ -436,8 +436,12 @@ function Install-RabbitMq {
   $cookie = (Get-Content $cookieFile -Raw).Trim()
 
   # Re-registered on every run: the service records the path of the Erlang runtime, which an
-  # upgrade to a newer Erlang moves.
+  # upgrade to a newer Erlang moves. TaVmsHost depends on this service: while it runs, the stop
+  # fails and the service is only marked for deletion, so the new registration with the same name
+  # fails ("has been marked for deletion"). Stop the host first; Install-HostService starts it
+  # again at the end of the install.
   if (Get-Service $RabbitService -ErrorAction SilentlyContinue) {
+    Stop-Service $HostService -ErrorAction SilentlyContinue
     Stop-Service $RabbitService -ErrorAction SilentlyContinue
     Invoke-Checked (Join-Path $sbin 'rabbitmq-service.bat') @('remove')
   }
