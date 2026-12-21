@@ -3,6 +3,23 @@
 What the installer did on real hardware, as opposed to the CI runner. Each entry says what was
 checked, what happened, why, and what was done about it. Newest run first.
 
+## 2026-12-21: services at boot before the network address (192.168.1.100)
+
+`leet`, a core with `DAPR_HOST_IP=192.168.1.100` (DHCP), installed from October 2026. The boot race
+of 2026-11-09 on the Wi-Fi box was reproduced by pointing `listeners.tcp.2` at an unassigned
+address (`192.168.1.250`): `TaVms.RabbitMQ` starts, fails with `eaddrnotavail`, erlsrv restarts
+Erlang a few times and the service ends Stopped (SCM events 7031/7023). With
+`sc failure TaVms.RabbitMQ reset= 86400 actions= restart/5000/restart/15000/restart/30000` and
+`failureflag 1` the SCM restarted it; when the configuration pointed at the real address again,
+the next restart brought RabbitMQ up, `TaVmsHost` (Running, waiting for RabbitMQ) went on to start
+the stack, and the web answered. No manual action.
+
+PostgreSQL on a core has the same race silently: with `listen_addresses = 'localhost, <missing>'`
+it logs `WARNING: could not create listen socket` and listens on the loopback only, never picking
+up the address later, while the service is Running. Checked on a temporary instance in Docker.
+`Install-TaVms.ps1` now gives `TaVms.RabbitMQ` the same restart actions as `TaVmsHost`
+(`Set-RestartOnFailure`) and writes `listen_addresses = '*'` on a core.
+
 ## 2026-10-27, evening: the v0.1.8 candidate on the Ivy Bridge, then as the core of a Linux node
 
 192.168.1.82 (i5-3450, HD 2500, Wi-Fi): v0.1.7 installed fresh (151 s), a 1080p25 HEVC camera

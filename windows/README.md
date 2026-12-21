@@ -138,9 +138,17 @@ Three Windows services:
 
 | Service | What |
 |---|---|
-| `TaVms.Postgres` | PostgreSQL, as NetworkService, on the loopback interface |
-| `TaVms.RabbitMQ` | RabbitMQ (the Dapr pub/sub broker), on the loopback interface |
+| `TaVms.Postgres` | PostgreSQL, as NetworkService, on the loopback interface; on a core on every interface |
+| `TaVms.RabbitMQ` | RabbitMQ (the Dapr pub/sub broker), on the loopback interface; on a core also at `DAPR_HOST_IP` |
 | `TaVmsHost` ("TreeAlarm VMS") | everything else, as LocalService |
+
+At boot, before DHCP has assigned the machine's address, a core's services must not depend on that
+address existing yet. RabbitMQ is told to listen at `DAPR_HOST_IP`; with the address missing it
+exits, so the installer gives the service SCM restart actions (5 s, 10 s, then every 30 s until the
+reset period): it comes back as soon as the address exists, and `TaVmsHost` waits for it. PostgreSQL
+given a specific missing address logs a warning, keeps only the loopback socket and never picks the
+address up, so a core's `listen_addresses` is `*`; the firewall (local subnet) and `pg_hba.conf`
+(`samenet`, `scram-sha-256`) keep it to the nodes.
 
 `TaVmsHost` is a supervisor (`windows/TaVmsHost`). It waits until PostgreSQL and RabbitMQ answer,
 creates the databases `POSTGRES_*_DB` names, writes the Dapr components, and then starts Dapr

@@ -78,6 +78,15 @@ function Invoke-Checked([string] $exe, [string[]] $arguments, [int[]] $ok = @(0)
   if ($ok -notcontains $LASTEXITCODE) { throw "$exe $($arguments -join ' ') exited with $LASTEXITCODE" }
 }
 
+# Have the SCM restart the service when it exits with an error; failureflag counts a clean exit with
+# a non-zero code too. The last action repeats until the reset period passes, so a service that is
+# waiting for something (a DHCP address that at boot does not exist yet) comes back as soon as it
+# can without anyone starting it by hand.
+function Set-RestartOnFailure([string] $service) {
+  Invoke-Checked sc.exe @('failure', $service, 'reset=', '86400', 'actions=', 'restart/5000/restart/10000/restart/30000')
+  Invoke-Checked sc.exe @('failureflag', $service, '1')
+}
+
 function Grant-Access([string] $path, [string[]] $grants, [switch] $Private) {
   $arguments = @($path)
   if ($Private) { $arguments += '/inheritance:r' }
@@ -338,7 +347,10 @@ function Install-Postgres {
   }
   # Ours, in files of their own that every run rewrites; included last, so that they win over what
   # initdb wrote (and over the port and listen_addresses earlier versions appended). On one machine
-  # the loopback only; a core also listens at its address, for the nodes' state stores and VmsFs.
+  # the loopback only. A core listens on every interface, not on DAPR_HOST_IP: at boot the address
+  # may not be assigned yet (DHCP), PostgreSQL would then keep only the loopback socket and never
+  # notice the address appearing; pg_hba.conf (samenet) and the firewall rule keep the nodes' port
+  # to the local subnet.
   $changed = $false
   if (-not (Select-String -Path (Join-Path $data 'postgresql.conf') -SimpleMatch "include = 'tavms.conf'" -Quiet)) {
     Add-Content (Join-Path $data 'postgresql.conf') "`r`n# TreeAlarm VMS, rewritten by every install`r`ninclude = 'tavms.conf'`r`n"
@@ -348,7 +360,7 @@ function Install-Postgres {
     Add-Content (Join-Path $data 'pg_hba.conf') "`r`n# TreeAlarm VMS, rewritten by every install`r`ninclude tavms_hba.conf`r`n"
     $changed = $true
   }
-  $listen = if ($TheRole -eq 'core') { "localhost, $(Get-StackValue 'DAPR_HOST_IP')" } else { 'localhost' }
+  $listen = if ($TheRole -eq 'core') { '*' } else { 'localhost' }
   $changed = (Set-TextFile (Join-Path $data 'tavms.conf') @(
     '# Written by Install-TaVms.ps1 on every install.',
     "port = $port",
@@ -362,8 +374,12 @@ function Install-Postgres {
       '-U', 'NT AUTHORITY\NetworkService', '-D', $data, '-S', 'auto', '-w')
     Invoke-Checked sc.exe @('description', $PostgresService, 'PostgreSQL for TreeAlarm VMS')
   }
-  # listen_addresses takes a restart, not a reload.
-  if ($changed -and (Get-Service $PostgresService).Status -eq 'Running') { Restart-Service $PostgresService }
+  # listen_addresses takes a restart, not a reload. TaVmsHost depends on this service, so it has
+  # to be stopped first; Install-HostService starts it again at the end of the install.
+  if ($changed -and (Get-Service $PostgresService).Status -eq 'Running') {
+    Stop-Service $HostService -ErrorAction SilentlyContinue
+    Restart-Service $PostgresService
+  }
   Start-Service $PostgresService
   Wait-Until 'PostgreSQL' 120 {
     & (Join-Path $bin 'pg_isready.exe') -h localhost -p $port -q
@@ -432,6 +448,11 @@ function Install-RabbitMq {
   Invoke-Checked (Join-Path $sbin 'rabbitmq-service.bat') @('install')
   Invoke-Checked sc.exe @('config', $RabbitService, 'start=', 'auto')
   Invoke-Checked sc.exe @('description', $RabbitService, 'RabbitMQ for TreeAlarm VMS')
+  # A core's listeners include DAPR_HOST_IP. At boot that DHCP address may not be assigned yet;
+  # RabbitMQ fails to bind, exits, and without this the SCM would leave the service stopped and
+  # TaVmsHost (which only waits for RabbitMQ) with it. Set on every install: the service above is
+  # re-registered each time.
+  Set-RestartOnFailure $RabbitService
   Start-Service $RabbitService
 
   $ctl = Join-Path $sbin 'rabbitmqctl.bat'
@@ -515,9 +536,7 @@ function Install-HostService {
     $svc = Get-CimInstance Win32_Service -Filter "Name='$HostService'"
     $result = Invoke-CimMethod -InputObject $svc -MethodName Change -Arguments @{ StartName = 'NT AUTHORITY\LocalService'; StartPassword = '' }
     if ($result.ReturnValue -ne 0) { throw "cannot set the service account (Win32_Service.Change returned $($result.ReturnValue))" }
-    # Restart on failure, including a clean exit with a non-zero code (failureflag).
-    Invoke-Checked sc.exe @('failure', $HostService, 'reset=', '86400', 'actions=', 'restart/5000/restart/10000/restart/30000')
-    Invoke-Checked sc.exe @('failureflag', $HostService, '1')
+    Set-RestartOnFailure $HostService
   }
   Start-Service $HostService
 }
