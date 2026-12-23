@@ -29,6 +29,18 @@
     "url": "https://download.osgeo.org/postgis/windows/pg18/postgis-bundle-pg18-3.7.0x64.zip",
     "sha256": "fa3db8060d8d376e869d961659bf4eff326c0d99a731396701af61a13dc12a40"
   },
+  // pgvector gives VmsAnalyticsSingleton its `vector` column; CREATE EXTENSION vector fails
+  // without vector.dll in pgsql\lib and vector.control / vector--*.sql in pgsql\share\extension.
+  // Upstream publishes source only, so this is a CI-built Windows x64 binary of tag v1.0.0,
+  // compiled against PostgreSQL 18 (the major the installer pins); built for another major would
+  // fail at CREATE EXTENSION.
+  "pgvector": {
+    "version": "1.0.0",
+    "license": "PostgreSQL License",
+    "licenseFile": "licenses\\pgvector.txt",
+    "url": "https://github.com/1Henryc/pgvector-windows-binaries/releases/download/v1.0.0/pgvector-v1.0.0-pg18-windows-x64.zip",
+    "sha256": "987036cbbf7f267016e0ae863784c128eaaa0e37412d56361e1b20464dba0873"
+  },
   // The portable zip, not the NSIS installer: no Add/Remove entry of its own. The VC++
   // redistributable it carries is dropped: the one shipped comes with the ta_vms build, from the
   // toolset that compiled vms.exe, and is new enough for Erlang and PostgreSQL too.

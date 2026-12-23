@@ -15,6 +15,7 @@ fi
 
 # local image -> remote image
 declare -a PAIRS=(
+    "ta_install-postgres:latest    $NAMESPACE/postgres:latest"
     "ta_vms-vmsutils:latest        $NAMESPACE/vmsutils:latest"
     "ta_vms-vmssingleton:latest    $NAMESPACE/vmssingleton:latest"
     "ta_vms-vmslogger:latest       $NAMESPACE/vmslogger:latest"

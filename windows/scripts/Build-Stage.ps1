@@ -138,6 +138,16 @@ Copy-Item (Join-Path $postgisRoot.FullName 'share\extension\*') (Join-Path $Stag
 Copy-Item (Join-Path $postgisRoot.FullName 'bin\COPYING') (Join-Path $Stage 'licenses\PostGIS.txt') -Force
 Remove-Item $postgisTmp -Recurse -Force
 
+# pgvector, laid out the same way: vector.dll into lib and the extension script and control file
+# into share\extension. It has no bin files of its own, so nothing can overwrite PostgreSQL's DLLs.
+$pgvector = Get-Component 'pgvector'
+$pgvectorTmp = Join-Path $Cache ('x-' + [IO.Path]::GetRandomFileName())
+Expand-Archive $pgvector -DestinationPath $pgvectorTmp
+Copy-Item (Join-Path $pgvectorTmp 'lib\vector.dll') (Join-Path $Stage 'pgsql\lib') -Force
+Copy-Item (Join-Path $pgvectorTmp 'share\extension\*') (Join-Path $Stage 'pgsql\share\extension') -Force
+Copy-Item (Join-Path $pgvectorTmp 'LICENSE') (Join-Path $Stage 'licenses\pgvector.txt') -Force
+Remove-Item $pgvectorTmp -Recurse -Force
+
 # Erlang, without its own VC++ redistributable (see versions.json), and RabbitMQ.
 Expand-Into (Get-Component 'erlang') (Join-Path $Stage 'erlang')
 Remove-Item (Join-Path $Stage 'erlang\doc'), (Join-Path $Stage 'erlang\vc_redist.exe') -Recurse -Force -ErrorAction SilentlyContinue
