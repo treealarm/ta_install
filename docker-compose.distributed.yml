@@ -118,7 +118,8 @@ services:
   # distributed.sh insists on.
   postgres:
     <<: *core
-    image: postgis/postgis:latest
+    # PostGIS (VmsMap) + pgvector (VmsAnalyticsSingleton); built from docker/postgres/Dockerfile.
+    image: treealarm/postgres:latest
     logging: *logging
     network_mode: host
     restart: unless-stopped

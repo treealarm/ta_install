@@ -24,12 +24,13 @@ services:
     command: ["./placement", "-port", "50005"]
 
   postgres:
-    image: postgis/postgis:latest
+    # PostGIS (VmsMap) + pgvector (VmsAnalyticsSingleton); built from docker/postgres/Dockerfile.
+    image: treealarm/postgres:latest
     logging: *logging
     environment:
       POSTGRES_USER: "${POSTGRES_USER:-postgres}"
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-postgres}"
-      # The database initdb creates for itself, not a service's. The postgis image installs its
+      # The database initdb creates for itself, not a service's. The base image installs its
       # own extension into this one, filling `public` with spatial_ref_sys and friends; if it
       # were a service's database, that service's baseline would meet those tables on a fresh
       # volume and the migrator would refuse it as a pre-baseline schema. db-init creates every

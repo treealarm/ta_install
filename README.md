@@ -295,7 +295,7 @@ Requires sibling source checkouts (`../ta_vms`, `../video_a`; override with
 `TA_VMS_DIR`/`VIDEO_A_DIR`):
 
 ```sh
-scripts/build-images.sh         # C++ bases (reused/pulled by content tag) + all ta_vms services + analytics-worker
+scripts/build-images.sh         # C++ bases (reused/pulled by content tag) + PostgreSQL (PostGIS+pgvector) + all ta_vms services + analytics-worker
 docker login                    # or export DOCKERHUB_USERNAME + DOCKERHUB_TOKEN
 scripts/push-images.sh          # tag treealarm/* and push
 ```
@@ -323,5 +323,6 @@ removed by `down` (add `-v` only to wipe everything).
 ## License
 
 [MIT](LICENSE). The images and the Windows installer bundle third-party software under its own
-licences: FFmpeg with GPL-licensed encoders, PostgreSQL, RabbitMQ, Erlang/OTP, MediaMTX, Dapr and
-.NET; the analytics worker is AGPL-3.0 (see "Analytics models" above).
+licences: FFmpeg with GPL-licensed encoders, PostgreSQL with PostGIS and pgvector, RabbitMQ,
+Erlang/OTP, MediaMTX, Dapr and .NET; the analytics worker is AGPL-3.0 (see "Analytics models"
+above).
