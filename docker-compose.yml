@@ -24,7 +24,7 @@ services:
     command: ["./placement", "-port", "50005"]
 
   postgres:
-    # PostGIS (VmsMap) + pgvector (VmsAnalyticsSingleton); built from docker/postgres/Dockerfile.
+    # PostGIS (VmsMap) + pgvector (VmsAnalytics); built from docker/postgres/Dockerfile.
     image: treealarm/postgres:latest
     logging: *logging
     environment:
@@ -590,14 +590,15 @@ services:
     depends_on:
       - vmsfs
 
-  vmsanalyticssingleton:
-    image: treealarm/vmsanalyticssingleton:latest
+  vmsanalytics:
+    image: treealarm/vmsanalytics:latest
     logging: *logging
     env_file:
       - .env
     environment:
       POSTGRES_HOST: postgres
-      APP_ID: vmsanalyticssingleton
+      APP_ID: vmsanalytics
+      OWN_SERVER_ID: vms
     volumes: *data-volume
     # See vmscfg: waits for the database to exist, not merely for the server to be up.
     depends_on:
@@ -610,13 +611,13 @@ services:
       vmscfg:
         condition: service_started
 
-  vmsanalyticssingleton-dapr:
+  vmsanalytics-dapr:
     image: "daprio/daprd:latest"
     logging: *logging
     command:
       - "./daprd"
       - "-app-id"
-      - "vmsanalyticssingleton"
+      - "vmsanalytics"
       - "-app-port"
       - "${ANALYTICS_VMS_PORT}"
       - "-app-protocol"
@@ -633,13 +634,13 @@ services:
       - "/components"
     volumes:
       - ./init_files/dapr_components:/components
-    network_mode: "service:vmsanalyticssingleton"
+    network_mode: "service:vmsanalytics"
     depends_on:
-      - vmsanalyticssingleton
+      - vmsanalytics
 
   # video_a analytics worker — stateless RTSP/OpenVINO engine: crops travel in the detection
-  # events and are persisted by vmsanalyticssingleton onto the shared data volume. Models are baked into
-  # the image (see video_a/Dockerfile), no volume needed.
+  # events and are persisted by vmsanalytics (of the same node) onto the shared data volume.
+  # Models are baked into the image (see video_a/Dockerfile), no volume needed.
   analytics-worker:
     image: treealarm/analytics-worker:latest
     logging: *logging

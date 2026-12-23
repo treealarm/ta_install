@@ -29,7 +29,7 @@
     "url": "https://download.osgeo.org/postgis/windows/pg18/postgis-bundle-pg18-3.7.0x64.zip",
     "sha256": "fa3db8060d8d376e869d961659bf4eff326c0d99a731396701af61a13dc12a40"
   },
-  // pgvector gives VmsAnalyticsSingleton its `vector` column; CREATE EXTENSION vector fails
+  // pgvector gives VmsAnalytics its `vector` column; CREATE EXTENSION vector fails
   // without vector.dll in pgsql\lib and vector.control / vector--*.sql in pgsql\share\extension.
   // Upstream publishes source only, so this is a CI-built Windows x64 binary of tag v1.0.0,
   // compiled against PostgreSQL 18 (the major the installer pins); built for another major would

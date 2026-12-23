@@ -91,9 +91,11 @@ server, which named `127.0.0.1`, then names the core's address (VmsCfg moves it 
 other change of role takes an uninstall first. An upgrade keeps the role.
 
 - **A node's services carry its name**: `vms-hall`, `vmsfs-hall`, `vmsonvif-hall`,
-  `vmsonvif-actors-hall`, `vmslogger-hall`, `web-vms-hall`. Its cameras are added with server
-  `vms-hall`; ONVIF reaches them from the node. A node runs no PostgreSQL, RabbitMQ or Keycloak: it
-  uses the core's.
+  `vmsonvif-actors-hall`, `vmslogger-hall`, `vmsanalytics-hall`, `web-vms-hall`. Its cameras are
+  added with server `vms-hall`; ONVIF reaches them from the node. A node runs no PostgreSQL,
+  RabbitMQ or Keycloak: it uses the core's. `vmsanalytics` runs on every node in ONVIF-only mode
+  (no analytics worker build on Windows): camera-reported boxes and ONVIF events work, CV
+  detections do not.
 - **Every machine has the web interface**, and each shows the whole deployment; users log in at the
   core's Keycloak. User administration is on the core only.
 - **A node's MediaMTX** keeps its cameras' live video on the node: the core registers it when the
@@ -116,13 +118,20 @@ other change of role takes an uninstall first. An upgrade keeps the role.
   and the nodes static addresses, and keep their clocks right (certificates allow 15 minutes).
 - **Firewall**, made by the installer for the role: everywhere the web, and where MediaMTX runs its
   RTSP and WebRTC media; on the core PostgreSQL, RabbitMQ, Keycloak, placement (6050), Sentry
-  (6055), Consul (8300, 8301 TCP/UDP) and the sidecars' internal ports (19011–19028); on a node
+  (6055), Consul (8300, 8301 TCP/UDP) and the sidecars' internal ports (19011–19031); on a node
   Consul's 8301 and the sidecars' ports; and wherever MediaMTX runs, its API and WHEP (9997,
   8889). Those for the other machines are open to the local subnet only, so the
   machines of one deployment have to share one; PostgreSQL lets in that subnet too (`samenet`).
 - **Size**: Consul (196 MB) and Sentry (55 MB) are in every installation; only a core or node runs
   them.
-- **Not yet across machines**: analytics workers (there are none on Windows anyway).
+- **Not yet across machines**: analytics workers (there are none on Windows anyway); a Windows
+  node still runs `vmsanalytics-<name>` for ONVIF boxes and events.
+- **Upgrading to per-node analytics**: stop the old installation first (analytics must not keep
+  running against the new schema), start the new core, then join each node with a new package
+  (it carries the `vmsanalytics-<name>` token). On the core, delete the old
+  `vmsanalyticssingleton-*` RabbitMQ queues. Removing a node does not delete its old analytics
+  rows/crops — purge camera history while the node is still registered, or clean up by `server_id`
+  as described in the top-level README (`../README.md`).
 
 `TaVmsHost core <address>` and `join (<package> | --core <core> --name <node>) <address>` are what
 the installer runs, together with `ensure` on every install and upgrade of a core — it brings the
