@@ -1,4 +1,4 @@
-# The deployment PostgreSQL image: PostGIS for VmsMap and pgvector for VmsAnalyticsSingleton in one
+# The deployment PostgreSQL image: PostGIS for VmsMap and pgvector for VmsAnalytics in one
 # server. Built and published by scripts/build-images.sh / scripts/push-images.sh as
 # treealarm/postgres.
 #

@@ -74,7 +74,7 @@ public sealed class DistributedTests : IDisposable
     Assert.Equal(CoreAddress, config.Env["VMS_MTX_HOST"]);
     Assert.Equal("127.0.0.1", config.Env["POSTGRES_HOST"]);
     // Its own node only: the nodes that join are VmsCfg's, in its database.
-    Assert.Equal("vms:vmsfs:vmsonvif:vmslogger", config.Env["MEDIA_SERVER_PAIRS"]);
+    Assert.Equal("vms:vmsfs:vmsonvif:vmslogger::vmsanalytics", config.Env["MEDIA_SERVER_PAIRS"]);
   }
 
   [Fact]
@@ -92,7 +92,7 @@ public sealed class DistributedTests : IDisposable
   public void A_core_made_before_vmscfg_kept_the_nodes_still_names_the_ones_it_packaged()
   {
     File.WriteAllLines(Path.Combine(_core.Load().DistributedDir, "nodes"), ["vms-hall:vmsfs-hall:vmsonvif-hall:vmslogger-hall"]);
-    Assert.Equal("vms:vmsfs:vmsonvif:vmslogger,vms-hall:vmsfs-hall:vmsonvif-hall:vmslogger-hall",
+    Assert.Equal("vms:vmsfs:vmsonvif:vmslogger::vmsanalytics,vms-hall:vmsfs-hall:vmsonvif-hall:vmslogger-hall::vmsanalytics-hall",
       _core.Load().Env["MEDIA_SERVER_PAIRS"]);
   }
 
@@ -103,8 +103,9 @@ public sealed class DistributedTests : IDisposable
     Assert.Equal(Role.Node, config.Role);
     Assert.Equal(["consul-agent", "mediamtx"], config.Manifest.Infrastructure.Select(i => i.Name));
     // Exactly the app ids the core's VmsCfg signs tokens for (CorePackage.AppIdPrefixes).
-    Assert.Equal(["vmslogger-hall", "vmsfs-hall", "vmsonvif-hall", "vmsonvif-actors-hall", "vms-hall", "web-vms-hall"],
+    Assert.Equal(["vmslogger-hall", "vmsfs-hall", "vmsonvif-hall", "vmsonvif-actors-hall", "vmsanalytics-hall", "vms-hall", "web-vms-hall"],
       config.Manifest.Apps.Select(a => a.AppId));
+    Assert.Equal("vms-hall", config.App(App(config, "vmsanalytics-hall")).Env["OWN_SERVER_ID"]);
     Assert.Equal(CorePackage.AppIdPrefixes.Select(p => $"{p}-hall").Order(), config.Manifest.Apps.Select(a => a.AppId).Order());
     Assert.Equal("vms-hall", config.App(App(config, "vmsonvif-actors-hall")).Env["OWN_SERVER_ID"]);
     Assert.Equal("vms-hall.dapr", App(config, "vms-hall").SidecarName);
@@ -197,7 +198,8 @@ public sealed class DistributedTests : IDisposable
   public void A_node_holds_tokens_for_its_own_app_ids_only()
   {
     var tokens = Directory.GetFiles(Path.Combine(_node.Load().DistributedDir, "tokens")).Select(Path.GetFileName).Order();
-    Assert.Equal(["vms-hall.token", "vmsfs-hall.token", "vmslogger-hall.token", "vmsonvif-actors-hall.token", "vmsonvif-hall.token", "web-vms-hall.token"], tokens);
+    Assert.Equal(["analytics-worker-hall.token", "vms-hall.token", "vmsanalytics-hall.token", "vmsfs-hall.token",
+      "vmslogger-hall.token", "vmsonvif-actors-hall.token", "vmsonvif-hall.token", "web-vms-hall.token"], tokens);
     Assert.False(Directory.Exists(Path.Combine(_node.Load().DistributedDir, "core")));
   }
 
@@ -334,7 +336,7 @@ public sealed class DistributedTests : IDisposable
         "KEYCLOAK_CLIENT_ID=pubclient\nVMS_WHEP_SESSION_KEY=k\n");
       Add("./name", "yard\n");
       tar.WriteEntry(new GnuTarEntry(TarEntryType.Directory, "./tokens/"));
-      foreach (var app in new[] { "vms", "vmsfs", "vmsonvif", "vmsonvif-actors", "vmslogger", "web-vms" })
+      foreach (var app in new[] { "vms", "vmsfs", "vmsonvif", "vmsonvif-actors", "vmslogger", "web-vms", "vmsanalytics", "analytics-worker" })
         Add($"./tokens/{app}-yard.token", "eyJ.eyJ.sig");
     }
     File.WriteAllLines(other.SiteEnv, ["# a node"]);

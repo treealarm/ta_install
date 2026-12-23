@@ -18,7 +18,7 @@ internal static partial class CorePackage
 
   // The node's app ids VmsCfg signs tokens for (NodePackage.AppIdPrefixes there): services.json has
   // to give a node exactly these, or one of its sidecars gets no certificate.
-  public static readonly string[] AppIdPrefixes = ["vms", "vmsfs", "vmsonvif", "vmsonvif-actors", "vmslogger", "web-vms"];
+  public static readonly string[] AppIdPrefixes = ["vms", "vmsfs", "vmsonvif", "vmsonvif-actors", "vmslogger", "web-vms", "vmsanalytics"];
 
   public const string DefaultNodeAddress = "192.168.1.20";
 
@@ -55,6 +55,10 @@ internal static partial class CorePackage
     files["tls/server.key"] = serverKey;
     foreach (var prefix in AppIdPrefixes)
       files[$"tokens/{prefix}-{name}.token"] = Pki.Token(key, Pki.AppSpiffeId($"{prefix}-{name}"), DateTimeOffset.UtcNow);
+    // The Linux node's analytics worker has no Windows build, so it is not in services.json, but
+    // VmsCfg signs its token in the same package.
+    files[$"tokens/analytics-worker-{name}.token"] =
+      Pki.Token(key, Pki.AppSpiffeId($"analytics-worker-{name}"), DateTimeOffset.UtcNow);
 
     // Laid out as VmsCfg writes it: PAX, sorted, mode 0600, no directory entries.
     var path = Path.Combine(toDir, $"node-{name}.tar.gz");

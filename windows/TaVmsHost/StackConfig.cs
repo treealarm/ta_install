@@ -81,7 +81,10 @@ internal sealed class StackConfig
     var nodes = Path.Combine(DistributedDirOf(data), "nodes");
     if (File.Exists(nodes))
     {
-      var pairs = File.ReadAllLines(nodes).Select(l => l.Trim()).Where(l => l.Length > 0);
+      var pairs = File.ReadAllLines(nodes)
+        .Select(l => l.Trim())
+        .Where(l => l.Length > 0)
+        .Select(WithNodeAnalytics);
       env["MEDIA_SERVER_PAIRS"] = string.Join(',', [Value(env, "MEDIA_SERVER_PAIRS"), .. pairs]);
     }
 
@@ -134,6 +137,18 @@ internal sealed class StackConfig
     if (System.Net.IPAddress.TryParse(Require("DAPR_HOST_IP"), out var ip) && System.Net.IPAddress.IsLoopback(ip))
       throw new InvalidOperationException(
         $"TAVMS_ROLE={Role.Name()} needs DAPR_HOST_IP to be this machine's address on the network, not {ip}");
+  }
+
+  // A package entry from before per-node analytics has four (or five, with roi) parts; the sixth
+  // is the node's agreed analytics id, so its configured row keeps analytics after the upgrade.
+  private static string WithNodeAnalytics(string pair)
+  {
+    var parts = pair.Split(':');
+    if (parts.Length is < 4 or >= 6)
+      return pair;
+    var name = parts[0].StartsWith("vms-", StringComparison.Ordinal) ? parts[0][4..] : parts[0];
+    var roi = parts.Length == 5 ? parts[4] : string.Empty;
+    return $"{parts[0]}:{parts[1]}:{parts[2]}:{parts[3]}:{roi}:vmsanalytics-{name}";
   }
 
   private static string Value(IReadOnlyDictionary<string, string> env, string key) =>

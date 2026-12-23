@@ -248,7 +248,10 @@ A core made with an earlier version signed tokens with Ed25519, which VmsCfg can
 with `core` (after `down` and moving `data/distributed` aside) to take nodes this way.
 
 A node's services carry its name: `vms-hall`, `vmsfs-hall`, `vmsonvif-hall`, `vmsonvif-actors-hall`,
-`vmslogger-hall`, `web-vms-hall`. **Every machine has the web UI**, and each shows the whole
+`vmslogger-hall`, `vmsanalytics-hall` (with `analytics-worker-hall` on Linux), `web-vms-hall`.
+Each node's `VmsAnalytics` serves only that node's cameras: watches, crops and live streams stay on
+the node; identity, sessions and archive search share the core's `ta_analytics` database.
+**Every machine has the web UI**, and each shows the whole
 deployment: open whichever is nearest; users log in at the core's Keycloak and are managed from any
 machine's web under Admin → System → Users. A node's cameras are added with server `vms-hall`;
 ONVIF reaches them from the node.
@@ -282,12 +285,57 @@ publish to the core's.
 - **Firewall on the core**: let the nodes reach PostgreSQL (`POSTGRES_PORT`), RabbitMQ
   (`RABBITMQ_PORT`), Keycloak (`KEYCLOAK_PORT`), Dapr placement (6050) and Sentry (6055), Consul
   (8300, 8301 TCP/UDP), MediaMTX (RTSP 8554, API 9997, WHEP 8889) and the sidecars' internal ports
-  (19011–19028); browsers need web and MediaMTX's WebRTC (8189/UDP). On a node: the other
+  (19011–19031); browsers need web and MediaMTX's WebRTC (8189/UDP). On a node: the other
   machines need Consul (8301 TCP/UDP), the sidecars' internal ports and, with its MediaMTX, its API
   and WHEP (9997, 8889); browsers need web and, with its MediaMTX, 8189/UDP. With
   `network_mode: host` Docker publishes nothing itself, so ufw or nftables rules apply as written.
-- **Not yet in a distributed deployment**: the analytics worker and roitrc
-  (`ta_vms/docs/future_plans/`).
+  The analytics worker binary (`video_a`) listens on `0.0.0.0:50060` (gRPC) and `:8555` (RTSP
+  publish endpoint): these two are for its local sidecar and local media server only — block them
+  from other machines with the firewall; they are not sidecar ports to open.
+- **Not yet in a distributed deployment**: roitrc (`ta_vms/docs/future_plans/`).
+
+### Upgrading to per-node analytics (stage 4)
+
+VmsAnalytics is no longer a singleton: the old `vmsanalyticssingleton` app id and containers are
+replaced by `vmsanalytics` on the core/standalone and `vmsanalytics-<name>` on each node, each with
+`OWN_SERVER_ID`. There is no backward compatibility; upgrade in this order so old and new code
+never share the schema:
+
+1. **Core first.** On the core, stop the old installation (`scripts/distributed.sh down`, or
+   `docker compose down` in the standalone deployment; on Windows the installer stops the old
+   services). This removes the `vmsanalyticssingleton` container/sidecar so its cleanup cannot run
+   against the new schema. Start the new core: VmsCfg applies `0012_node_analytics.sql` and
+   `vmsanalytics` applies `0004_node_ownership.sql` on `ta_analytics`.
+2. **Delete the old queues/token** on the core: in RabbitMQ Management (`127.0.0.1:15672`, the
+   `RABBITMQ_DEFAULT_USER`/`PASS` of `.env`), delete every queue named `vmsanalyticssingleton-*`;
+   remove `data/distributed/tokens/vmsanalyticssingleton.token`.
+3. **Then each node.** An existing node needs a new package from the core's web (Administration →
+   Deployment, "+", with an administrator's password — it carries the Sentry tokens for
+   `vmsanalytics-<name>` and `analytics-worker-<name>`). On the node:
+   `scripts/distributed.sh down`, remove `data/distributed`, join with the new package
+   (`scripts/distributed.sh join <package> <address> [--no-mediamtx]`), then `up`. On Windows use
+   the installer's join with the new package. Until a node is upgraded its web/PTZ/VmsOnvif still
+   address the removed `vmsanalyticssingleton` and log `Unavailable`; its cameras get no analytics
+   during that window, but nothing is written to the analytics database and no data is lost.
+
+A camera that moves between nodes keeps its old detections and crop files on the node that wrote
+them (each row carries its `server_id`); the old crops remain readable through that node. With
+`store_embeddings` off, an archive probe that must re-embed an old crop after a camera move can
+only use the current node's disk and will not find it — leave embeddings on for cameras whose
+history must stay searchable across moves.
+
+### Removing a node that still has analytics data
+
+Deleting a node in Administration → Deployment does not touch `ta_analytics`: rows keep their
+string `server_id` and files stay on the removed machine's disk. Before removing a node, move its
+cameras off it and delete (or purge) their history while the node is still registered — the purge
+fans out to every registered analytics instance and removes rows and files on all of them. If a
+node was already removed with rows left behind, inspect
+`SELECT server_id, count(*), min(detected_at), max(detected_at) FROM detections GROUP BY server_id;`
+(and abandoned `detection_deliveries WHERE detection_id IS NULL`), then either restore the node
+briefly and purge the cameras normally, or delete those rows (detections, their embeddings,
+deliveries; deliveries cascade by `detection_id`) and destroy the removed machine's disk with its
+crop files. Do not re-register a node under the same name before this is done.
 
 ## Building and publishing images
 

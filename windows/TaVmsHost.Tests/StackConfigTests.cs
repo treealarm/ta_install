@@ -20,7 +20,7 @@ public sealed class StackConfigTests : IDisposable
     Assert.Equal("5433", config.Env["POSTGRES_PORT"]);                // site.env over .env
     Assert.Equal(@"D:\Archive", config.Env["VMS_STORAGE_BASE_PATH"]); // site.env over windows.env
     Assert.Equal(_install.Data + @"\logs", config.Env["VMS_LOG_PATH"]);       // ${TAVMS_DATA} expanded
-    Assert.Equal("vms:vmsfs:vmsonvif:vmslogger", config.Env["MEDIA_SERVER_PAIRS"]);
+    Assert.Equal("vms:vmsfs:vmsonvif:vmslogger::vmsanalytics", config.Env["MEDIA_SERVER_PAIRS"]);
   }
 
   [Fact]
@@ -208,9 +208,10 @@ public sealed class StackConfigTests : IDisposable
     var config = Load();
     Assert.Equal(
       ["vmscfg", "vmsmap", "vmsbacnet", "vmsutils", "vmslogger", "vmsfs", "vmssingleton", "vmsonvif", "vmsonvif-actors",
-       "vmsanalyticssingleton", "vmsptztrackingsingleton", "vms", "web-vms"],
+       "vmsanalytics", "vmsptztrackingsingleton", "vms", "web-vms"],
       config.Manifest.Apps.Select(a => a.AppId));
     Assert.Equal("vms", config.App(config.Manifest.Apps.Single(a => a.AppId == "vmsonvif-actors")).Env["OWN_SERVER_ID"]);
+    Assert.Equal("vms", config.App(config.Manifest.Apps.Single(a => a.AppId == "vmsanalytics")).Env["OWN_SERVER_ID"]);
   }
 
   [Fact]

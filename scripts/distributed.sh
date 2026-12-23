@@ -294,11 +294,23 @@ EOF
 
 # This machine's own part of the environment, after the shared part, as one file compose reads.
 write_machine_env() {
-  local role=$1 address=$2 node=$3 mediamtx=${4:-1} pairs
-  pairs="vms:vmsfs:vmsonvif:vmslogger"
+  local role=$1 address=$2 node=$3 mediamtx=${4:-1} pairs worker
+  if [[ $role == core ]]; then
+    # The core runs no roitrc in a distributed deployment, so its roi_id is empty and analytics
+    # is the sixth part.
+    pairs="vms:vmsfs:vmsonvif:vmslogger::vmsanalytics"
+    worker="analytics-worker"
+  else
+    pairs="vms-${node}:vmsfs-${node}:vmsonvif-${node}:vmslogger-${node}::vmsanalytics-${node}"
+    worker="analytics-worker-${node}"
+  fi
   # Nodes that joined a core made before VmsCfg kept the deployment's nodes, listed by the package
-  # command it had then. A node joining now is VmsCfg's alone and is not added here.
-  [[ -f "$DIST/nodes" ]] && pairs+=$(sed 's/^/,/' "$DIST/nodes" | tr -d '\n')
+  # command it had then. A node joining now is VmsCfg's alone and is not added here. They get the
+  # agreed analytics id of their node as the sixth part.
+  [[ -f "$DIST/nodes" ]] && pairs+=$(awk -F: '{
+    name = $1; sub(/^vms-/, "", name);
+    printf ",%s::vmsanalytics-%s", $0, name
+  }' "$DIST/nodes" | tr -d '\n')
   {
     cat "$DIST/shared.env"
     # A profile, not COMPOSE_PROFILES: `up` picks the profiles itself (node-mediamtx), and
@@ -333,7 +345,7 @@ write_machine_env() {
     echo "KEYCLOAK_URL=http://$core:$(env_value KEYCLOAK_PORT)"
     echo "DAPR_PLACEMENT_PORT=6050"
     echo "DAPR_SENTRY_PORT=6055"
-    echo "DAPR_ANALYTICS_WORKER_APP_IDS="
+    echo "DAPR_ANALYTICS_WORKER_APP_IDS=$worker"
     # A node: the core's shared values, last, so that they win over this machine's .env.
     if [[ -f "$DIST/core.env" ]]; then cat "$DIST/core.env"; fi
   } > "$DIST/distributed.env"
@@ -413,7 +425,20 @@ case "${1:-}" in
     ;;
   up|down|ps|logs|pull|restart|stop|start|config|exec)
     [[ -f "$DIST/distributed.env" ]] || die "run 'distributed.sh core' or 'distributed.sh join' first"
-    if [[ $1 == up ]] && grep -qx 'TAVMS_ROLE=core' "$DIST/distributed.env"; then ensure_core_tls; fi
+    if [[ $1 == up ]]; then
+      # Refresh this machine's derived environment and sidecar configurations from the current
+      # compose file: an upgraded core/node picks up new services (per-node analytics and its
+      # worker), their pairs and the worker app ids without repeating `core` or `join`. On the
+      # core the tokens for new app ids are minted from its key here; a node's tokens come in its
+      # package.
+      role=$(sed -n 's/^TAVMS_ROLE=//p' "$DIST/distributed.env")
+      address=$(sed -n 's/^DAPR_HOST_IP=//p' "$DIST/distributed.env")
+      node=$(sed -n 's/^TAVMS_NODE_NAME=//p' "$DIST/distributed.env")
+      mediamtx=$(sed -n 's/^TAVMS_MEDIAMTX=//p' "$DIST/distributed.env")
+      write_machine_env "$role" "$address" "$node" "${mediamtx:-1}"
+      write_sidecars "$role" "$node"
+      if [[ $role == core ]]; then ensure_core_tls; fi
+    fi
     profiles=(--profile "$(sed -n 's/^TAVMS_ROLE=//p' "$DIST/distributed.env")")
     if grep -qx 'TAVMS_ROLE=node' "$DIST/distributed.env" && grep -qx 'TAVMS_MEDIAMTX=1' "$DIST/distributed.env"; then
       profiles+=(--profile node-mediamtx)

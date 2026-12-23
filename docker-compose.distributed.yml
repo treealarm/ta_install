@@ -11,10 +11,12 @@
 # one instance of each corresponding service: the core runs its node services under the standalone
 # app ids, and further nodes run theirs under node-specific ids on separate machines.
 #
-# The core runs everything docker-compose.yml runs, apart from what has no place in a distributed
-# deployment yet (the analytics worker and roitrc), and is a node too, with
-# the standalone app ids (vms, vmsfs, ...). A node runs its own vms/vmsfs/vmsonvif/vmsonvif-actors/
-# vmslogger as <app>-<node name>; its video goes to the core's MediaMTX.
+# The core runs everything docker-compose.yml runs, apart from roitrc (which has no place in a
+# distributed deployment yet), and is a node too, with the standalone app ids (vms, vmsfs, ...).
+# A node runs its own vms/vmsfs/vmsonvif/vmsonvif-actors/vmslogger/vmsanalytics and its analytics
+# worker as <app>-<node name>; its video goes to the core's MediaMTX (unless it runs its own).
+# VmsAnalytics runs per node: watches, workers, crops and live streams stay on the node of the
+# cameras; identity, sessions, search and the delivery journal share the core's ta_analytics.
 
 # Docker keeps a container's output for ever by default (json-file without max-size). The
 # services write their own rotated logs under data/logs; this bounds what `docker compose logs`
@@ -118,7 +120,7 @@ services:
   # distributed.sh insists on.
   postgres:
     <<: *core
-    # PostGIS (VmsMap) + pgvector (VmsAnalyticsSingleton); built from docker/postgres/Dockerfile.
+    # PostGIS (VmsMap) + pgvector (VmsAnalytics); built from docker/postgres/Dockerfile.
     image: treealarm/postgres:latest
     logging: *logging
     network_mode: host
@@ -303,22 +305,45 @@ services:
               "-resources-path", "/dist/components", "-config", "/dist/dapr/vmssingleton.yaml"]
     depends_on: [vmssingleton, consul-server, dapr-sentry, dapr-placement]
 
-  vmsanalyticssingleton:
+  vmsanalytics:
     <<: [*core, *app]
-    image: treealarm/vmsanalyticssingleton:latest
-    environment: { APP_ID: vmsanalyticssingleton, DAPR_HTTP_PORT: "3610", DAPR_GRPC_PORT: "19040" }
+    image: treealarm/vmsanalytics:latest
+    environment: { APP_ID: vmsanalytics, OWN_SERVER_ID: vms, DAPR_ANALYTICS_WORKER_APP_IDS: analytics-worker, DAPR_HTTP_PORT: "3610", DAPR_GRPC_PORT: "19040" }
     depends_on:
       db-init: { condition: service_completed_successfully }
       rabbitmq: { condition: service_healthy }
-  vmsanalyticssingleton-dapr:
+  vmsanalytics-dapr:
     <<: [*core, *sidecar]
-    environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/vmsanalyticssingleton.token }
-    command: ["./daprd", "-app-id", "vmsanalyticssingleton", "-app-port", "${ANALYTICS_VMS_PORT}", "-app-protocol", "grpc",
+    environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/vmsanalytics.token }
+    command: ["./daprd", "-app-id", "vmsanalytics", "-app-port", "${ANALYTICS_VMS_PORT}", "-app-protocol", "grpc",
               "-dapr-http-port", "3610", "-dapr-grpc-port", "19040", "-dapr-internal-grpc-port", "19021", "-metrics-port", "9200",
               "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
               "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
-              "-resources-path", "/dist/components", "-config", "/dist/dapr/vmsanalyticssingleton.yaml"]
-    depends_on: [vmsanalyticssingleton, consul-server, dapr-sentry]
+              "-resources-path", "/dist/components", "-config", "/dist/dapr/vmsanalytics.yaml"]
+    depends_on: [vmsanalytics, consul-server, dapr-sentry]
+
+  analytics-worker:
+    <<: [*core, *app]
+    image: treealarm/analytics-worker:latest
+    environment:
+      ANALYTICS_GRPC_PORT: "50060"
+      ANALYTICS_DEVICE: CPU
+      ANALYTICS_VIDEO_DECODER: "${ANALYTICS_VIDEO_DECODER}"
+      ANALYTICS_REID_EMBED_INTERVAL_SEC: "${ANALYTICS_REID_EMBED_INTERVAL_SEC}"
+      ANALYTICS_STUB_SYNTHETIC_DETECTIONS: "false"
+      ANALYTICS_ADVERTISE_HOST: "${DAPR_HOST_IP}"
+    depends_on:
+      db-init: { condition: service_completed_successfully }
+      rabbitmq: { condition: service_healthy }
+  analytics-worker-dapr:
+    <<: [*core, *sidecar]
+    environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: /dist/tokens/analytics-worker.token }
+    command: ["./daprd", "-app-id", "analytics-worker", "-app-port", "50060", "-app-protocol", "grpc",
+              "-dapr-http-port", "3620", "-dapr-grpc-port", "19046", "-dapr-internal-grpc-port", "19031", "-metrics-port", "9210",
+              "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
+              "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
+              "-resources-path", "/dist/components", "-config", "/dist/dapr/analytics-worker.yaml"]
+    depends_on: [analytics-worker, consul-server, dapr-sentry]
 
   vmsptztrackingsingleton:
     <<: [*core, *app]
@@ -512,6 +537,40 @@ services:
               "-placement-host-address", "${CORE_ADDRESS}:${DAPR_PLACEMENT_PORT}",
               "-resources-path", "/dist/components", "-config", "/dist/dapr/vmsonvif-actors-${TAVMS_NODE_NAME}.yaml"]
     depends_on: [node-vmsonvif-actors, consul-agent]
+
+  node-vmsanalytics:
+    <<: [*node, *app]
+    image: treealarm/vmsanalytics:latest
+    environment: { APP_ID: "vmsanalytics-${TAVMS_NODE_NAME}", OWN_SERVER_ID: "vms-${TAVMS_NODE_NAME}", DAPR_ANALYTICS_WORKER_APP_IDS: "analytics-worker-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3610", DAPR_GRPC_PORT: "19040" }
+  node-vmsanalytics-dapr:
+    <<: [*node, *sidecar]
+    environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: "/dist/tokens/vmsanalytics-${TAVMS_NODE_NAME}.token" }
+    command: ["./daprd", "-app-id", "vmsanalytics-${TAVMS_NODE_NAME}", "-app-port", "${ANALYTICS_VMS_PORT}", "-app-protocol", "grpc",
+              "-dapr-http-port", "3610", "-dapr-grpc-port", "19040", "-dapr-internal-grpc-port", "19021", "-metrics-port", "9200",
+              "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
+              "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
+              "-resources-path", "/dist/components", "-config", "/dist/dapr/vmsanalytics-${TAVMS_NODE_NAME}.yaml"]
+    depends_on: [node-vmsanalytics, consul-agent]
+
+  node-analytics-worker:
+    <<: [*node, *app]
+    image: treealarm/analytics-worker:latest
+    environment:
+      ANALYTICS_GRPC_PORT: "50060"
+      ANALYTICS_DEVICE: CPU
+      ANALYTICS_VIDEO_DECODER: "${ANALYTICS_VIDEO_DECODER}"
+      ANALYTICS_REID_EMBED_INTERVAL_SEC: "${ANALYTICS_REID_EMBED_INTERVAL_SEC}"
+      ANALYTICS_STUB_SYNTHETIC_DETECTIONS: "false"
+      ANALYTICS_ADVERTISE_HOST: "${DAPR_HOST_IP}"
+  node-analytics-worker-dapr:
+    <<: [*node, *sidecar]
+    environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: "/dist/tokens/analytics-worker-${TAVMS_NODE_NAME}.token" }
+    command: ["./daprd", "-app-id", "analytics-worker-${TAVMS_NODE_NAME}", "-app-port", "50060", "-app-protocol", "grpc",
+              "-dapr-http-port", "3620", "-dapr-grpc-port", "19046", "-dapr-internal-grpc-port", "19031", "-metrics-port", "9210",
+              "-dapr-listen-addresses", "127.0.0.1", "-dapr-internal-grpc-listen-address", "${DAPR_HOST_IP}", "-metrics-listen-address", "127.0.0.1",
+              "-enable-mtls", "-sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}",
+              "-resources-path", "/dist/components", "-config", "/dist/dapr/analytics-worker-${TAVMS_NODE_NAME}.yaml"]
+    depends_on: [node-analytics-worker, consul-agent]
 
   # An operator opens any machine's web and sees the whole deployment; users are managed there too.
   node-web_vms:
