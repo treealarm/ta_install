@@ -21,13 +21,14 @@
   // The PostGIS binaries are laid over the PostgreSQL directory (bin, lib, share\extension):
   // CREATE EXTENSION postgis needs them, and the map database calls it. Built for PostgreSQL 18,
   // the major the installer pins; a bundle for another major would load the wrong postgres.exe
-  // API and fail at first use.
+  // API and fail at first use. download.osgeo.org replaced the archive in place on 2026-11-27
+  // without changing its name or version; the hash is the one the server has offered since.
   "postgis": {
     "version": "3.7.0",
     "license": "GPL-2.0-or-later",
     "licenseFile": "licenses\\PostGIS.txt",
     "url": "https://download.osgeo.org/postgis/windows/pg18/postgis-bundle-pg18-3.7.0x64.zip",
-    "sha256": "fa3db8060d8d376e869d961659bf4eff326c0d99a731396701af61a13dc12a40"
+    "sha256": "c24d2407b4a5b8a7511d8e6f400de0bac8c214d93323b409516eab89bb474077"
   },
   // pgvector gives VmsAnalytics its `vector` column; CREATE EXTENSION vector fails
   // without vector.dll in pgsql\lib and vector.control / vector--*.sql in pgsql\share\extension.
