@@ -40,13 +40,9 @@ public sealed class StackConfigTests : IDisposable
   }
 
   [Fact]
-  public void Sidecar_ports_are_unique_on_the_one_localhost()
+  public void Every_fixed_port_on_the_one_localhost_is_unique()
   {
-    var config = Load();
-    var ports = config.Manifest.Apps
-      .SelectMany(a => new[] { a.DaprHttpPort, a.DaprGrpcPort, a.DaprInternalGrpcPort, a.MetricsPort, config.AppPort(a) })
-      .ToList();
-    Assert.Equal(ports.Count, ports.Distinct().Count());
+    Assert.Empty(FixedPorts.Duplicates(Load()));
   }
 
   // Windows reserves ports above 49152 for Hyper-V, WSL and WinNAT, per machine and per boot; one

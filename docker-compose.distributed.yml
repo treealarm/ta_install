@@ -94,7 +94,7 @@ services:
     user: "${TAVMS_UID}:${TAVMS_GID}"
     command: ["./sentry", "--config", "/dist/sentry/config.yaml", "--issuer-credentials", "/dist/sentry",
               "--trust-domain", "localhost", "--port", "${DAPR_SENTRY_PORT}", "--listen-address", "${DAPR_HOST_IP}",
-              "--healthz-port", "6061", "--metrics-port", "9209"]
+              "--healthz-port", "6061", "--metrics-port", "9212"]
     volumes:
       - ./data/distributed:/dist:ro
 
@@ -106,7 +106,7 @@ services:
     restart: unless-stopped
     user: "${TAVMS_UID}:${TAVMS_GID}"
     command: ["./placement", "--port", "${DAPR_PLACEMENT_PORT}", "--listen-address", "${DAPR_HOST_IP}",
-              "--healthz-port", "6051", "--metrics-port", "9208",
+              "--healthz-port", "6051", "--metrics-port", "9211",
               "--tls-enabled", "--trust-anchors-file", "/dist/sentry/ca.crt",
               "--sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}"]
     environment:

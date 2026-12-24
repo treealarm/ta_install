@@ -60,7 +60,7 @@
       "args": ["--config", "${TAVMS_DATA}\\distributed\\sentry\\config.yaml",
                "--issuer-credentials", "${TAVMS_DATA}\\distributed\\sentry", "--trust-domain", "localhost",
                "--port", "${DAPR_SENTRY_PORT}", "--listen-address", "${DAPR_HOST_IP}",
-               "--healthz-port", "6061", "--metrics-port", "9209"],
+               "--healthz-port", "6061", "--metrics-port", "9212"],
       "readyPort": "${DAPR_SENTRY_PORT}",
       "readyAddress": "${DAPR_HOST_IP}"
     },
@@ -71,8 +71,11 @@
       "exe": "dapr\\placement.exe",
       // Loopback only: every sidecar is on this machine. Health and metrics moved off their
       // defaults (8080, 9090), the two ports most likely to be taken on a customer's machine.
+      // Metrics (9211, and Sentry's 9212) stay above the app sidecars' 9190-9210 table in
+      // ta_vms's dotnet/dapr.yaml: on this one localhost 9208 was vmsbacnet's sidecar metrics,
+      // which left that sidecar unable to bind and restarting forever.
       "args": ["--port", "${DAPR_PLACEMENT_PORT}", "--listen-address", "127.0.0.1",
-               "--healthz-port", "6051", "--healthz-listen-address", "127.0.0.1", "--metrics-port", "9208"],
+               "--healthz-port", "6051", "--healthz-listen-address", "127.0.0.1", "--metrics-port", "9211"],
       "readyPort": "${DAPR_PLACEMENT_PORT}"
     },
     {
@@ -81,7 +84,7 @@
       "roles": ["core"],
       "exe": "dapr\\placement.exe",
       "args": ["--port", "${DAPR_PLACEMENT_PORT}", "--listen-address", "${DAPR_HOST_IP}",
-               "--healthz-port", "6051", "--healthz-listen-address", "127.0.0.1", "--metrics-port", "9208",
+               "--healthz-port", "6051", "--healthz-listen-address", "127.0.0.1", "--metrics-port", "9211",
                "--tls-enabled", "--trust-anchors-file", "${TAVMS_DATA}\\distributed\\sentry\\ca.crt",
                "--sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}"],
       "env": { "DAPR_SENTRY_TOKEN_FILE": "${TAVMS_DATA}\\distributed\\tokens\\dapr-placement.token" },
