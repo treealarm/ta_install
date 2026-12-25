@@ -187,6 +187,48 @@ public sealed class DistributedTests : IDisposable
   }
 
   [Fact]
+  public void JoinRefusesToInventFilesystemDatabaseCredentialsOverAnInitialisedPostgres()
+  {
+    using var other = new Installation();
+    File.WriteAllLines(other.SiteEnv, ["# site.env of a node"]);
+    var postgresDir = Path.Combine(other.Data, "postgres");
+    Directory.CreateDirectory(postgresDir);
+    File.WriteAllText(Path.Combine(postgresDir, "PG_VERSION"), "18\n");
+    var package = CorePackage.Make(_core.Load(), "yard", _core.Data);
+
+    var error = Assert.Throws<InvalidOperationException>(
+      () => Distributed.Join(other.Load(), package, NodeAddress, mediaMtx: true, TextWriter.Null));
+
+    Assert.Contains("already initialised", error.Message);
+    Assert.Contains("POSTGRES_FS_PASSWORD", error.Message);
+    Assert.False(Directory.Exists(Path.Combine(other.Data, "distributed")));
+  }
+
+  [Fact]
+  public void A_node_keeps_the_saved_filesystem_database_block_over_an_initialised_postgres()
+  {
+    using var other = new Installation();
+    File.WriteAllLines(other.SiteEnv, [
+      "# site.env of a node",
+      "POSTGRES_FS_HOST=127.0.0.1",
+      "POSTGRES_FS_PORT=5440",
+      "POSTGRES_FS_USER=postgres",
+      "POSTGRES_FS_PASSWORD=saved-password",
+      "POSTGRES_FS_DB=ta_fs",
+    ]);
+    var postgresDir = Path.Combine(other.Data, "postgres");
+    Directory.CreateDirectory(postgresDir);
+    File.WriteAllText(Path.Combine(postgresDir, "PG_VERSION"), "18\n");
+    var package = CorePackage.Make(_core.Load(), "yard", _core.Data);
+
+    Distributed.Join(other.Load(), package, NodeAddress, mediaMtx: true, TextWriter.Null);
+
+    var node = other.Load();
+    Assert.Equal("5440", node.Env["POSTGRES_FS_PORT"]);
+    Assert.Equal("saved-password", node.Env["POSTGRES_FS_PASSWORD"]);
+  }
+
+  [Fact]
   public void A_node_finds_each_of_the_cores_services_where_its_package_says()
   {
     // A core whose services sit behind addresses of their own, as in a cluster.

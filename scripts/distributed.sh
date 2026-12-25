@@ -292,19 +292,34 @@ EOF
   echo "  $(tls_fingerprint)"
 }
 
+# Whether a PostgreSQL cluster already exists under data/postgres. The image mounts the volume at
+# /var/lib/postgresql and keeps PGDATA in a versioned subdirectory (/var/lib/postgresql/18/docker
+# for PostgreSQL 18), so checking only PG_VERSION at the mount root misses the real cluster. The
+# versioned directory itself is checked rather than a file inside PGDATA, whose 0700 mode a normal
+# user cannot traverse.
+postgres_initialised() {
+  [[ -f data/postgres/PG_VERSION ]] && return 0
+  compgen -G 'data/postgres/*/docker' >/dev/null
+}
+
+validate_node_env_file() {
+  local file=$1 key
+  for key in POSTGRES_FS_HOST POSTGRES_FS_PORT POSTGRES_FS_USER POSTGRES_FS_PASSWORD POSTGRES_FS_DB; do
+    if ! grep -Eq "^[[:space:]]*$key=[[:space:]]*[^[:space:]]" "$file"; then
+      die "$file is missing or has an empty $key; restore this node's complete database block instead of falling back to the core"
+    fi
+  done
+}
+
 # The node's own filesystem database: its local PostgreSQL, created once at join and kept on every
 # 'up'. Never a DSN; the services read POSTGRES_FS_* from distributed.env (write_machine_env).
 ensure_node_env() {
-  local file=$DIST/node.env key
+  local file=$DIST/node.env
   if [[ -f $file ]]; then
-    for key in POSTGRES_FS_HOST POSTGRES_FS_PORT POSTGRES_FS_USER POSTGRES_FS_PASSWORD POSTGRES_FS_DB; do
-      if ! grep -Eq "^[[:space:]]*$key=.+" "$file"; then
-        die "$file is missing $key; restore this node's complete database block instead of falling back to the core"
-      fi
-    done
+    validate_node_env_file "$file"
     return 0
   fi
-  if [[ -f data/postgres/PG_VERSION ]]; then
+  if postgres_initialised; then
     die "$file is missing but data/postgres is already initialised; restore $file (at least POSTGRES_FS_USER and POSTGRES_FS_PASSWORD) from backup — a generated password would not change the existing PostgreSQL account"
   fi
   (
@@ -413,12 +428,13 @@ fetch_package() {
 }
 
 cmd_join() {
-  local usage="usage: distributed.sh join (<package> | --core <core address[:port]> --name <node>) <this machine address> [--no-mediamtx]"
-  local package="" core="" name="" address="" mediamtx=1
+  local usage="usage: distributed.sh join (<package> | --core <core address[:port]> --name <node>) <this machine address> [--no-mediamtx] [--node-env <file>]"
+  local package="" core="" name="" address="" mediamtx=1 node_env=""
   while (($#)); do
     case "$1" in
       --core) core=${2:?$usage}; shift 2 ;;
       --name) name=${2:?$usage}; shift 2 ;;
+      --node-env) node_env=${2:?$usage}; shift 2 ;;
       --no-mediamtx) mediamtx=0; shift ;;
       -*) die "unknown option '$1'" ;;
       *) if [[ -z $core && -z $package ]]; then package=$1; elif [[ -z $address ]]; then address=$1; else die "$usage"; fi; shift ;;
@@ -426,6 +442,14 @@ cmd_join() {
   done
   [[ -n $address && ( -n $package || ( -n $core && -n $name ) ) ]] || die "$usage"
   [[ ! -e "$DIST" ]] || die "$DIST exists: this machine is part of a deployment already"
+  # Validate the saved database block before enrolling with the core or creating $DIST: a join
+  # that fails later leaves a directory that blocks a retry and an up that cannot run.
+  if [[ -n $node_env ]]; then
+    [[ -f $node_env ]] || die "saved node database block '$node_env' does not exist"
+    validate_node_env_file "$node_env"
+  elif postgres_initialised; then
+    die "data/postgres is already initialised but no saved node.env was given; pass the block from backup with --node-env <file> — a generated password would not change the existing PostgreSQL account"
+  fi
   umask 077
   if [[ -n $core ]]; then
     package=$(mktemp); trap "rm -f -- '$package'" EXIT
@@ -433,6 +457,10 @@ cmd_join() {
   fi
   mkdir -p "$DIST/tokens"
   tar -xzf "$package" -C "$DIST"
+  if [[ -n $node_env ]]; then
+    cp -- "$node_env" "$DIST/node.env"
+    chmod 600 "$DIST/node.env"
+  fi
   # The core's passwords and ports go into distributed.env (write_machine_env), on top of this
   # machine's own .env, so that this node's services and components use the same as the core's.
   [[ -f "$DIST/core.env" ]] || die "$package has no core.env"

@@ -262,7 +262,9 @@ ONVIF reaches them from the node.
 before `vmsfs-<name>` starts; its connection block is generated once at `join` into
 `data/distributed/node.env` and appended to `distributed.env` on every `up`. If `node.env` is lost
 while `data/postgres` is already initialised, `up`/`join` stops and asks to restore the block from
-backup rather than generating a new password PostgreSQL would reject. The core's `ta_fs`
+backup rather than generating a new password PostgreSQL would reject; `join` validates a saved
+block passed with `--node-env <file>` before enrolling with the core or creating `data/distributed`.
+The core's `ta_fs`
 stays the archive database of the core's own node. Shared databases (`ta_cfg`, `ta_state`,
 `ta_analytics`, ...) and RabbitMQ remain on the core.
 

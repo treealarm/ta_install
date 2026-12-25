@@ -255,6 +255,9 @@ internal static class Distributed
     var missing = apps.Where(a => !files.ContainsKey($"tokens/{a.AppId}.token")).Select(a => a.AppId).ToList();
     if (missing.Count > 0)
       throw new InvalidDataException($"{packagePath}: no token for {string.Join(", ", missing)}");
+    // Validate the node's database block before creating any file: losing it over an initialised
+    // PostgreSQL must stop the join, not generate a password the existing cluster will reject.
+    var nodeDatabase = NodeDatabaseBlock(config);
 
     DirectoryAcl.Restrict(dir, serviceReads: true);
     Directory.CreateDirectory(Path.Combine(dir, "tokens"));
@@ -276,7 +279,7 @@ internal static class Distributed
       ("KEYCLOAK_URL", CoreService(core, "KEYCLOAK_URL", KeycloakUrl(shared["CORE_ADDRESS"], core["KEYCLOAK_PORT"]))),
       // services.json "when" of mediamtx.
       ("TAVMS_MEDIAMTX", mediaMtx ? "1" : "0"),
-      ..NodeDatabaseBlock(config),
+      ..nodeDatabase,
     ];
     // What the web presents on the LAN (web_srv's TlsEndpoint). A package from a core made before it
     // had a certificate authority carries none: the web then listens on plain HTTP on every address,
@@ -293,22 +296,46 @@ internal static class Distributed
 
   // The node's own filesystem database (ta_fs on its local PostgreSQL), written once into site.env.
   // The installer's New-SiteEnv normally generates it before join; a direct join, or a node joined
-  // before the block existed, gets the missing values generated here. Never a DSN.
-  private static IEnumerable<(string Key, string Value)> NodeDatabaseBlock(StackConfig config)
+  // before the block existed, gets the missing values generated here only while PostgreSQL has not
+  // been initialised yet. Once its cluster exists, the credentials are already fixed in it; losing
+  // the block must ask for the saved values instead of inventing ones the server will refuse.
+  // Never a DSN.
+  private static List<(string Key, string Value)> NodeDatabaseBlock(StackConfig config)
   {
     string Existing(string key) =>
       config.Env.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value) ? value : "";
+
+    var keys = new[]
+    {
+      "POSTGRES_FS_HOST",
+      "POSTGRES_FS_PORT",
+      "POSTGRES_FS_USER",
+      "POSTGRES_FS_PASSWORD",
+      "POSTGRES_FS_DB",
+    };
+    var postgresInitialized = File.Exists(Path.Combine(config.Data, "postgres", "PG_VERSION"));
+    if (postgresInitialized)
+    {
+      var missingBlock = keys.Where(key => Existing(key).Length == 0).ToList();
+      if (missingBlock.Count > 0)
+        throw new InvalidOperationException(
+          $"{Path.Combine(config.Data, "postgres")} is already initialised but site.env is missing " +
+          $"{string.Join(", ", missingBlock)}; restore the node's database block from backup instead of generating credentials");
+    }
 
     var host = Existing("POSTGRES_FS_HOST");
     var port = Existing("POSTGRES_FS_PORT");
     var user = Existing("POSTGRES_FS_USER");
     var password = Existing("POSTGRES_FS_PASSWORD");
     var database = Existing("POSTGRES_FS_DB");
-    yield return ("POSTGRES_FS_HOST", host.Length > 0 ? host : "127.0.0.1");
-    yield return ("POSTGRES_FS_PORT", port.Length > 0 ? port : FreePort(5432).ToString(CultureInfo.InvariantCulture));
-    yield return ("POSTGRES_FS_USER", user.Length > 0 ? user : "postgres");
-    yield return ("POSTGRES_FS_PASSWORD", password.Length > 0 ? password : NewSecret());
-    yield return ("POSTGRES_FS_DB", database.Length > 0 ? database : "ta_fs");
+    return
+    [
+      ("POSTGRES_FS_HOST", host.Length > 0 ? host : "127.0.0.1"),
+      ("POSTGRES_FS_PORT", port.Length > 0 ? port : FreePort(5432).ToString(CultureInfo.InvariantCulture)),
+      ("POSTGRES_FS_USER", user.Length > 0 ? user : "postgres"),
+      ("POSTGRES_FS_PASSWORD", password.Length > 0 ? password : NewSecret()),
+      ("POSTGRES_FS_DB", database.Length > 0 ? database : "ta_fs"),
+    ];
   }
 
   private static int FreePort(int start)

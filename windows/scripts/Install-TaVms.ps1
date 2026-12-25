@@ -163,6 +163,9 @@ function Wait-Until([string] $what, [int] $seconds, [scriptblock] $test) {
 # environment before site.env exists.
 function Resolve-Role {
   $site = Join-Path $DataDir 'config\site.env'
+  if (-not (Test-Path $site) -and (Test-Path (Join-Path $DataDir 'postgres\PG_VERSION'))) {
+    throw "$site is missing while $(Join-Path $DataDir 'postgres') is already initialised; restore site.env from backup instead of guessing the role or generating credentials"
+  }
   $current = $null
   if (Test-Path $site) {
     $current = 'standalone'
@@ -283,7 +286,16 @@ function New-SiteEnv([string] $path) {
   }
 
   if (Test-Path $path) {
-    $present = @(Get-Content $path | Where-Object { $_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=' } | ForEach-Object { $Matches[1] })
+    # A key with an empty value is not a usable credential: treat it as missing so the guard
+    # below catches POSTGRES_FS_PASSWORD= and a later write supplies a real value.
+    $present = @(Get-Content $path | ForEach-Object {
+      if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') {
+        $name = $Matches[1]
+        $value = $Matches[2].Trim()
+        if ($value -eq '""' -or $value -eq "''") { $value = '' }
+        if ($value) { $name }
+      }
+    })
     if ($postgresInitialized) {
       $missingCredentials = @()
       foreach ($key in 'POSTGRES_FS_USER', 'POSTGRES_FS_PASSWORD') {
