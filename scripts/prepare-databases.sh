@@ -147,6 +147,10 @@ created=0
 for var in "${db_vars[@]}"; do
   name="${!var}"
   if [ -z "$name" ]; then
+    if [ "$ROLE" = "node" ]; then
+      echo "   [fail] $var is set but empty — a node requires its own database name" >&2
+      exit 1
+    fi
     echo "   [warn] $var is set but empty — skipped"
     continue
   fi

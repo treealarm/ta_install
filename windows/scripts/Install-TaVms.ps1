@@ -274,8 +274,25 @@ function New-SiteEnv([string] $path) {
     if ($panelAddress) { $generated['BACNET_LOCAL_IP'] = { $panelAddress } }
   }
 
+  # Generated credentials must match the PostgreSQL cluster already initialised in this data
+  # directory: initdb only sets the password on its first run. Losing site.env while keeping the
+  # cluster must be reported, not papered over with a new password the server will reject.
+  $postgresInitialized = $TheRole -eq 'node' -and (Test-Path (Join-Path $DataDir 'postgres\PG_VERSION'))
+  if ($postgresInitialized -and -not (Test-Path $path)) {
+    throw "$path is missing while $(Join-Path $DataDir 'postgres') is already initialised; restore site.env (at least POSTGRES_FS_USER and POSTGRES_FS_PASSWORD) from backup instead of generating new credentials"
+  }
+
   if (Test-Path $path) {
     $present = @(Get-Content $path | Where-Object { $_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=' } | ForEach-Object { $Matches[1] })
+    if ($postgresInitialized) {
+      $missingCredentials = @()
+      foreach ($key in 'POSTGRES_FS_USER', 'POSTGRES_FS_PASSWORD') {
+        if ($present -notcontains $key) { $missingCredentials += $key }
+      }
+      if ($missingCredentials.Count -gt 0) {
+        throw "$path is missing $($missingCredentials -join ', ') while $(Join-Path $DataDir 'postgres') is already initialised; restore these values from backup instead of generating credentials"
+      }
+    }
     $missing = @($generated.Keys | Where-Object { $present -notcontains $_ })
     if ($missing.Count -eq 0) {
       Write-Step "$path exists, kept"

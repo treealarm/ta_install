@@ -98,6 +98,9 @@ internal static partial class Infrastructure
         continue;
       if (string.IsNullOrWhiteSpace(value))
       {
+        if (role == Role.Node)
+          throw new InvalidOperationException(
+            $"{key} is set but empty: a node requires its own filesystem database name");
         log.LogWarning("{Variable} is set but empty, skipped", key);
         continue;
       }

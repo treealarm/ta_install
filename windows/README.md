@@ -95,6 +95,9 @@ other change of role takes an uninstall first. An upgrade keeps the role.
   added with server `vms-hall`; ONVIF reaches them from the node. A node keeps its own PostgreSQL
   on the loopback for its `ta_fs` archive database (`POSTGRES_FS_*` in `site.env`), and uses the
   core's PostgreSQL for the shared databases; it runs no RabbitMQ or Keycloak, using the core's.
+  If `site.env` is lost while `postgres` data is already initialised, the installer stops and asks
+  to restore the `POSTGRES_FS_USER`/`POSTGRES_FS_PASSWORD` values instead of generating new ones
+  PostgreSQL would reject.
   `vmsanalytics` runs on every node in ONVIF-only mode
   (no analytics worker build on Windows): camera-reported boxes and ONVIF events work, CV
   detections do not.

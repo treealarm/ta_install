@@ -106,6 +106,18 @@ public sealed class InfrastructureTests
   }
 
   [Fact]
+  public void A_node_with_an_empty_filesystem_database_name_fails_fast()
+  {
+    var env = NodeEnv();
+    env["POSTGRES_FS_DB"] = string.Empty;
+
+    var error = Assert.Throws<InvalidOperationException>(
+      () => Infrastructure.DatabaseNames(env, NullLogger.Instance, Role.Node));
+
+    Assert.Contains("POSTGRES_FS_DB", error.Message);
+  }
+
+  [Fact]
   public void A_node_block_with_a_non_numeric_port_is_refused()
   {
     var env = NodeEnv();

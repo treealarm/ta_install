@@ -295,8 +295,18 @@ EOF
 # The node's own filesystem database: its local PostgreSQL, created once at join and kept on every
 # 'up'. Never a DSN; the services read POSTGRES_FS_* from distributed.env (write_machine_env).
 ensure_node_env() {
-  local file=$DIST/node.env
-  [[ -f $file ]] && return 0
+  local file=$DIST/node.env key
+  if [[ -f $file ]]; then
+    for key in POSTGRES_FS_HOST POSTGRES_FS_PORT POSTGRES_FS_USER POSTGRES_FS_PASSWORD POSTGRES_FS_DB; do
+      if ! grep -Eq "^[[:space:]]*$key=.+" "$file"; then
+        die "$file is missing $key; restore this node's complete database block instead of falling back to the core"
+      fi
+    done
+    return 0
+  fi
+  if [[ -f data/postgres/PG_VERSION ]]; then
+    die "$file is missing but data/postgres is already initialised; restore $file (at least POSTGRES_FS_USER and POSTGRES_FS_PASSWORD) from backup — a generated password would not change the existing PostgreSQL account"
+  fi
   (
     umask 077
     cat > "$file" <<EOF

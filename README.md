@@ -219,7 +219,8 @@ provider.
 `docker-compose.yml` is one machine. To spread a deployment over several — a **core** with the
 infrastructure and the system-wide services, and **nodes**, each with its own cameras, recording
 and ONVIF — use `docker-compose.distributed.yml` through `scripts/distributed.sh` (Linux hosts;
-needs `openssl`, `jq`, `curl` and `perl`). The core is a node too.
+needs `openssl`, `jq`, `curl`, `perl` and Docker Compose v2.24 or newer for the `env_file` long
+syntax with `required: false`). The core is a node too.
 
 ```sh
 # on the core: set POSTGRES_PASSWORD and RABBITMQ_DEFAULT_PASS in .env first (nodes reach both)
@@ -259,7 +260,9 @@ ONVIF reaches them from the node.
 **A node keeps its own archive database.** `ta_fs` lives on the node's local PostgreSQL
 (`node-postgres`, loopback only, port `POSTGRES_FS_PORT`, default 5432), created by `node-db-init`
 before `vmsfs-<name>` starts; its connection block is generated once at `join` into
-`data/distributed/node.env` and appended to `distributed.env` on every `up`. The core's `ta_fs`
+`data/distributed/node.env` and appended to `distributed.env` on every `up`. If `node.env` is lost
+while `data/postgres` is already initialised, `up`/`join` stops and asks to restore the block from
+backup rather than generating a new password PostgreSQL would reject. The core's `ta_fs`
 stays the archive database of the core's own node. Shared databases (`ta_cfg`, `ta_state`,
 `ta_analytics`, ...) and RabbitMQ remain on the core.
 
