@@ -92,8 +92,10 @@ other change of role takes an uninstall first. An upgrade keeps the role.
 
 - **A node's services carry its name**: `vms-hall`, `vmsfs-hall`, `vmsonvif-hall`,
   `vmsonvif-actors-hall`, `vmslogger-hall`, `vmsanalytics-hall`, `web-vms-hall`. Its cameras are
-  added with server `vms-hall`; ONVIF reaches them from the node. A node runs no PostgreSQL,
-  RabbitMQ or Keycloak: it uses the core's. `vmsanalytics` runs on every node in ONVIF-only mode
+  added with server `vms-hall`; ONVIF reaches them from the node. A node keeps its own PostgreSQL
+  on the loopback for its `ta_fs` archive database (`POSTGRES_FS_*` in `site.env`), and uses the
+  core's PostgreSQL for the shared databases; it runs no RabbitMQ or Keycloak, using the core's.
+  `vmsanalytics` runs on every node in ONVIF-only mode
   (no analytics worker build on Windows): camera-reported boxes and ONVIF events work, CV
   detections do not.
 - **Every machine has the web interface**, and each shows the whole deployment; users log in at the
@@ -147,7 +149,7 @@ Three Windows services:
 
 | Service | What |
 |---|---|
-| `TaVms.Postgres` | PostgreSQL, as NetworkService, on the loopback interface; on a core on every interface |
+| `TaVms.Postgres` | PostgreSQL, as NetworkService, on the loopback interface (a node's own `ta_fs` database); on a core on every interface |
 | `TaVms.RabbitMQ` | RabbitMQ (the Dapr pub/sub broker), on the loopback interface; on a core also at `DAPR_HOST_IP` |
 | `TaVmsHost` ("TreeAlarm VMS") | everything else, as LocalService |
 
@@ -164,6 +166,9 @@ cards PostgreSQL is reachable from all of those subnets, not only the deployment
 `TaVmsHost` is a supervisor (`windows/TaVmsHost`). It waits until PostgreSQL and RabbitMQ answer,
 creates the databases `POSTGRES_*_DB` names, writes the Dapr components, and then starts Dapr
 placement, MediaMTX, and every service behind its own `daprd` — in that order — as child processes.
+On a node it waits for and creates only its own `POSTGRES_FS_*` database, starts `vmsfs-<name>`
+before waiting for the core's PostgreSQL and RabbitMQ, and bounds that wait (as it bounds the
+sidecar readiness wait): an unreachable core does not keep the node's `vmsfs` from starting.
 Whatever exits is started again (1 s, 2 s, 4 s … 30 s apart). Stopping the service stops them in
 reverse order. From an elevated console:
 

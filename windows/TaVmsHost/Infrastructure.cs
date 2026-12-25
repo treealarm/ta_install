@@ -32,11 +32,26 @@ internal static partial class Infrastructure
 
   internal sealed record WantedDatabase(string Variable, string Name, PostgresServer Server);
 
-  // Waits for every PostgreSQL server the environment names: the core's/standalone's shared one,
-  // or, on a node, the node's own POSTGRES_FS_* server.
-  public static async Task WaitForPostgresAsync(StackConfig c, ILogger log, CancellationToken ct)
+  // Waits for every PostgreSQL server the environment names: on a node its own POSTGRES_FS_*
+  // server (the one its databases are created on); on a core or standalone the shared server.
+  public static Task WaitForPostgresAsync(StackConfig c, ILogger log, CancellationToken ct) =>
+    WaitForServersAsync(WantedDatabases(c.Env, c.Role, log).Select(d => d.Server), log, ct);
+
+  // Waits for the shared PostgreSQL (POSTGRES_HOST/PORT/USER/PASSWORD) even on a node, where it is
+  // the core's: needed by the sidecars' state store and the shared databases, but not by the node's
+  // own ta_fs.
+  public static Task WaitForSharedPostgresAsync(StackConfig c, ILogger log, CancellationToken ct)
   {
-    foreach (var server in WantedDatabases(c.Env, c.Role, log).Select(d => d.Server).DistinctBy(s => s.Key))
+    var server = new PostgresServer(
+      c.Require("POSTGRES_HOST"), c.RequirePort("POSTGRES_PORT"),
+      c.Require("POSTGRES_USER"), c.Require("POSTGRES_PASSWORD"));
+    return WaitForServersAsync([server], log, ct);
+  }
+
+  private static async Task WaitForServersAsync(
+    IEnumerable<PostgresServer> servers, ILogger log, CancellationToken ct)
+  {
+    foreach (var server in servers.DistinctBy(s => s.Key))
     {
       await RetryAsync($"PostgreSQL {server.Host}:{server.Port}", log, ct, async () =>
       {

@@ -15,7 +15,8 @@
     3. a core or node of a deployment over several machines (-Role): TaVmsHost core, or
        TaVmsHost join, asking the core's web for the node's package or with a package file, once
     4. PostgreSQL: initdb on first install, service TaVms.Postgres (NetworkService); on the loopback,
-       and on a core also at its address for the nodes (not on a node: it uses the core's)
+       and on a core also at its address for the nodes. A node runs its own local PostgreSQL for
+       ta_fs (POSTGRES_FS_* in site.env) and uses the core's for the shared databases
     5. RabbitMQ: service TaVms.RabbitMQ, its user; listeners as PostgreSQL's (not on a node)
     6. firewall rules for what other machines must reach: the web UI, RTSP, WebRTC media, ONVIF
        discovery, and by role what the core's and nodes' services need from each other
@@ -340,13 +341,18 @@ function Install-Postgres {
   Write-Step 'PostgreSQL'
   $bin = Join-Path $InstallDir 'pgsql\bin'
   $data = Join-Path $DataDir 'postgres'
-  $port = Get-StackValue 'POSTGRES_PORT'
+  # A node's own PostgreSQL holds ta_fs and is set up from its POSTGRES_FS_* block; on a core or
+  # standalone the stack's databases share the POSTGRES_* block.
+  $prefix = if ($TheRole -eq 'node') { 'POSTGRES_FS' } else { 'POSTGRES' }
+  $port = Get-StackValue "${prefix}_PORT"
+  $user = Get-StackValue "${prefix}_USER"
+  $password = Get-StackValue "${prefix}_PASSWORD"
 
   if (-not (Test-Path (Join-Path $data 'PG_VERSION'))) {
     $pwfile = [IO.Path]::GetTempFileName()
     try {
-      [IO.File]::WriteAllText($pwfile, (Get-StackValue 'POSTGRES_PASSWORD'))
-      Invoke-Checked (Join-Path $bin 'initdb.exe') @('-D', $data, '-U', (Get-StackValue 'POSTGRES_USER'),
+      [IO.File]::WriteAllText($pwfile, $password)
+      Invoke-Checked (Join-Path $bin 'initdb.exe') @('-D', $data, '-U', $user,
         "--pwfile=$pwfile", '-E', 'UTF8', '--locale=C', '-A', 'scram-sha-256')
     } finally {
       Remove-Item $pwfile -Force
@@ -539,8 +545,8 @@ function Install-HostService {
   Write-Step 'TreeAlarm VMS service'
   $exe = Join-Path $InstallDir 'host\TaVmsHost.exe'
   if (-not (Get-Service $HostService -ErrorAction SilentlyContinue)) {
-    # A node runs neither PostgreSQL nor RabbitMQ: it uses the core's.
-    $depends = if ($TheRole -eq 'node') { @{} } else { @{ DependsOn = $PostgresService, $RabbitService } }
+    # A node holds its own PostgreSQL for ta_fs; only RabbitMQ is the core's.
+    $depends = if ($TheRole -eq 'node') { @{ DependsOn = $PostgresService } } else { @{ DependsOn = $PostgresService, $RabbitService } }
     New-Service -Name $HostService -DisplayName 'TreeAlarm VMS' -StartupType Automatic `
       -BinaryPathName "`"$exe`" --data `"$DataDir`"" @depends `
       -Description 'Runs the TreeAlarm VMS services and their Dapr sidecars. Logs: host-logs in the data directory.' | Out-Null
@@ -600,8 +606,8 @@ try {
   New-SiteEnv (Join-Path $DataDir 'config\site.env')
   Initialize-DataDirectories
   Initialize-Role
+  Install-Postgres
   if ($TheRole -ne 'node') {
-    Install-Postgres
     Install-RabbitMq
   }
   Set-FirewallRules
@@ -618,7 +624,7 @@ try {
   # A failure after the host was stopped leaves it stopped. Start it again when it was running
   # before this script and the services it depends on are up; when a dependency is down starting
   # it would fail anyway, so say what is not running instead.
-  $deps = if ($TheRole -eq 'node') { @() } else { @($PostgresService, $RabbitService) }
+  $deps = if ($TheRole -eq 'node') { @($PostgresService) } else { @($PostgresService, $RabbitService) }
   $stopped = (@($HostService) + $deps) | Where-Object {
     $svc = Get-Service $_ -ErrorAction SilentlyContinue
     $svc -and $svc.Status -ne 'Running'

@@ -6,7 +6,8 @@
 //   TaVmsHost [run] [--data <dir>]     the supervisor; what the service runs, also runs in a console
 //   TaVmsHost status                   every process, its pid, uptime and restarts
 //   TaVmsHost restart <name>           restart one: an app id, "<app-id>.dapr", placement, mediamtx
-//   TaVmsHost check-db [--data <dir>]  report the databases POSTGRES_*_DB names; creates nothing
+//   TaVmsHost check-db [--data <dir>]  report the databases POSTGRES_*_DB names (on a node only its
+//                                      own POSTGRES_FS_DB); creates nothing
 //   TaVmsHost env <KEY> [--data <dir>] print one value of the merged environment (for the
 //                                      installer scripts, so that only one parser reads env files)
 //   TaVmsHost core <address>           make this machine the core of a deployment over several
@@ -195,11 +196,6 @@ static async Task<int> CheckDatabasesAsync(string home, string data)
   try
   {
     var config = StackConfig.Load(home, data);
-    if (config.Role == Role.Node)
-    {
-      Log.Error("This machine is a node: its databases live on the core, run check-db there");
-      return 1;
-    }
     var log = new SerilogLoggerFactory(Log.Logger).CreateLogger("check-db");
     var missing = await Infrastructure.EnsureDatabasesAsync(config, checkOnly: true, log, CancellationToken.None);
     return missing == 0 ? 0 : 1;

@@ -480,6 +480,42 @@ services:
       interval: 5s
       retries: 12
 
+  # A node's own PostgreSQL: ta_fs lives here, not on the core. Loopback only, in the host's
+  # network; the node's database block comes from distributed.env (node.env appended to it).
+  node-postgres:
+    <<: *node
+    image: treealarm/postgres:latest
+    logging: *logging
+    network_mode: host
+    restart: unless-stopped
+    command: ["postgres", "-p", "${POSTGRES_FS_PORT:-5432}", "-c", "listen_addresses=127.0.0.1"]
+    environment:
+      POSTGRES_USER: "${POSTGRES_FS_USER:-postgres}"
+      POSTGRES_PASSWORD: "${POSTGRES_FS_PASSWORD:-}"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql
+
+  # Creates the node's own ta_fs before VmsFs starts. Only node.env is passed, so the core's
+  # POSTGRES_*_DB names in .env are never created on the node's server; Dapr components are the
+  # core's and are not mounted here.
+  node-db-init:
+    <<: *node
+    image: postgis/postgis:latest
+    logging: *logging
+    network_mode: host
+    env_file:
+      - path: data/distributed/node.env
+        required: false
+    environment:
+      TAVMS_ROLE: node
+    volumes:
+      - ./scripts:/init:ro
+    entrypoint: ["bash", "/init/prepare-databases.sh"]
+    working_dir: /init
+    restart: "no"
+    depends_on:
+      - node-postgres
+
   node-vms:
     <<: [*node, *app]
     image: treealarm/vms:latest
@@ -498,6 +534,8 @@ services:
     <<: [*node, *app]
     image: treealarm/vmsfs:latest
     environment: { APP_ID: "vmsfs-${TAVMS_NODE_NAME}", DAPR_HTTP_PORT: "3604", DAPR_GRPC_PORT: "19035" }
+    depends_on:
+      node-db-init: { condition: service_completed_successfully }
   node-vmsfs-dapr:
     <<: [*node, *sidecar]
     environment: { <<: *sidecar-flags, DAPR_SENTRY_TOKEN_FILE: "/dist/tokens/vmsfs-${TAVMS_NODE_NAME}.token" }

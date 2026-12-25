@@ -256,6 +256,13 @@ deployment: open whichever is nearest; users log in at the core's Keycloak and a
 machine's web under Admin → System → Users. A node's cameras are added with server `vms-hall`;
 ONVIF reaches them from the node.
 
+**A node keeps its own archive database.** `ta_fs` lives on the node's local PostgreSQL
+(`node-postgres`, loopback only, port `POSTGRES_FS_PORT`, default 5432), created by `node-db-init`
+before `vmsfs-<name>` starts; its connection block is generated once at `join` into
+`data/distributed/node.env` and appended to `distributed.env` on every `up`. The core's `ta_fs`
+stays the archive database of the core's own node. Shared databases (`ta_cfg`, `ta_state`,
+`ta_analytics`, ...) and RabbitMQ remain on the core.
+
 **A node runs its own MediaMTX** unless joined with `--no-mediamtx`, so that its cameras' live video
 goes from the node to the browser rather than through the core. The core registers it when the node
 joins (Administration → MediaMTX shows it, pinned to `vms-hall`, with the shared accounts), and
@@ -279,9 +286,10 @@ publish to the core's.
   enough to have no authority keeps its web on plain HTTP.
 - **The package is a credential**: it holds the node's tokens, the core's shared values (the
   credentials, ports and addresses of its PostgreSQL, RabbitMQ, MediaMTX and Keycloak, and the key
-  every web seals live-video sessions with) and Consul's gossip key. It crosses the network from the
-  core's web in plain HTTP; a file made there should be moved the way you would move a password.
-  Everything else a node runs with comes from its own `.env`.
+  every web seals live-video sessions with) and Consul's gossip key. It does not carry
+  `POSTGRES_FS_DB`: the node's own `ta_fs` block comes from its `node.env`. It crosses the network
+  from the core's web in plain HTTP; a file made there should be moved the way you would move a
+  password. Everything else a node runs with comes from its own `.env`.
 - **Firewall on the core**: let the nodes reach PostgreSQL (`POSTGRES_PORT`), RabbitMQ
   (`RABBITMQ_PORT`), Keycloak (`KEYCLOAK_PORT`), Dapr placement (6050) and Sentry (6055), Consul
   (8300, 8301 TCP/UDP), MediaMTX (RTSP 8554, API 9997, WHEP 8889) and the sidecars' internal ports

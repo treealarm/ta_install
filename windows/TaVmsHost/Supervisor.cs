@@ -10,6 +10,9 @@ internal sealed class Supervisor(StackConfig config, ILogger<Supervisor> log) : 
 {
   private static readonly TimeSpan InfraReadyTimeout = TimeSpan.FromSeconds(30);
   private static readonly TimeSpan SidecarReadyTimeout = TimeSpan.FromSeconds(60);
+  // How long a node waits for the core's PostgreSQL and RabbitMQ before starting the rest of its
+  // stack without them: VmsFs has its own local database and must not be held back by the core.
+  internal static readonly TimeSpan CoreInfraTimeout = TimeSpan.FromSeconds(30);
   private static readonly TimeSpan AppStopTimeout = TimeSpan.FromSeconds(8);
   private static readonly TimeSpan SidecarStopTimeout = TimeSpan.FromSeconds(5);
   private static readonly TimeSpan InfraStopTimeout = TimeSpan.FromSeconds(5);
@@ -35,29 +38,26 @@ internal sealed class Supervisor(StackConfig config, ILogger<Supervisor> log) : 
       Directory.CreateDirectory(config.HostLogDir);
       DaprComponents.Write(config);
 
-      // A node's databases and broker are the core's: it waits for them, and creates nothing there.
+      // Every role waits for the PostgreSQL server(s) its databases live on and ensures them before
+      // any app starts: the shared one on a core or standalone, the node's own for ta_fs on a node.
       await Infrastructure.WaitForPostgresAsync(config, log, stoppingToken);
-      if (config.Role != Role.Node)
-        await Infrastructure.EnsureDatabasesAsync(config, checkOnly: false, log, stoppingToken);
-      await Infrastructure.WaitForRabbitMqAsync(config, log, stoppingToken);
+      await Infrastructure.EnsureDatabasesAsync(config, checkOnly: false, log, stoppingToken);
 
-      foreach (var spec in config.Manifest.Infrastructure)
+      if (config.Role == Role.Node)
       {
-        var process = Add(_infra, config.Infra(spec));
-        process.Start();
-        if (config.ReadyPort(spec) is int port)
-          await WaitForPortAsync(spec.Name, config.ReadyAddress(spec), port, InfraReadyTimeout, stoppingToken);
+        await RunNodeStartupAsync(
+          config.Manifest,
+          StartInfrastructureAsync,
+          StartAppAsync,
+          ct => WaitForCoreInfrastructureAsync(config, log, CoreInfraTimeout, ct),
+          stoppingToken);
       }
-
-      foreach (var app in config.Manifest.Apps)
+      else
       {
-        var sidecar = new SupervisedProcess(config.Sidecar(app), config.HostLogDir, log);
-        var process = new SupervisedProcess(config.App(app), config.HostLogDir, log);
-        lock (_apps) _apps.Add((sidecar, process));
-
-        sidecar.Start();
-        await WaitForSidecarAsync(app, stoppingToken);
-        process.Start();
+        await Infrastructure.WaitForRabbitMqAsync(config, log, stoppingToken);
+        await StartInfrastructureAsync(stoppingToken);
+        foreach (var app in config.Manifest.Apps)
+          await StartAppAsync(app, stoppingToken);
       }
       log.LogInformation("All {Count} processes started", All.Count());
     }
@@ -96,6 +96,69 @@ internal sealed class Supervisor(StackConfig config, ILogger<Supervisor> log) : 
 
   public SupervisedProcess? Find(string name) =>
     All.FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+
+  // A node starts its local infrastructure and VmsFs first, then waits for the core's PostgreSQL
+  // and RabbitMQ with a bounded timeout, then the rest of the apps. VmsFs owns its local ta_fs and
+  // its sidecar wait is bounded too, so an unreachable core cannot keep it from starting.
+  internal static async Task RunNodeStartupAsync(
+    Manifest manifest,
+    Func<CancellationToken, Task> startInfrastructure,
+    Func<DaprApp, CancellationToken, Task> startApp,
+    Func<CancellationToken, Task> waitForCoreInfrastructure,
+    CancellationToken stoppingToken)
+  {
+    await startInfrastructure(stoppingToken);
+    var vmsfs = manifest.Apps.FirstOrDefault(a =>
+      a.AppId == "vmsfs" || a.AppId.StartsWith("vmsfs-", StringComparison.OrdinalIgnoreCase));
+    if (vmsfs is not null)
+      await startApp(vmsfs, stoppingToken);
+    await waitForCoreInfrastructure(stoppingToken);
+    foreach (var app in manifest.Apps.Where(a => !ReferenceEquals(a, vmsfs)))
+      await startApp(app, stoppingToken);
+  }
+
+  // The core's PostgreSQL and RabbitMQ: sidecars need them for the state store and the bus, and
+  // the shared databases live there. A node waits only as long as the timeout, then starts the
+  // rest of its stack anyway; VmsFs has its own local database.
+  internal static async Task WaitForCoreInfrastructureAsync(
+    StackConfig config, ILogger log, TimeSpan timeout, CancellationToken stoppingToken)
+  {
+    using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+    timeoutSource.CancelAfter(timeout);
+    try
+    {
+      await Infrastructure.WaitForSharedPostgresAsync(config, log, timeoutSource.Token);
+      await Infrastructure.WaitForRabbitMqAsync(config, log, timeoutSource.Token);
+    }
+    catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+    {
+      log.LogWarning(
+        "Core PostgreSQL/RabbitMQ is not available after {Timeout:0}s; starting the node's remaining processes without it",
+        timeout.TotalSeconds);
+    }
+  }
+
+  private async Task StartInfrastructureAsync(CancellationToken ct)
+  {
+    foreach (var spec in config.Manifest.Infrastructure)
+    {
+      var process = Add(_infra, config.Infra(spec));
+      process.Start();
+      if (config.ReadyPort(spec) is int port)
+        await WaitForPortAsync(spec.Name, config.ReadyAddress(spec), port, InfraReadyTimeout, ct);
+    }
+  }
+
+  private async Task StartAppAsync(DaprApp app, CancellationToken ct)
+  {
+    var sidecar = new SupervisedProcess(config.Sidecar(app), config.HostLogDir, log);
+    var process = new SupervisedProcess(config.App(app), config.HostLogDir, log);
+    lock (_apps) _apps.Add((sidecar, process));
+
+    sidecar.Start();
+    await WaitForSidecarAsync(app, ct);
+    process.Start();
+  }
 
   private SupervisedProcess Add(List<SupervisedProcess> list, ProcessSpec spec)
   {
