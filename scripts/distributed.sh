@@ -292,6 +292,24 @@ EOF
   echo "  $(tls_fingerprint)"
 }
 
+# The node's own filesystem database: its local PostgreSQL, created once at join and kept on every
+# 'up'. Never a DSN; the services read POSTGRES_FS_* from distributed.env (write_machine_env).
+ensure_node_env() {
+  local file=$DIST/node.env
+  [[ -f $file ]] && return 0
+  (
+    umask 077
+    cat > "$file" <<EOF
+POSTGRES_FS_HOST=127.0.0.1
+POSTGRES_FS_PORT=5432
+POSTGRES_FS_USER=postgres
+POSTGRES_FS_PASSWORD=$(openssl rand -hex 24)
+POSTGRES_FS_DB=ta_fs
+EOF
+  )
+  echo "wrote $file: this node's own ta_fs database"
+}
+
 # This machine's own part of the environment, after the shared part, as one file compose reads.
 write_machine_env() {
   local role=$1 address=$2 node=$3 mediamtx=${4:-1} pairs worker
@@ -348,6 +366,9 @@ write_machine_env() {
     echo "DAPR_ANALYTICS_WORKER_APP_IDS=$worker"
     # A node: the core's shared values, last, so that they win over this machine's .env.
     if [[ -f "$DIST/core.env" ]]; then cat "$DIST/core.env"; fi
+    # A node's own filesystem database block, last as well, so it wins over anything the core's
+    # package or .env say about POSTGRES_FS_*.
+    if [[ $role == node && -f "$DIST/node.env" ]]; then cat "$DIST/node.env"; fi
   } > "$DIST/distributed.env"
 }
 
@@ -405,6 +426,7 @@ cmd_join() {
   # The core's passwords and ports go into distributed.env (write_machine_env), on top of this
   # machine's own .env, so that this node's services and components use the same as the core's.
   [[ -f "$DIST/core.env" ]] || die "$package has no core.env"
+  ensure_node_env
   write_machine_env node "$address" "$(cat "$DIST/name")" "$mediamtx"
   write_components "$(env_value POSTGRES_HOST)" "$(env_value RABBITMQ_HOST)"
   write_sidecars node "$(cat "$DIST/name")"
@@ -435,6 +457,8 @@ case "${1:-}" in
       address=$(sed -n 's/^DAPR_HOST_IP=//p' "$DIST/distributed.env")
       node=$(sed -n 's/^TAVMS_NODE_NAME=//p' "$DIST/distributed.env")
       mediamtx=$(sed -n 's/^TAVMS_MEDIAMTX=//p' "$DIST/distributed.env")
+      # A node joined before its own database block existed gets one now.
+      if [[ $role == node ]]; then ensure_node_env; fi
       write_machine_env "$role" "$address" "$node" "${mediamtx:-1}"
       write_sidecars "$role" "$node"
       if [[ $role == core ]]; then ensure_core_tls; fi

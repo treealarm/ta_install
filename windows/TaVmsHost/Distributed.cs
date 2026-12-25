@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
@@ -275,6 +276,7 @@ internal static class Distributed
       ("KEYCLOAK_URL", CoreService(core, "KEYCLOAK_URL", KeycloakUrl(shared["CORE_ADDRESS"], core["KEYCLOAK_PORT"]))),
       // services.json "when" of mediamtx.
       ("TAVMS_MEDIAMTX", mediaMtx ? "1" : "0"),
+      ..NodeDatabaseBlock(config),
     ];
     // What the web presents on the LAN (web_srv's TlsEndpoint). A package from a core made before it
     // had a certificate authority carries none: the web then listens on plain HTTP on every address,
@@ -288,6 +290,46 @@ internal static class Distributed
 
   private static string CoreService(Dictionary<string, string> core, string key, string otherwise) =>
     core.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value) ? value : otherwise;
+
+  // The node's own filesystem database (ta_fs on its local PostgreSQL), written once into site.env.
+  // The installer's New-SiteEnv normally generates it before join; a direct join, or a node joined
+  // before the block existed, gets the missing values generated here. Never a DSN.
+  private static IEnumerable<(string Key, string Value)> NodeDatabaseBlock(StackConfig config)
+  {
+    string Existing(string key) =>
+      config.Env.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value) ? value : "";
+
+    var host = Existing("POSTGRES_FS_HOST");
+    var port = Existing("POSTGRES_FS_PORT");
+    var user = Existing("POSTGRES_FS_USER");
+    var password = Existing("POSTGRES_FS_PASSWORD");
+    var database = Existing("POSTGRES_FS_DB");
+    yield return ("POSTGRES_FS_HOST", host.Length > 0 ? host : "127.0.0.1");
+    yield return ("POSTGRES_FS_PORT", port.Length > 0 ? port : FreePort(5432).ToString(CultureInfo.InvariantCulture));
+    yield return ("POSTGRES_FS_USER", user.Length > 0 ? user : "postgres");
+    yield return ("POSTGRES_FS_PASSWORD", password.Length > 0 ? password : NewSecret());
+    yield return ("POSTGRES_FS_DB", database.Length > 0 ? database : "ta_fs");
+  }
+
+  private static int FreePort(int start)
+  {
+    for (var port = start; port < start + 50; port++)
+    {
+      try
+      {
+        using var listener = new TcpListener(IPAddress.Any, port);
+        listener.Start();
+        return port;
+      }
+      catch (SocketException)
+      {
+      }
+    }
+    throw new InvalidOperationException($"no free port in {start}..{start + 49}");
+  }
+
+  private static string NewSecret() =>
+    Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
 
   private static string KeycloakUrl(string host, string port) => $"http://{host}:{port}";
 

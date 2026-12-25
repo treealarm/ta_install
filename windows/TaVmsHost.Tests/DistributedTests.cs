@@ -23,7 +23,8 @@ public sealed class DistributedTests : IDisposable
     _core.AppendSite("POSTGRES_PASSWORD=core-pg-pass");
     Distributed.Core(_core.Load(), CoreAddress, TextWriter.Null);
     var package = CorePackage.Make(_core.Load(), "hall", _core.Data, address: NodeAddress);
-    // A node's site.env is the installer's header and storage paths only: its passwords are the core's.
+    // A node's site.env is the installer's header and storage paths only: its core credentials come
+    // in the package, and join adds the block of its own filesystem database.
     File.WriteAllLines(_node.SiteEnv, ["# site.env of a node"]);
     Distributed.Join(_node.Load(), package, NodeAddress, mediaMtx: true, TextWriter.Null);
   }
@@ -142,6 +143,47 @@ public sealed class DistributedTests : IDisposable
       Assert.Equal(core.Env[key], node.Env[key]);
     Assert.Contains($"host='{CoreAddress}' port=5433", DaprComponents.StateStore(node));
     Assert.Contains($"@{CoreAddress}:5673/", DaprComponents.PubSub(node));
+  }
+
+  [Fact]
+  public void A_node_gets_its_own_filesystem_database_block_and_not_the_cores_ta_fs()
+  {
+    var node = _node.Load();
+    var core = _core.Load();
+    Assert.Equal("127.0.0.1", node.Env["POSTGRES_FS_HOST"]);
+    Assert.Equal("postgres", node.Env["POSTGRES_FS_USER"]);
+    Assert.Equal("ta_fs", node.Env["POSTGRES_FS_DB"]);
+    Assert.True(int.TryParse(node.Env["POSTGRES_FS_PORT"], out var port));
+    Assert.InRange(port, 5432, 5481);
+    Assert.NotEqual(core.Env["POSTGRES_PASSWORD"], node.Env["POSTGRES_FS_PASSWORD"]);
+    Assert.False(string.IsNullOrWhiteSpace(node.Env["POSTGRES_FS_PASSWORD"]));
+    Assert.False(node.Env.ContainsKey("VMS_FS_POSTGRES_DSN"));
+    // The core's own database credentials still reach the node for the shared databases and Dapr.
+    Assert.Equal(CoreAddress, node.Env["POSTGRES_HOST"]);
+    Assert.Equal(core.Env["POSTGRES_PASSWORD"], node.Env["POSTGRES_PASSWORD"]);
+    // The package itself no longer carries the core's filesystem database name.
+    var coreEnvFile = File.ReadAllText(Path.Combine(node.DistributedDir, "core.env"));
+    Assert.DoesNotContain("POSTGRES_FS_DB", coreEnvFile);
+  }
+
+  [Fact]
+  public void A_node_keeps_the_filesystem_database_block_the_installer_generated()
+  {
+    using var other = new Installation();
+    File.WriteAllLines(other.SiteEnv, [
+      "# site.env of a node",
+      "POSTGRES_FS_HOST=127.0.0.1",
+      "POSTGRES_FS_PORT=5440",
+      "POSTGRES_FS_USER=postgres",
+      "POSTGRES_FS_PASSWORD=installer-generated",
+      "POSTGRES_FS_DB=ta_fs",
+    ]);
+    var package = CorePackage.Make(_core.Load(), "yard", _core.Data);
+    Distributed.Join(other.Load(), package, NodeAddress, mediaMtx: true, TextWriter.Null);
+
+    var node = other.Load();
+    Assert.Equal("5440", node.Env["POSTGRES_FS_PORT"]);
+    Assert.Equal("installer-generated", node.Env["POSTGRES_FS_PASSWORD"]);
   }
 
   [Fact]

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using Npgsql;
@@ -13,15 +14,38 @@ internal static partial class Infrastructure
   private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(2);
   private static readonly TimeSpan ReportEvery = TimeSpan.FromSeconds(30);
 
+  internal sealed record PostgresServer(string Host, int Port, string User, string Password)
+  {
+    public string Key => $"{User}@{Host}:{Port}";
+
+    public string ConnectionString(string database) => new NpgsqlConnectionStringBuilder
+    {
+      Host = Host,
+      Port = Port,
+      Username = User,
+      Password = Password,
+      Database = database,
+      Timeout = 5,
+      Pooling = false,
+    }.ConnectionString;
+  }
+
+  internal sealed record WantedDatabase(string Variable, string Name, PostgresServer Server);
+
+  // Waits for every PostgreSQL server the environment names: the core's/standalone's shared one,
+  // or, on a node, the node's own POSTGRES_FS_* server.
   public static async Task WaitForPostgresAsync(StackConfig c, ILogger log, CancellationToken ct)
   {
-    await RetryAsync("PostgreSQL", log, ct, async () =>
+    foreach (var server in WantedDatabases(c.Env, c.Role, log).Select(d => d.Server).DistinctBy(s => s.Key))
     {
-      await using var conn = new NpgsqlConnection(MaintenanceConnectionString(c));
-      await conn.OpenAsync(ct);
-      await using var cmd = new NpgsqlCommand("SELECT 1", conn);
-      await cmd.ExecuteScalarAsync(ct);
-    });
+      await RetryAsync($"PostgreSQL {server.Host}:{server.Port}", log, ct, async () =>
+      {
+        await using var conn = new NpgsqlConnection(server.ConnectionString("postgres"));
+        await conn.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand("SELECT 1", conn);
+        await cmd.ExecuteScalarAsync(ct);
+      });
+    }
   }
 
   public static async Task WaitForRabbitMqAsync(StackConfig c, ILogger log, CancellationToken ct)
@@ -43,16 +67,20 @@ internal static partial class Infrastructure
 
   // The same rule scripts/prepare-databases.sh applies in Docker: every POSTGRES_<NAME>_DB in the
   // environment names a database this stack owns, and a missing one is created. POSTGRES_DB itself
-  // does not match — it needs at least one character between the prefix and the suffix.
+  // does not match — it needs at least one character between the prefix and the suffix. A node owns
+  // only its filesystem database: the core's POSTGRES_*_DB names arrive in its packaged .env and
+  // must not be created or checked on the core's server.
   [GeneratedRegex(@"^POSTGRES_[A-Z0-9_]+_DB$")]
   private static partial Regex DatabaseVariable();
 
   internal static IReadOnlyList<(string Variable, string Name)> DatabaseNames(
-    IReadOnlyDictionary<string, string> env, ILogger log)
+    IReadOnlyDictionary<string, string> env, ILogger log, Role role = Role.Standalone)
   {
     var names = new List<(string, string)>();
     foreach (var (key, value) in env.Where(kv => DatabaseVariable().IsMatch(kv.Key)).OrderBy(kv => kv.Key, StringComparer.Ordinal))
     {
+      if (role == Role.Node && !key.StartsWith("POSTGRES_FS_", StringComparison.Ordinal))
+        continue;
       if (string.IsNullOrWhiteSpace(value))
       {
         log.LogWarning("{Variable} is set but empty, skipped", key);
@@ -61,56 +89,121 @@ internal static partial class Infrastructure
       names.Add((key, value));
     }
     if (names.Count == 0)
-      throw new InvalidOperationException("No POSTGRES_*_DB variables in the environment: nothing names the databases");
+      throw new InvalidOperationException(role == Role.Node
+        ? "No POSTGRES_FS_DB variable in the environment: a node creates only its own filesystem database"
+        : "No POSTGRES_*_DB variables in the environment: nothing names the databases");
     return names;
   }
+
+  // The connection of one POSTGRES_<NAME>_DB: its own POSTGRES_<NAME>_HOST/PORT/USER/PASSWORD
+  // block if set, otherwise the shared POSTGRES_* values. A node is given its own block and must
+  // not fall back to the shared values, which are the core's.
+  internal static PostgresServer ResolveServer(
+    IReadOnlyDictionary<string, string> env, Role role, string variable)
+  {
+    var prefix = variable[..^"_DB".Length];
+
+    string Field(string suffix, string sharedVariable)
+    {
+      var blockVariable = $"{prefix}_{suffix}";
+      if (role == Role.Node)
+      {
+        if (!env.TryGetValue(blockVariable, out var block) || string.IsNullOrWhiteSpace(block))
+          throw new InvalidOperationException(
+            $"TAVMS_ROLE=node requires the node's database block: '{blockVariable}' is not set (needed for {variable})");
+        return block;
+      }
+      if (env.TryGetValue(blockVariable, out var overridden) && !string.IsNullOrWhiteSpace(overridden))
+        return overridden;
+      if (env.TryGetValue(sharedVariable, out var shared) && !string.IsNullOrWhiteSpace(shared))
+        return shared;
+      throw new InvalidOperationException($"Required environment variable '{sharedVariable}' is not set");
+    }
+
+    var host = Field("HOST", "POSTGRES_HOST");
+    var portVariable = role == Role.Node ? $"{prefix}_PORT" : "POSTGRES_PORT";
+    var portValue = Field("PORT", portVariable);
+    if (!int.TryParse(portValue, NumberStyles.None, CultureInfo.InvariantCulture, out var port) || port is <= 0 or > 65535)
+      throw new InvalidOperationException($"{portVariable} value '{portValue}' is not a port number");
+    return new PostgresServer(host, port, Field("USER", "POSTGRES_USER"), Field("PASSWORD", "POSTGRES_PASSWORD"));
+  }
+
+  internal static IReadOnlyList<WantedDatabase> WantedDatabases(
+    IReadOnlyDictionary<string, string> env, Role role, ILogger log) =>
+    DatabaseNames(env, log, role)
+      .Select(d => new WantedDatabase(d.Variable, d.Name, ResolveServer(env, role, d.Variable)))
+      .ToList();
 
   // Returns how many are still missing (always 0 unless checkOnly).
   public static async Task<int> EnsureDatabasesAsync(StackConfig c, bool checkOnly, ILogger log, CancellationToken ct)
   {
-    var wanted = DatabaseNames(c.Env, log);
-    await using var conn = new NpgsqlConnection(MaintenanceConnectionString(c));
-    await conn.OpenAsync(ct);
-
-    var existing = new HashSet<string>(StringComparer.Ordinal);
-    await using (var cmd = new NpgsqlCommand("SELECT datname FROM pg_database", conn))
-    await using (var reader = await cmd.ExecuteReaderAsync(ct))
-    {
-      while (await reader.ReadAsync(ct)) existing.Add(reader.GetString(0));
-    }
-
+    var wanted = WantedDatabases(c.Env, c.Role, log);
     var missing = 0;
-    foreach (var (variable, name) in wanted)
+    foreach (var server in wanted.Select(d => d.Server).DistinctBy(s => s.Key))
     {
-      if (existing.Contains(name))
+      var databases = wanted.Where(d => d.Server.Key == server.Key).ToList();
+      await using var conn = new NpgsqlConnection(server.ConnectionString("postgres"));
+      await conn.OpenAsync(ct);
+
+      var existing = new HashSet<string>(StringComparer.Ordinal);
+      await using (var cmd = new NpgsqlCommand("SELECT datname FROM pg_database", conn))
+      await using (var reader = await cmd.ExecuteReaderAsync(ct))
       {
-        log.LogInformation("[ ok ] database {Name} ({Variable})", name, variable);
-        continue;
+        while (await reader.ReadAsync(ct)) existing.Add(reader.GetString(0));
       }
-      if (checkOnly)
+
+      foreach (var (variable, name, _) in databases)
       {
-        log.LogWarning("[MISSING] database {Name} ({Variable})", name, variable);
-        missing++;
-        continue;
+        if (existing.Contains(name))
+        {
+          log.LogInformation("[ ok ] database {Name} ({Variable})", name, variable);
+        }
+        else if (checkOnly)
+        {
+          log.LogWarning("[MISSING] database {Name} ({Variable})", name, variable);
+          missing++;
+          continue;
+        }
+        else
+        {
+          try
+          {
+            // Quoted, so that a tenant-stamped name with mixed case or dashes still works.
+            await using var create = new NpgsqlCommand($"CREATE DATABASE \"{name.Replace("\"", "\"\"")}\"", conn);
+            await create.ExecuteNonQueryAsync(ct);
+          }
+          catch (PostgresException ex)
+          {
+            throw new InvalidOperationException(
+              $"Cannot create database '{name}' ({variable}) on {server.Host}:{server.Port}: {ex.Message} " +
+              $"(the account '{server.User}' needs the CREATE DATABASE privilege)", ex);
+          }
+          existing.Add(name);
+          log.LogInformation("[ new ] database {Name} created ({Variable})", name, variable);
+        }
+        await VerifyDatabaseAsync(server, variable, name, ct);
       }
-      // Quoted, so that a tenant-stamped name with mixed case or dashes still works.
-      await using var create = new NpgsqlCommand($"CREATE DATABASE \"{name.Replace("\"", "\"\"")}\"", conn);
-      await create.ExecuteNonQueryAsync(ct);
-      log.LogInformation("[ new ] database {Name} created ({Variable})", name, variable);
     }
     return missing;
   }
 
-  private static string MaintenanceConnectionString(StackConfig c) => new NpgsqlConnectionStringBuilder
+  // The account must reach the database itself, not only the maintenance one.
+  private static async Task VerifyDatabaseAsync(
+    PostgresServer server, string variable, string name, CancellationToken ct)
   {
-    Host = c.Require("POSTGRES_HOST"),
-    Port = c.RequirePort("POSTGRES_PORT"),
-    Username = c.Require("POSTGRES_USER"),
-    Password = c.Require("POSTGRES_PASSWORD"),
-    Database = "postgres",
-    Timeout = 5,
-    Pooling = false,
-  }.ConnectionString;
+    try
+    {
+      await using var conn = new NpgsqlConnection(server.ConnectionString(name));
+      await conn.OpenAsync(ct);
+      await using var cmd = new NpgsqlCommand("SELECT 1", conn);
+      await cmd.ExecuteScalarAsync(ct);
+    }
+    catch (NpgsqlException ex)
+    {
+      throw new InvalidOperationException(
+        $"Cannot connect to database '{name}' ({variable}) on {server.Host}:{server.Port}: {ex.Message}", ex);
+    }
+  }
 
   private static async Task RetryAsync(string what, ILogger log, CancellationToken ct, Func<Task> attempt)
   {

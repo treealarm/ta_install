@@ -15,6 +15,11 @@
 # POSTGRES_DB itself is deliberately not matched: that is the maintenance database we connect
 # to in order to issue CREATE DATABASE.
 #
+# A database may live on a server of its own: POSTGRES_<NAME>_HOST/PORT/USER/PASSWORD override
+# the shared POSTGRES_HOST/PORT/USER/PASSWORD for it. On a node (TAVMS_ROLE=node) the block is
+# the node's own database server and must be complete: the shared block is the core's and is
+# never a fallback there.
+#
 # It also cross-checks the Dapr components against this environment — see the block near the end
 # for why that belongs here.
 
@@ -36,31 +41,90 @@ for arg in "$@"; do
   esac
 done
 
+ROLE="${TAVMS_ROLE:-}"
 PGHOST="${POSTGRES_HOST:-postgres}"
 PGPORT="${POSTGRES_PORT:-5432}"
 PGUSER="${POSTGRES_USER:-postgres}"
-export PGPASSWORD="${POSTGRES_PASSWORD:-postgres}"
+PGPASSWORD="${POSTGRES_PASSWORD:-postgres}"
 MAINTENANCE_DB="${POSTGRES_MAINTENANCE_DB:-postgres}"
 
-psql_main() {
-  psql --host "$PGHOST" --port "$PGPORT" --username "$PGUSER" --dbname "$MAINTENANCE_DB" \
-       --no-align --tuples-only --quiet "$@"
+# One server, its own credentials: psql_at connects to database $5 and runs "$@" against it.
+psql_at() {
+  local host=$1 port=$2 user=$3 password=$4 db=$5
+  shift 5
+  PGPASSWORD="$password" psql --host "$host" --port "$port" --username "$user" --dbname "$db" \
+    --no-align --tuples-only --quiet "$@"
+}
+
+declare -A SERVER_READY=()
+declare -A SERVER_DBS=()
+
+# Resolves the connection of one POSTGRES_<NAME>_DB variable into RES_HOST/RES_PORT/RES_USER/
+# RES_PASSWORD. On a node (TAVMS_ROLE=node) the block must be complete and no shared value is used.
+resolve_server() {
+  local var=$1 prefix=${1%_DB}
+  local hv="${prefix}_HOST" pv="${prefix}_PORT" uv="${prefix}_USER" wv="${prefix}_PASSWORD"
+  local bv
+  if [ "$ROLE" = "node" ]; then
+    local missing=()
+    for bv in "$hv" "$pv" "$uv" "$wv"; do
+      if [ -z "${!bv:-}" ]; then missing+=("$bv"); fi
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+      echo "   [fail] TAVMS_ROLE=node requires the node's database block; not set: ${missing[*]} (needed for $var)" >&2
+      exit 1
+    fi
+    RES_HOST="${!hv}"
+    RES_PORT="${!pv}"
+    RES_USER="${!uv}"
+    RES_PASSWORD="${!wv}"
+  else
+    RES_HOST="${!hv:-$PGHOST}"
+    RES_PORT="${!pv:-$PGPORT}"
+    RES_USER="${!uv:-$PGUSER}"
+    RES_PASSWORD="${!wv:-$PGPASSWORD}"
+  fi
+  if ! [[ "$RES_PORT" =~ ^[0-9]+$ ]]; then
+    echo "   [fail] port for $var is '$RES_PORT', not a port number" >&2
+    exit 1
+  fi
+}
+
+# Wait for one server. Compose's depends_on only waits for the container, not for postgres
+# inside it to accept connections, and on a first start it restarts once after initdb.
+ensure_server_ready() {
+  local host=$1 port=$2 user=$3 password=$4
+  local key="$user@$host:$port"
+  [ -n "${SERVER_READY[$key]:-}" ] && return 0
+  local deadline=$(( SECONDS + ${POSTGRES_WAIT_SECONDS:-60} ))
+  until PGPASSWORD="$password" pg_isready --host "$host" --port "$port" --username "$user" --quiet; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "   [fail] postgres $user@$host:$port did not become ready in ${POSTGRES_WAIT_SECONDS:-60}s" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  SERVER_READY[$key]=1
+  echo "   [ ok ] server $user@$host:$port is accepting connections"
+}
+
+# The database names on one server, read once per run.
+server_databases() {
+  local host=$1 port=$2 user=$3 password=$4
+  local key="$user@$host:$port"
+  if [ -z "${SERVER_DBS[$key]+x}" ]; then
+    local list
+    if ! list="$(psql_at "$host" "$port" "$user" "$password" "$MAINTENANCE_DB" \
+      --command "SELECT datname FROM pg_database;")"; then
+      echo "   [fail] cannot list databases on $user@$host:$port (maintenance db: $MAINTENANCE_DB)" >&2
+      exit 1
+    fi
+    SERVER_DBS[$key]="$list"
+  fi
+  printf '%s' "${SERVER_DBS[$key]}"
 }
 
 echo "== PostgreSQL preparation"
-echo "   server: $PGUSER@$PGHOST:$PGPORT (maintenance db: $MAINTENANCE_DB)"
-
-# Wait for the server. Compose's depends_on only waits for the container, not for postgres
-# inside it to accept connections, and on a first start it restarts once after initdb.
-deadline=$(( SECONDS + ${POSTGRES_WAIT_SECONDS:-60} ))
-until pg_isready --host "$PGHOST" --port "$PGPORT" --username "$PGUSER" --quiet; do
-  if [ "$SECONDS" -ge "$deadline" ]; then
-    echo "   [fail] postgres did not become ready in ${POSTGRES_WAIT_SECONDS:-60}s" >&2
-    exit 1
-  fi
-  sleep 1
-done
-echo "   [ ok ] server is accepting connections"
 
 # Every POSTGRES_<SOMETHING>_DB in the environment names a database we are responsible for.
 mapfile -t db_vars < <(compgen -A variable | grep -E '^POSTGRES_[A-Z0-9_]+_DB$' | sort)
@@ -69,10 +133,6 @@ if [ "${#db_vars[@]}" -eq 0 ]; then
   echo "          Expected e.g. POSTGRES_CFG_DB, POSTGRES_FS_DB. Is .env being passed in?" >&2
   exit 1
 fi
-
-existing="$(psql_main --command "SELECT datname FROM pg_database;")"
-# -F: a tenant-stamped name is data, not a pattern — a dot in it must not match any character.
-db_exists() { printf '%s\n' "$existing" | grep -qxF "$1"; }
 
 # The names we are responsible for, for the component cross-check further down.
 db_names=()
@@ -91,28 +151,45 @@ for var in "${db_vars[@]}"; do
     continue
   fi
 
-  if db_exists "$name"; then
-    echo "   [ ok ] $name already exists ($var)"
-    continue
-  fi
+  resolve_server "$var"
+  host=$RES_HOST port=$RES_PORT user=$RES_USER password=$RES_PASSWORD
+  ensure_server_ready "$host" "$port" "$user" "$password"
 
-  if [ "$CHECK_ONLY" -eq 1 ]; then
-    echo "   [MISSING] $name ($var)"
+  existing="$(server_databases "$host" "$port" "$user" "$password")"
+  # -F: a tenant-stamped name is data, not a pattern — a dot in it must not match any character.
+  if printf '%s\n' "$existing" | grep -qxF "$name"; then
+    echo "   [ ok ] $name already exists ($var) on $user@$host:$port"
+  elif [ "$CHECK_ONLY" -eq 1 ]; then
+    echo "   [MISSING] $name ($var) on $user@$host:$port"
     missing=$(( missing + 1 ))
     continue
+  else
+    # Quoted so that a tenant-stamped name with mixed case or dashes still works.
+    if ! create_error="$(psql_at "$host" "$port" "$user" "$password" "$MAINTENANCE_DB" \
+      --command "CREATE DATABASE \"$name\";" 2>&1 >/dev/null)"; then
+      echo "   [fail] cannot create database '$name' ($var) on $user@$host:$port: $create_error" >&2
+      echo "          the account '$user' needs the CREATE DATABASE privilege." >&2
+      exit 1
+    fi
+    SERVER_DBS["$user@$host:$port"]+=$'\n'"$name"
+    echo "   [ new] $name created ($var) on $user@$host:$port"
+    created=$(( created + 1 ))
   fi
 
-  # Quoted so that a tenant-stamped name with mixed case or dashes still works.
-  psql_main --command "CREATE DATABASE \"$name\";" >/dev/null
-  echo "   [ new] $name created ($var)"
-  created=$(( created + 1 ))
+  # The account must reach the database itself, not only the maintenance one.
+  if ! connect_error="$(psql_at "$host" "$port" "$user" "$password" "$name" \
+    --command "SELECT 1;" 2>&1 >/dev/null)"; then
+    echo "   [fail] cannot connect to database '$name' ($var) on $user@$host:$port: $connect_error" >&2
+    exit 1
+  fi
 done
 
 # A wrong POSTGRES_PORT is the failure this catches: both this stack and multitenant_admin
 # publish 5432 on the host, so it is entirely possible to reach the other server, authenticate,
 # and find none of our databases. Saying so beats "database does not exist" from every service.
 if [ "$missing" -gt 0 ] || { [ "$created" -gt 0 ] && [ "$CHECK_ONLY" -eq 0 ]; }; then
-  if printf '%s\n' "$existing" | grep -qx "mapstore"; then
+  if psql_at "$PGHOST" "$PGPORT" "$PGUSER" "$PGPASSWORD" "$MAINTENANCE_DB" \
+    --command "SELECT datname FROM pg_database;" 2>/dev/null | grep -qx "mapstore"; then
     echo "   [warn] this server also holds 'mapstore' — it looks like multitenant_admin's"
     echo "          postgres, not ours. Both publish port 5432 on the host; check POSTGRES_PORT."
   fi

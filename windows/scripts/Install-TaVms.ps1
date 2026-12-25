@@ -245,9 +245,16 @@ function Get-DefaultNodeName {
 function New-SiteEnv([string] $path) {
   # Generated for this machine. A new installation gets all of them; an upgrade gets only the ones a
   # newer version introduced, and nothing already in the file is touched: PostgreSQL, RabbitMQ and
-  # Keycloak were set up with what is there. A node gets none: it runs no PostgreSQL, RabbitMQ or
-  # Keycloak, and its MediaMTX and web use the core's credentials, which come in its package.
-  $generated = if ($TheRole -eq 'node') { [ordered]@{} } else { [ordered]@{
+  # Keycloak were set up with what is there. A node runs no RabbitMQ or Keycloak and its MediaMTX
+  # and web use the core's credentials, which come in its package; it keeps only its own local
+  # PostgreSQL with ta_fs, whose block comes from here.
+  $generated = if ($TheRole -eq 'node') { [ordered]@{
+    POSTGRES_FS_HOST          = { '127.0.0.1' }
+    POSTGRES_FS_PORT          = { Get-FreePort 5432 }
+    POSTGRES_FS_USER          = { 'postgres' }
+    POSTGRES_FS_PASSWORD      = { New-Secret }
+    POSTGRES_FS_DB            = { 'ta_fs' }
+  } } else { [ordered]@{
     POSTGRES_PORT             = { Get-FreePort 5432 }
     POSTGRES_PASSWORD         = { New-Secret }
     RABBITMQ_PORT             = { Get-FreePort 5672 }
