@@ -210,13 +210,19 @@ fi
 # Components pointing at some other server are none of our business and are skipped: only the
 # ones whose host is this very server are compared.
 component_dirs=()
-if [ -n "${DAPR_COMPONENTS_DIR:-}" ]; then
-  component_dirs+=("$DAPR_COMPONENTS_DIR")
+if [ "$ROLE" = "node" ]; then
+  # Dapr components belong to the core: a node's database init is given only node.env and mounts
+  # no components, so there is nothing to compare on this machine.
+  echo "   [note] node database preparation: Dapr components are the core's and are not checked"
+else
+  if [ -n "${DAPR_COMPONENTS_DIR:-}" ]; then
+    component_dirs+=("$DAPR_COMPONENTS_DIR")
+  fi
+  # /components is the read-only mount the db-init service gets; the relative path is for running
+  # this script straight from a checkout.
+  component_dirs+=("/components")
+  component_dirs+=("$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../init_files/dapr_components")
 fi
-# /components is the read-only mount the db-init service gets; the relative path is for running
-# this script straight from a checkout.
-component_dirs+=("/components")
-component_dirs+=("$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../init_files/dapr_components")
 
 conn_field() { printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -n1; }
 known_db() {
