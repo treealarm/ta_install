@@ -32,6 +32,7 @@
 # Needs openssl, jq, curl, perl and docker compose.
 set -euo pipefail
 
+INVOKED_DIR=$PWD
 cd "$(dirname "$0")/.."
 DIST=data/distributed
 COMPOSE=(docker compose -f docker-compose.distributed.yml --env-file .env --env-file "$DIST/distributed.env")
@@ -302,10 +303,27 @@ postgres_initialised() {
   compgen -G 'data/postgres/*/docker' >/dev/null
 }
 
+# The last value of a key in an env file, with surrounding whitespace and matching quotes stripped.
+# Used only to check that a saved database block is usable, not to build the environment.
+env_file_value() {
+  local file=$1 key=$2 value
+  value=$(sed -n "s/^[[:space:]]*$key[[:space:]]*=//p" "$file" | tail -n1)
+  value=${value#"${value%%[![:space:]]*}"}
+  value=${value%"${value##*[![:space:]]}"}
+  case $value in
+    \"*\") value=${value#\"}; value=${value%\"} ;;
+    \'*\') value=${value#\'}; value=${value%\'} ;;
+  esac
+  value=${value#"${value%%[![:space:]]*}"}
+  value=${value%"${value##*[![:space:]]}"}
+  printf '%s' "$value"
+}
+
 validate_node_env_file() {
-  local file=$1 key
+  local file=$1 key value
   for key in POSTGRES_FS_HOST POSTGRES_FS_PORT POSTGRES_FS_USER POSTGRES_FS_PASSWORD POSTGRES_FS_DB; do
-    if ! grep -Eq "^[[:space:]]*$key=[[:space:]]*[^[:space:]]" "$file"; then
+    value=$(env_file_value "$file" "$key")
+    if [[ -z $value ]]; then
       die "$file is missing or has an empty $key; restore this node's complete database block instead of falling back to the core"
     fi
   done
@@ -442,6 +460,8 @@ cmd_join() {
   done
   [[ -n $address && ( -n $package || ( -n $core && -n $name ) ) ]] || die "$usage"
   [[ ! -e "$DIST" ]] || die "$DIST exists: this machine is part of a deployment already"
+  # The script cd'd to the repository root; a relative user path still refers to the caller's cwd.
+  if [[ -n $node_env && $node_env != /* ]]; then node_env="$INVOKED_DIR/$node_env"; fi
   # Validate the saved database block before enrolling with the core or creating $DIST: a join
   # that fails later leaves a directory that blocks a retry and an up that cannot run.
   if [[ -n $node_env ]]; then

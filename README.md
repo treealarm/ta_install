@@ -263,7 +263,9 @@ before `vmsfs-<name>` starts; its connection block is generated once at `join` i
 `data/distributed/node.env` and appended to `distributed.env` on every `up`. If `node.env` is lost
 while `data/postgres` is already initialised, `up`/`join` stops and asks to restore the block from
 backup rather than generating a new password PostgreSQL would reject; `join` validates a saved
-block passed with `--node-env <file>` before enrolling with the core or creating `data/distributed`.
+complete five-variable block passed with `--node-env <file>` (a relative path is resolved from the
+caller's working directory) before enrolling with the core or creating `data/distributed`; empty or
+quoted-empty values are rejected.
 The core's `ta_fs`
 stays the archive database of the core's own node. Shared databases (`ta_cfg`, `ta_state`,
 `ta_analytics`, ...) and RabbitMQ remain on the core.

@@ -163,6 +163,7 @@ function Wait-Until([string] $what, [int] $seconds, [scriptblock] $test) {
 # environment before site.env exists.
 function Resolve-Role {
   $site = Join-Path $DataDir 'config\site.env'
+  $shared = Join-Path $DataDir 'distributed\shared.env'
   if (-not (Test-Path $site) -and (Test-Path (Join-Path $DataDir 'postgres\PG_VERSION'))) {
     throw "$site is missing while $(Join-Path $DataDir 'postgres') is already initialised; restore site.env from backup instead of guessing the role or generating credentials"
   }
@@ -172,6 +173,11 @@ function Resolve-Role {
     foreach ($line in Get-Content $site) {
       if ($line -match '^\s*TAVMS_ROLE\s*=\s*"?([A-Za-z]+)"?\s*$') { $current = $Matches[1] }
     }
+  }
+  # A node or core has distributed\shared.env. Without a core/node role in site.env this would
+  # fall back to standalone and generate stack credentials the existing deployment never had.
+  if ((Test-Path $shared) -and $current -notin 'core', 'node' -and $Role -notin 'core', 'node') {
+    throw "$shared exists, so this machine is part of a distributed deployment, but $site does not name a core or node role; restore site.env from backup instead of generating credentials"
   }
   if (-not $Role) { if ($current) { return $current } else { return 'standalone' } }
   if ($Role -notin 'standalone', 'core', 'node') { throw "-Role $Role`: expected standalone, core or node" }
@@ -282,27 +288,29 @@ function New-SiteEnv([string] $path) {
   # cluster must be reported, not papered over with a new password the server will reject.
   $postgresInitialized = $TheRole -eq 'node' -and (Test-Path (Join-Path $DataDir 'postgres\PG_VERSION'))
   if ($postgresInitialized -and -not (Test-Path $path)) {
-    throw "$path is missing while $(Join-Path $DataDir 'postgres') is already initialised; restore site.env (at least POSTGRES_FS_USER and POSTGRES_FS_PASSWORD) from backup instead of generating new credentials"
+    throw "$path is missing while $(Join-Path $DataDir 'postgres') is already initialised; restore the node's complete POSTGRES_FS_* block from backup instead of generating new credentials"
   }
 
   if (Test-Path $path) {
     # A key with an empty value is not a usable credential: treat it as missing so the guard
-    # below catches POSTGRES_FS_PASSWORD= and a later write supplies a real value.
+    # below catches POSTGRES_FS_PASSWORD= and a later write supplies a real value. The one
+    # exception is BACNET_LOCAL_IP=, which an administrator may leave empty on purpose so the
+    # stack chooses the interface itself.
     $present = @(Get-Content $path | ForEach-Object {
       if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') {
         $name = $Matches[1]
         $value = $Matches[2].Trim()
         if ($value -eq '""' -or $value -eq "''") { $value = '' }
-        if ($value) { $name }
+        if ($value -or $name -eq 'BACNET_LOCAL_IP') { $name }
       }
     })
     if ($postgresInitialized) {
       $missingCredentials = @()
-      foreach ($key in 'POSTGRES_FS_USER', 'POSTGRES_FS_PASSWORD') {
+      foreach ($key in 'POSTGRES_FS_HOST', 'POSTGRES_FS_PORT', 'POSTGRES_FS_USER', 'POSTGRES_FS_PASSWORD', 'POSTGRES_FS_DB') {
         if ($present -notcontains $key) { $missingCredentials += $key }
       }
       if ($missingCredentials.Count -gt 0) {
-        throw "$path is missing $($missingCredentials -join ', ') while $(Join-Path $DataDir 'postgres') is already initialised; restore these values from backup instead of generating credentials"
+        throw "$path is missing $($missingCredentials -join ', ') while $(Join-Path $DataDir 'postgres') is already initialised; restore the node's complete POSTGRES_FS_* block from backup instead of generating credentials"
       }
     }
     $missing = @($generated.Keys | Where-Object { $present -notcontains $_ })
