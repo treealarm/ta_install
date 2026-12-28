@@ -101,13 +101,16 @@ for _ in $(seq 1 60); do
   sleep 0.5
 done
 [[ $ready == 1 ]] || { tail -40 "$WORK/daprd.log" >&2 || true; fail "daprd did not start"; }
-sleep 3
-
-status=$(curl --max-time 10 -s -o "$WORK/r1" -w '%{http_code}' -X POST \
-  -H 'dapr-api-token: dapr-token' -H 'Content-Type: application/json' -d '{"x":1}' \
-  "http://127.0.0.1:$HTTP/v1.0/actors/probeactor/1/method/probe")
+status=000
+for _ in $(seq 1 60); do
+  status=$(curl --max-time 10 -s -o "$WORK/r1" -w '%{http_code}' -X POST \
+    -H 'dapr-api-token: dapr-token' -H 'Content-Type: application/json' -d '{"x":1}' \
+    "http://127.0.0.1:$HTTP/v1.0/actors/probeactor/1/method/probe" || true)
+  [[ $status == 200 ]] && break
+  sleep 0.5
+done
 check "actor invocation with the API token succeeds" test "$status" = 200
-for _ in $(seq 1 30); do grep -q 'actors/probeactor/1/method/probe' "$WORK/events.log" 2>/dev/null && break; sleep 0.2; done
+for _ in $(seq 1 40); do grep -q '"token_ok": true' "$WORK/events.log" 2>/dev/null && break; sleep 0.2; done
 grep -q '"token_ok": true' "$WORK/events.log" \
   && ok "actor host callback carried APP_API_TOKEN" || fail "actor callback missed the app token: $(cat "$WORK/events.log" 2>/dev/null)"
 status=$(curl --max-time 10 -s -o /dev/null -w '%{http_code}' -X POST \
