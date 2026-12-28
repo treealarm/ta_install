@@ -12,6 +12,10 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
+dotnet build "$ROOT/tools/TaVms.Install/TaVms.Install.csproj" -c Release --nologo >/dev/null
+export TAVMS_INSTALL_CLI="dotnet $ROOT/tools/TaVms.Install/bin/Release/net10.0/ta-install.dll"
+export TAVMS_REGISTRY_DIR="$WORK/registry"
+
 failures=0
 check() { # description, then a command that must succeed
   local what=$1; shift

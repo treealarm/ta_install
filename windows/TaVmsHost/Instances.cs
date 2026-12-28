@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Json;
 using System.Text.Json;
+using TaVms.Install;
 
 namespace TaVmsHost;
 
@@ -96,7 +97,7 @@ internal static class Instances
     foreach (var definition in running)
       AdapterOf(adapters, definition.IntegrationId);
 
-    var ports = Allocate(config.Data, running.Select(d => d.AppId).ToArray());
+    var ports = Allocate(config, running.Select(d => d.AppId).ToArray());
 
     // A deployment over several machines needs a Sentry token and a Consul configuration per
     // sidecar. Both are written before anything runs, so a refusal leaves the processes as they were.
@@ -230,37 +231,29 @@ internal static class Instances
 
   // One app id keeps the block it was first given; a new one takes the first free block. The file
   // is rewritten only after every block is assigned, so a failure leaves the old allocation.
-  private static Dictionary<string, Ports> Allocate(string data, IReadOnlyList<string> appIds)
+  private static Dictionary<string, Ports> Allocate(StackConfig config, IReadOnlyList<string> appIds)
   {
-    Directory.CreateDirectory(DirOf(data));
-    var path = PortsPath(data);
-    var ports = File.Exists(path)
-      ? JsonSerializer.Deserialize<Dictionary<string, Ports>>(File.ReadAllText(path), Json)
-        ?? throw new FormatException($"{path}: empty port allocation")
-      : new Dictionary<string, Ports>(StringComparer.Ordinal);
+    Directory.CreateDirectory(DirOf(config.Data));
+    var path = PortsPath(config.Data);
+    var registryDir = RegistryDir(config);
+    var owner = config.Env.GetValueOrDefault("TAVMS_INSTALLATION_ID") is { Length: > 0 } id
+      ? id
+      : $"{config.Role.Name()}:{config.Data}";
+    var reserved = InstancePorts.Reserve(registryDir, owner, DeploymentNode(config), path, appIds,
+      PortsStart, PortsLimit, PortBlock);
+    return reserved.ToDictionary(
+      kv => kv.Key,
+      kv => new Ports(kv.Value.App, kv.Value.DaprHttp, kv.Value.DaprGrpc, kv.Value.DaprInternal, kv.Value.Metrics),
+      StringComparer.Ordinal);
+  }
 
-    var used = ports.Values.SelectMany(p => p.All).ToHashSet();
-    var next = PortsStart;
-    foreach (var app in appIds.Order(StringComparer.Ordinal))
-    {
-      if (ports.ContainsKey(app)) continue;
-      while (Enumerable.Range(next, PortBlock).Any(used.Contains))
-      {
-        next += PortBlock;
-        if (next + PortBlock > PortsLimit)
-          throw new InvalidOperationException(
-            $"no free port block of {PortBlock} below {PortsLimit}: remove old entries from {path}");
-      }
-      var block = new Ports(next, next + 1, next + 2, next + 3, next + 4);
-      ports[app] = block;
-      foreach (var port in block.All) used.Add(port);
-      next += PortBlock;
-    }
-
-    var tmp = path + ".tmp";
-    File.WriteAllText(tmp, JsonSerializer.Serialize(ports, JsonOut) + "\n");
-    File.Move(tmp, path, overwrite: true);
-    return ports;
+  private static string RegistryDir(StackConfig config)
+  {
+    if (config.Env.TryGetValue("TAVMS_REGISTRY_DIR", out var configured) && !string.IsNullOrWhiteSpace(configured))
+      return configured;
+    return OperatingSystem.IsWindows()
+      ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "TreeAlarm", "Registry")
+      : "/var/lib/treealarm/registry";
   }
 
   // The Sentry token of an instance's sidecar: the core signs it, asked through this machine's web

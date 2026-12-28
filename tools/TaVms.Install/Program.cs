@@ -123,6 +123,30 @@ try
       return 0;
     }
 
+    case "reserve-instance-ports":
+    {
+      var apps = (options.GetValueOrDefault("apps") ?? "")
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+      if (apps.Length == 0)
+        throw new ManifestException("--apps is required for reserve-instance-ports");
+      var portsFile = options.GetValueOrDefault("ports-file")
+        ?? throw new ManifestException("--ports-file is required for reserve-instance-ports");
+      var registryDir = RegistryDir(options);
+      var owner = options.GetValueOrDefault("owner") ?? "default";
+      var prefix = options.GetValueOrDefault("prefix") ?? "instances";
+      var start = ParseOption(options, "start", 5200);
+      var limit = ParseOption(options, "limit", 32768);
+      var block = ParseOption(options, "block", 5);
+      var reserved = InstancePorts.Reserve(registryDir, owner, prefix, Path.GetFullPath(portsFile),
+        apps, start, limit, block);
+      Console.Write(JsonSerializer.Serialize(reserved, new JsonSerializerOptions
+      {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+      }) + "\n");
+      return 0;
+    }
+
     case "status":
     {
       var registryDir = RegistryDir(options);
@@ -220,6 +244,11 @@ static string RegistryDir(Dictionary<string, string> options)
     ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "TreeAlarm", "Registry")
     : "/var/lib/treealarm/registry";
 }
+
+static int ParseOption(Dictionary<string, string> options, string name, int fallback) =>
+  options.TryGetValue(name, out var raw)
+    ? int.TryParse(raw, out var value) ? value : throw new ManifestException($"--{name} must be an integer")
+    : fallback;
 
 static void Usage()
 {

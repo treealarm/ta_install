@@ -26,4 +26,8 @@
     <InternalsVisibleTo Include="TaVmsHost.Tests" />
   </ItemGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\..\tools\TaVms.Install\TaVms.Install.csproj" />
+  </ItemGroup>
+
 </Project>

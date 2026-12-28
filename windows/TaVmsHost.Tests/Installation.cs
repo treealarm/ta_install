@@ -34,6 +34,7 @@ internal sealed class Installation : IDisposable
       "VMS_MEDIAMTX_READ_PASS=read",
       "KEYCLOAK_ADMIN_PASSWORD=kc-admin",
       @"VMS_STORAGE_BASE_PATH=D:\Archive",
+      $"TAVMS_REGISTRY_DIR={Path.Combine(Data, "registry")}",
     ]);
   }
 

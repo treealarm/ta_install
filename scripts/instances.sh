@@ -162,34 +162,46 @@ adapter_of() {
 
 # Deterministic per-instance ports: an app id keeps the block it was first given, and a new one
 # takes the first free block. The file is rewritten only after every block is assigned.
-allocate_ports() {
-  local apps=("$@") json next=$PORTS_START app entry block i p
-  mkdir -p "$INST"
-  json=$([[ -f $PORTS_FILE ]] && cat "$PORTS_FILE" || echo '{}')
-  for app in "${apps[@]}"; do
-    [[ $(jq -r --arg a "$app" 'has($a)' <<<"$json") == true ]] && continue
-    while :; do
-      block=ok
-      for ((i = 0; i < PORT_BLOCK; i++)); do
-        p=$((next + i))
-        if [[ $(jq -r --argjson p "$p" '[to_entries[] | .value[]] | any(. == $p)' <<<"$json") == true ]]; then
-          block=no
-          break
-        fi
-      done
-      [[ $block == ok ]] && break
-      next=$((next + PORT_BLOCK))
-      ((next + PORT_BLOCK <= PORTS_LIMIT)) ||
-        die "no free port block of $PORT_BLOCK below $PORTS_LIMIT: remove old entries from $PORTS_FILE"
-    done
-    json=$(jq -c --arg a "$app" --argjson s "$next" \
-      '.[$a] = {app: $s, daprHttp: ($s + 1), daprGrpc: ($s + 2), daprInternal: ($s + 3), metrics: ($s + 4)}' <<<"$json")
-    next=$((next + PORT_BLOCK))
-  done
-  printf '%s\n' "$json" | jq . > "$PORTS_FILE.tmp"
-  mv "$PORTS_FILE.tmp" "$PORTS_FILE"
+# The shared ta-install CLI owns the host registry and port allocation. The binary ships with
+# the product deployment; in a source checkout it is built from tools/TaVms.Install.
+install_cli() {
+  if [[ -n ${TAVMS_INSTALL_CLI:-} ]]; then
+    read -r -a _cli <<<"$TAVMS_INSTALL_CLI"
+    printf '%s\n' "${_cli[@]}"
+    return 0
+  fi
+  if command -v ta-install >/dev/null 2>&1; then
+    printf '%s\n' ta-install
+    return 0
+  fi
+  local dll=tools/TaVms.Install/bin/Release/net10.0/ta-install.dll
+  if [[ ! -f $dll && -f tools/TaVms.Install/TaVms.Install.csproj ]] && command -v dotnet >/dev/null 2>&1; then
+    dotnet build tools/TaVms.Install/TaVms.Install.csproj -c Release --nologo >/dev/null >&2
+  fi
+  if [[ -f $dll ]]; then
+    printf '%s\n' dotnet
+    printf '%s\n' "$dll"
+    return 0
+  fi
+  die "ta-install CLI not found: install the product CLI or set TAVMS_INSTALL_CLI"
 }
 
+allocate_ports() {
+  local apps=("$@") joined
+  local -a cli registry_args=()
+  mkdir -p "$INST"
+  if (( ${#apps[@]} == 0 )); then
+    [[ -f $PORTS_FILE ]] || printf '{}\n' > "$PORTS_FILE"
+    return 0
+  fi
+  mapfile -t cli < <(install_cli)
+  [[ -n ${TAVMS_REGISTRY_DIR:-} ]] && registry_args=(--registry "$TAVMS_REGISTRY_DIR")
+  joined=$(IFS=,; echo "${apps[*]}")
+  local owner=${TAVMS_INSTANCE_OWNER:-${COMPOSE_PROJECT:-$(basename "$PWD")}}
+  "${cli[@]}" reserve-instance-ports "${registry_args[@]}" \
+    --owner "$owner" --prefix "$deployment_node" --ports-file "$PORTS_FILE" \
+    --apps "$joined" --start "$PORTS_START" --limit "$PORTS_LIMIT" --block "$PORT_BLOCK" >/dev/null
+}
 port() { jq -r --arg a "$1" --arg k "$2" '.[$a][$k]' "$PORTS_FILE"; }
 
 # The Consul-backed sidecar configuration of a deployment over several machines, as
