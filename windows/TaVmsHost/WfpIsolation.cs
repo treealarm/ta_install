@@ -220,9 +220,10 @@ internal static class WfpIsolation
     if (error is not null) throw new InvalidOperationException(error);
   }
 
-  // FWP_E_* object-not-found codes live in 0x80320001..0x80320009; any of them means the object
-  // was already gone (an interrupted install, WFP reset, or repeated apply).
-  private static bool IsNotFoundOrOk(uint status) => status == 0 || (status >= 0x80320001 && status <= 0x80320009);
+  // FWP_E_* object-not-found codes live in 0x80320001..0x80320008 (0x80320009 is ALREADY_EXISTS);
+  // any of the not-found range means the object was already gone (interrupted install, WFP reset,
+  // or repeated apply).
+  private static bool IsNotFoundOrOk(uint status) => status == 0 || (status >= 0x80320001 && status <= 0x80320008);
 
   private static string ResolveServiceSid(string serviceName)
   {
