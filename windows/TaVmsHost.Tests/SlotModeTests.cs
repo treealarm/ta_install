@@ -120,6 +120,8 @@ public sealed class SlotModeTests : IDisposable
     Assert.Equal(Path.Combine(_root, sitePlan.Paths["logs"]), app.Env["VMS_LOG_PATH"]);
     Assert.Equal("pc-1", app.Env["TAVMS_INSTALLATION_ID"]);
     Assert.Contains("POSTGRES_CFG_PASSWORD", app.Env.Keys);
+    Assert.Equal("statestore", app.Env["DAPR_STATE_STORE_NAME"]);
+    Assert.Contains("vms:vmsfs:", app.Env["MEDIA_SERVER_PAIRS"]);
     Assert.DoesNotContain("POSTGRES_MAP_PASSWORD", app.Env.Keys);
     Assert.DoesNotContain("POSTGRES_MAP_DB", app.Env.Keys);
     Assert.DoesNotContain("RABBITMQ_DEFAULT_PASS", app.Env.Keys);
@@ -146,6 +148,8 @@ public sealed class SlotModeTests : IDisposable
     Assert.Equal(sitePlan.Ports["keycloak.http"].ToString(), keycloakSpec.Env["KC_HTTP_PORT"]);
     Assert.DoesNotContain("RABBITMQ_DEFAULT_PASS", keycloakSpec.Env.Keys);
     Assert.Equal(["start", "--optimized"], keycloakSpec.Args);
+    Assert.Equal("postgres", keycloakSpec.Env["KC_DB"]);
+    Assert.Contains("-Xmx", keycloakSpec.Env["JAVA_OPTS_KC_HEAP"]);
     Assert.Equal(sitePlan.Keycloak["realm"], keycloakSpec.Env["KEYCLOAK_REALM_NAME"]);
   }
 
@@ -168,6 +172,12 @@ public sealed class SlotModeTests : IDisposable
     var vms = node.Manifest.Apps.Single(a => a.AppId == "vms");
     Assert.Equal(nodePlan.Ports["vms.app"].ToString(), node.App(vms).Env["GRPC_VMS_PORT"]);
     Assert.Equal("vms", node.App(vms).Env["APP_ID"]);
+    Assert.True(nodePlan.Databases.ContainsKey("analytics"));
+    var analytics = node.Manifest.Apps.Single(a => a.AppId == "vmsanalytics");
+    Assert.Equal(nodePlan.Databases["analytics"], node.App(analytics).Env["POSTGRES_ANALYTICS_DB"]);
+    Assert.Equal(nodePlan.DatabaseRoles["analytics"], node.App(analytics).Env["POSTGRES_ANALYTICS_USER"]);
+    var onvif = node.Manifest.Apps.Single(a => a.AppId == "vmsonvif");
+    Assert.Equal(nodePlan.ServerId, node.App(onvif).Env["OWN_SERVER_ID"]);
 
     var mediamtx = node.Manifest.Infrastructure.Single(i => i.Name == "mediamtx");
     var spec = node.Infra(mediamtx);
@@ -199,6 +209,9 @@ public sealed class SlotModeTests : IDisposable
 
     var web = sitePlan.Ports["web-vms.app"];
     Assert.DoesNotContain(siteRules, r => r.Port == web);
+    Assert.Contains(siteRules, r => r.Port == sitePlan.Ports["web-vms.dapr-grpc"]);
+    Assert.Equal([sitePlan.Names["windowsService"]],
+      siteRules.Single(r => r.Port == sitePlan.Ports["web-vms.dapr-grpc"]).PermitServiceNames);
     var cfgRule = siteRules.Single(r => r.Port == sitePlan.Ports["vmscfg.app"]);
     Assert.Equal([sitePlan.Names["windowsService"]], cfgRule.PermitServiceNames);
     var daprRule = siteRules.Single(r => r.Port == sitePlan.Ports["vmscfg.dapr-grpc"]);

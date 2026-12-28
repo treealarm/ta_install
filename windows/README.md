@@ -67,7 +67,12 @@ new version and switches only that slot's service (rolling back on failure); rep
 named slot without resetting its registry; uninstalling a slot removes only its service, rules,
 registry key and staged code, keeping saved data. `TaVmsHost --root <root> --installation <id>
 --slot <slot>` runs a slot; `TaVmsHost isolation apply|remove` manages the WFP filters from an
-elevated console. Uninstalling the shared MSI package is refused while slot services exist.
+elevated console. Removing one slot while others stay installed uses the shipped script
+`Uninstall-TaVms.ps1 -Slot <slot> -InstallationId <id> -Root <root> -RegistryDir <dir>
+-RemoveSlotOnly` (or `Stop-TaVms.ps1 -Slot <slot> ...` to stop it); the MSI's own uninstall removes
+its slot only when it is the last slot service and is refused otherwise, so the shared MSI package
+is never dropped while slot services exist. The installation's infrastructure admin secrets are
+ACL-protected: only administrators, SYSTEM and the installed slot services can read them.
 
 ## Several machines: a core and nodes
 

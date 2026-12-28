@@ -344,8 +344,11 @@ internal static partial class Infrastructure
         log.LogInformation("{What} is ready", what);
         return;
       }
-      catch (Exception ex) when (!ct.IsCancellationRequested)
+      catch (Exception ex)
       {
+        // Keep cancellation observable as OperationCanceledException: a connect that fails in the
+        // same instant the token fires must not surface as a transport error.
+        ct.ThrowIfCancellationRequested();
         if (DateTime.UtcNow - lastReport >= ReportEvery || lastReport == started)
         {
           log.LogWarning("Waiting for {What} ({Elapsed:0}s so far): {Error}",

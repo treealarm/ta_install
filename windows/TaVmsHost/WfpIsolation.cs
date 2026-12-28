@@ -192,14 +192,14 @@ internal static class WfpIsolation
           {
             var guid = key;
             var rc = FwpmFilterDeleteByKey0(engine, ref guid);
-            if (rc != 0 && rc != 0x80320009 /* FWP_E_FILTER_NOT_FOUND */)
+            if (!IsNotFoundOrOk(rc))
               throw new Win32Exception(unchecked((int)rc), $"FwpmFilterDeleteByKey0 {key}");
           }
           foreach (var key in state.PermitSubLayers.Concat(state.BlockSubLayers))
           {
             var guid = key;
             var rc = FwpmSubLayerDeleteByKey0(engine, ref guid);
-            if (rc != 0 && rc != 0x80320007 /* FWP_E_SUBLAYER_NOT_FOUND */)
+            if (!IsNotFoundOrOk(rc))
               throw new Win32Exception(unchecked((int)rc), $"FwpmSubLayerDeleteByKey0 {key}");
           }
           Check(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0");
@@ -219,6 +219,10 @@ internal static class WfpIsolation
     }, out _, out var error);
     if (error is not null) throw new InvalidOperationException(error);
   }
+
+  // FWP_E_* object-not-found codes live in 0x80320001..0x80320009; any of them means the object
+  // was already gone (an interrupted install, WFP reset, or repeated apply).
+  private static bool IsNotFoundOrOk(uint status) => status == 0 || (status >= 0x80320001 && status <= 0x80320009);
 
   private static string ResolveServiceSid(string serviceName)
   {

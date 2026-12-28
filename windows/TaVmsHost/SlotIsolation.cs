@@ -19,9 +19,13 @@ internal static class SlotIsolation
     var ownPorts = new SortedSet<int>();
     foreach (var service in plan.Services)
     {
-      if (service.Key == "web-vms") continue; // operator browsers access the web UI as another local account
       foreach (var suffix in new[] { "app", "dapr-http", "dapr-grpc", "dapr-internal", "metrics" })
+      {
+        // Operator browsers access the web UI's app port as another local account; the web
+        // service's Dapr ports remain restricted.
+        if (service.Key == "web-vms" && suffix == "app") continue;
         if (plan.Ports.TryGetValue($"{service.Key}.{suffix}", out var port)) ownPorts.Add(port);
+      }
     }
     if (plan.Ports.TryGetValue("placement.grpc", out var placement))
     {

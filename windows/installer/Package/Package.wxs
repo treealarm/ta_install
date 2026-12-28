@@ -176,8 +176,8 @@
            processes by the shared installation path. -->
       <Custom Action="TaVmsStopBeforeValidate" Before="InstallValidate" Condition="(WIX_UPGRADE_DETECTED OR INNOINSTALLLOCATION OR REINSTALL OR OLDERVERSIONDETECTED) AND NOT REMOVE AND NOT TAVMSSLOT" />
       <Custom Action="TaVmsRemoveInno" After="InstallInitialize" Condition="INNOINSTALLLOCATION AND NOT REMOVE AND NOT TAVMSSLOT" />
-      <RemoveExistingProducts After="InstallInitialize" Condition="OLDERVERSIONDETECTED AND NOT TAVMSSLOT AND NOT REMOVE" />
-      <Custom Action="TaVmsStop" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE AND NOT TAVMSSLOT" />
+      <RemoveExistingProducts After="InstallInitialize" Condition="OLDERVERSIONDETECTED AND NOT REMOVE" />
+      <Custom Action="TaVmsStop" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE" />
       <Custom Action="TaVmsRemove" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="TaVmsRollbackSetUp" Before="TaVmsSetUp" Condition="NOT REMOVE AND NOT OLDERVERSIONDETECTED AND NOT INNOINSTALLLOCATION AND NOT TAVMSSLOT" />
       <Custom Action="TaVmsSetUp" After="InstallFiles" Condition="NOT REMOVE" />

@@ -95,12 +95,39 @@ function Set-SlotServiceBinPath([string] $serviceName, [string] $binPath) {
 }
 
 function Get-SlotServiceBinPath([string] $serviceName) {
-  $out = & sc.exe qc $serviceName 2>$null
-  if ($LASTEXITCODE -ne 0) { return $null }
-  foreach ($line in $out) {
-    if ($line -match 'BINARY_PATH_NAME\s*:\s*(.+)$') { return $Matches[1].Trim() }
-  }
+  $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $serviceName
+  $value = (Get-ItemProperty -Path $key -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+  if ($value) { return $value }
   return $null
+}
+
+function Grant-InfraReadAccess([string] $path, [string] $serviceName) {
+  $sid = Get-ServiceSidOrNull $serviceName
+  if (-not $sid -or -not (Test-Path $path)) { return }
+  & icacls.exe $path /grant "*${sid}:(OI)(CI)R" /Q | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls $path for $serviceName failed: $LASTEXITCODE" }
+}
+
+# The installation's admin passwords and Erlang cookie are machine secrets: administrators, SYSTEM
+# and the slot services that read them (the host verifies/uses the database credentials) only.
+function Protect-InfraSecrets([hashtable] $ctx, [string] $ownServiceName) {
+  $secrets = $ctx.Infra.paths.secrets
+  if (-not (Test-Path $secrets)) { return }
+  $sids = New-Object System.Collections.Generic.List[string]
+  $ownSid = Get-ServiceSidOrNull $ownServiceName
+  if ($ownSid) { $sids.Add($ownSid) }
+  $manifest = Get-JsonFile $ctx.Manifest
+  foreach ($other in $manifest.instances) {
+    $otherSvc = $other.resources.names.windowsService
+    if ($otherSvc -and (Get-Service $otherSvc -ErrorAction SilentlyContinue)) {
+      $sid = Get-ServiceSidOrNull $otherSvc
+      if ($sid -and -not $sids.Contains($sid)) { $sids.Add($sid) }
+    }
+  }
+  $aclArgs = @($secrets, '/inheritance:r', '/grant:r', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F')
+  foreach ($sid in $sids) { $aclArgs += @('/grant:r', "*${sid}:(OI)(CI)R") }
+  & icacls.exe @($aclArgs + @('/T', '/Q')) | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls $secrets failed: $LASTEXITCODE" }
 }
 
 function Install-SlotFirewall([hashtable] $ctx, [string] $stage, [string] $group) {
@@ -125,11 +152,12 @@ function Install-SlotFirewall([hashtable] $ctx, [string] $stage, [string] $group
       -LocalPort @($instance.ports.'mediamtx.rtp-udp', $instance.ports.'mediamtx.rtcp-udp', $instance.ports.'mediamtx.ice-udp') `
       -Program $mtx | Out-Null
   }
-  foreach ($service in $instance.services) {
-    $port = $instance.ports.PSObject.Properties[$service.key + '.dapr-internal'].Value
-    if ($port) {
-      New-NetFirewallRule @common -DisplayName ("TreeAlarm VMS " + $ctx.Slot + " - " + $service.key + " sidecar") `
-        -Protocol TCP -LocalPort $port -RemoteAddress 'LocalSubnet' | Out-Null
+  if ($instance.services | Where-Object { $_.key -eq 'vmsonvif' }) {
+    $onvif = Join-Path $stage 'dotnet\VmsOnvif\VmsOnvif.exe'
+    if (Test-Path $onvif) {
+      # WS-Discovery ProbeMatch replies come back to whatever UDP port the probe left from.
+      New-NetFirewallRule @common -DisplayName ("TreeAlarm VMS " + $ctx.Slot + " - ONVIF discovery") `
+        -Protocol UDP -Program $onvif | Out-Null
     }
   }
 }
@@ -168,13 +196,16 @@ function Initialize-InstallationInfra([hashtable] $ctx, [string] $installDir) {
     Add-Content $hba "`r`n# TreeAlarm VMS manifest slot`r`n$hbaLine`r`n"
   }
   if (-not (Get-Service $pgService -ErrorAction SilentlyContinue)) {
-    & (Join-Path $installDir 'pgsql\bin\pg_ctl.exe') register -N $pgService -U "NT SERVICE\$pgService" -D $pgData -S auto -w
+    # Register non-interactively under NetworkService, then give the service its own virtual
+    # account and service SID (pg_ctl register would prompt for a password for NT SERVICE).
+    & (Join-Path $installDir 'pgsql\bin\pg_ctl.exe') register -N $pgService -U "NT AUTHORITY\NetworkService" -D $pgData -S auto -w
     if ($LASTEXITCODE -ne 0) { throw "pg_ctl register $pgService failed with $LASTEXITCODE" }
     Set-ServiceSidAndAccount $pgService
     & sc.exe description $pgService ("PostgreSQL for TreeAlarm VMS installation " + $ctx.InstallationId) | Out-Null
   }
   Grant-ServiceAccess $pgData $pgService -OnlyService
-  Start-Service $pgService
+  Grant-InfraReadAccess $infra.paths.config $pgService
+  if ((Get-Service $pgService).Status -ne 'Running') { Start-Service $pgService }
   $deadline = (Get-Date).AddSeconds(120)
   while ((Get-Date) -lt $deadline) {
     & (Join-Path $installDir 'pgsql\bin\pg_isready.exe') -h 127.0.0.1 -p $pgPort -q
@@ -211,7 +242,8 @@ function Initialize-InstallationInfra([hashtable] $ctx, [string] $installDir) {
   }
   Grant-ServiceAccess $rmqBase $rmqService -OnlyService
   Grant-ServiceAccess $infra.paths.logs $rmqService
-  Start-Service $rmqService
+  Grant-InfraReadAccess $infra.paths.config $rmqService
+  if ((Get-Service $rmqService).Status -ne 'Running') { Start-Service $rmqService }
   $ctl = Join-Path $installDir 'rabbitmq\sbin\rabbitmqctl.bat'
   $deadline = (Get-Date).AddSeconds(180)
   while ($true) {
@@ -290,8 +322,13 @@ function Install-TaVmsSlot([string] $installDir, [string] $slot, [string] $insta
     }
     Grant-ServiceAccess $slotRoot $svc -OnlyService
     Grant-ServiceAccess $paths.root $svc
+    $keycloakData = Join-Path $installDir 'keycloak\data'
+    if ($instance.role -eq 'site' -and (Test-Path $keycloakData)) {
+      Grant-ServiceAccess $keycloakData $svc
+    }
 
     Initialize-InstallationInfra $ctx $installDir
+    Protect-InfraSecrets $ctx $svc
 
     # Provision this slot's roles, databases and vhost with the generated admin credentials.
     $pgPort = $ctx.Infra.ports.postgres
@@ -317,33 +354,36 @@ function Install-TaVmsSlot([string] $installDir, [string] $slot, [string] $insta
       $env:TAVMS_PROVISION_RABBITMQ_MANAGEMENT_URL = $oldRmq
     }
 
-    Install-SlotFirewall $ctx $stage $instance.names.firewallGroup
-
     & $exe isolation apply --root $ctx.Root --installation $installationId --slot $slot --registry $ctx.RegistryDir
     if ($LASTEXITCODE -ne 0) {
       throw "WFP loopback isolation could not be applied for slot $slot; refusing to start it"
     }
 
     $regKey = 'HKLM:\' + $instance.names.registryKey
-    New-Item -Path $regKey -Force | Out-Null
     $previousVersion = (Get-ItemProperty -Path $regKey -Name Version -ErrorAction SilentlyContinue).Version
     if (-not $previousVersion) { $previousVersion = $version }
+
+    Start-Service $svc
+    Start-Sleep -Seconds 3
+    if ((Get-Service $svc).Status -ne 'Running') {
+      if ($serviceExisted -and $oldBinPath) {
+        Write-Host "Slot $slot did not stay running on version $version; rolling back to $previousVersion"
+        Stop-Service $svc -Force -ErrorAction SilentlyContinue
+        Set-SlotServiceBinPath $svc $oldBinPath
+        Start-Service $svc
+        throw "slot $slot failed to start on version $version; rolled back"
+      }
+      throw "slot $slot did not stay running on version $version"
+    }
+    # Firewall rules and the per-slot registry key switch only after the new version is running,
+    # so a failed start leaves the previous version's rules and metadata untouched.
+    Install-SlotFirewall $ctx $stage $instance.names.firewallGroup
+    New-Item -Path $regKey -Force | Out-Null
     Set-ItemProperty -Path $regKey -Name InstallFolder -Value $stage
     Set-ItemProperty -Path $regKey -Name Version -Value $version
     Set-ItemProperty -Path $regKey -Name InstallationId -Value $installationId
     Set-ItemProperty -Path $regKey -Name Root -Value $ctx.Root
     Set-ItemProperty -Path $regKey -Name ServiceName -Value $svc
-
-    Start-Service $svc
-    Start-Sleep -Seconds 3
-    if ((Get-Service $svc).Status -ne 'Running' -and $serviceExisted -and $oldBinPath) {
-      Write-Host "Slot $slot did not stay running on version $version; rolling back to $previousVersion"
-      Stop-Service $svc -Force -ErrorAction SilentlyContinue
-      Set-SlotServiceBinPath $svc $oldBinPath
-      Set-ItemProperty -Path $regKey -Name Version -Value $previousVersion
-      Start-Service $svc
-      throw "slot $slot failed to start on version $version; rolled back"
-    }
     Write-Host "Slot $slot installed: service $svc, version $version, data $($instance.paths.root)"
     Write-Host "Done."
     Set-Content -Path (Join-Path $logDir 'last-result.txt') -Value 'installed'
@@ -359,6 +399,9 @@ function Install-TaVmsSlot([string] $installDir, [string] $slot, [string] $insta
         Start-Service $svc -ErrorAction SilentlyContinue
       } catch { Write-Host "Could not restart the previous slot version: $_" }
     } elseif ($newServiceCreated) {
+      if ($exe -and (Test-Path $exe)) {
+        & $exe isolation remove --root $ctx.Root --installation $installationId --slot $slot --registry $ctx.RegistryDir 2>$null | Out-Null
+      }
       Stop-Service $svc -Force -ErrorAction SilentlyContinue
       sc.exe delete $svc | Out-Null
       Get-NetFirewallRule -Group $instance.names.firewallGroup -ErrorAction SilentlyContinue | Remove-NetFirewallRule

@@ -28,7 +28,8 @@ PKG=windows/installer/Package/Package.wxs
 check "no shared MajorUpgrade in Package.wxs" lacks "<MajorUpgrade" "$PKG"
 check "manual Upgrade/RemoveExistingProducts replaces MajorUpgrade" bash -c \
   "grep -q '<Upgrade ' '$PKG' && grep -q '<RemoveExistingProducts' '$PKG'"
-check "RemoveExistingProducts is skipped for slot mode" has 'OLDERVERSIONDETECTED AND NOT TAVMSSLOT' "$PKG"
+check "upgrades remove the old product regardless of slot mode" bash -c \
+  "grep -q '<RemoveExistingProducts After=\"InstallInitialize\" Condition=\"OLDERVERSIONDETECTED AND NOT REMOVE\"' '$PKG' && ! grep -q 'RemoveExistingProducts.*NOT TAVMSSLOT' '$PKG'"
 check "slot properties are declared and secure" bash -c \
   "grep -q 'TAVMSSLOT' '$PKG' && grep -q 'TAVMSINSTALLATIONID' '$PKG' && grep -q 'TAVMSROOT' '$PKG'"
 check "slot properties are passed to Install-TaVms.ps1" has '-Slot &quot;[TAVMSSLOT]&quot;' "$PKG"
@@ -64,6 +65,17 @@ check "slot install stages a version, switches only the slot service and rolls b
 check "slot install applies and removes WFP loopback isolation" bash -c \
   "grep -q 'isolation apply' '$SLOTS' && grep -q 'isolation remove' '$SLOTS'"
 check "shared package uninstall refuses while slots are installed" has 'Assert-NoSlotsForLegacyUninstall' "$SLOTS"
+check "slot uninstall keeps the package while other slots remain" bash -c \
+  "grep -q 'RemoveSlotOnly' windows/scripts/Uninstall-TaVms.ps1 && grep -q 'Other TreeAlarm VMS slots are still installed' windows/scripts/Uninstall-TaVms.ps1"
+check "infrastructure secrets are ACL-protected and database services read protected config" bash -c \
+  "grep -q 'Protect-InfraSecrets' '$SLOTS' && grep -q 'Grant-InfraReadAccess' '$SLOTS' && grep -q 'NT AUTHORITY\\\\NetworkService' '$SLOTS'"
+check "slot firewall adds ONVIF discovery and no sidecar LocalSubnet rule" bash -c \
+  "grep -q 'ONVIF discovery' '$SLOTS' && ! grep -q 'LocalSubnet' '$SLOTS'"
+check "firewall and registry switch only after the service starts" bash -c \
+  "python3 - <<'PY'
+s=open('$SLOTS').read()
+assert s.index('Start-Service \$svc') < s.index('Install-SlotFirewall \$ctx \$stage') < s.index(\"New-Item -Path \$regKey\"), 'ordering wrong'
+PY"
 check "separate Postgres and RabbitMQ per installation with own Erlang settings" bash -c \
   "grep -q 'postgresService' '$SLOTS' && grep -q 'rabbitmqService' '$SLOTS' && grep -q 'ERL_EPMD_PORT' '$SLOTS'"
 check "Build-Stage publishes ta-install, TaVmsSlots and assets" bash -c \
@@ -92,6 +104,44 @@ I2="$WORK/root/instances/ta2/windows/instance.json"
 CONF="$WORK/root/installations/pc-1/infrastructure/windows/rabbitmq-env-conf.bat"
 bash -c "grep -q 'set RABBITMQ_NODENAME=tavms-pc-1@localhost' '$CONF' && grep -q 'set ERL_EPMD_PORT=' '$CONF' && grep -q 'inet_dist_listen_min' '$CONF'" \
   && ok "RabbitMQ env file carries the installation node name and Erlang ports" || fail "RabbitMQ env file is incomplete"
-check "rendered Windows files contain no secret values" bash -c \
-  "! grep -rq --exclude-dir=secrets --exclude='*.env' 'db-cfg.password' '$WORK/root/instances/ta1/windows' '$WORK/root/installations/pc-1/infrastructure/windows'"
+if python3 - "$WORK/root" <<'PY'
+import os, sys
+root = sys.argv[1]
+secrets = {}
+for d, dirs, files in os.walk(root):
+    if os.path.basename(d) == "secrets":
+        for f in files:
+            p = os.path.join(d, f)
+            val = open(p, errors="ignore").read().strip()
+            if len(val) >= 8:
+                secrets[p] = val
+leaks = []
+for d, dirs, files in os.walk(root):
+    if os.path.basename(d) == "secrets":
+        dirs[:] = []
+        continue
+    # Dapr components and service env files carry resolved secrets by design and live under the
+    # slot's protected directories; everything else rendered must stay secret-free.
+    if os.path.basename(d) == "components" and os.path.basename(os.path.dirname(d)) == "dapr":
+        dirs[:] = []
+        continue
+    for f in files:
+        if f.endswith(".env"):
+            continue
+        p = os.path.join(d, f)
+        try:
+            text = open(p, errors="ignore").read()
+        except OSError:
+            continue
+        for sp, val in secrets.items():
+            if val in text:
+                leaks.append((p, sp))
+if not secrets:
+    print("no secrets were materialized")
+    sys.exit(1)
+if leaks:
+    print(leaks)
+    sys.exit(1)
+PY
+then ok "rendered Windows files contain no secret values"; else fail "rendered Windows files contain no secret values"; fi
 echo "all checks passed"

@@ -15,12 +15,30 @@ param(
   [string] $Slot = '',
   [string] $InstallationId = '',
   [string] $Root = '',
-  [string] $RegistryDir = ''
+  [string] $RegistryDir = '',
+  [switch] $RemoveSlotOnly
 )
 
 $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'TaVmsSlots.ps1')
+# Dot-sourcing the slot library switches to Stop; this script tolerates missing services.
+$ErrorActionPreference = 'Continue'
 if ($Slot) {
+  if (-not $RemoveSlotOnly) {
+    # Package removal must not drop the shared program directory while other slots still run it.
+    $manifestPath = Join-Path $RegistryDir 'manifest.json'
+    if (Test-Path $manifestPath) {
+      $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+      $other = @($manifest.instances | Where-Object {
+        $_.resources.names.windowsService -and $_.resources.names.windowsService -ne ("TaVmsHost-" + $Slot) -and
+        (Get-Service $_.resources.names.windowsService -ErrorAction SilentlyContinue)
+      })
+      if ($other.Count -gt 0) {
+        Write-Host "Other TreeAlarm VMS slots are still installed; remove them first or run Uninstall-TaVms.ps1 -Slot $Slot -RemoveSlotOnly."
+        exit 1
+      }
+    }
+  }
   Uninstall-TaVmsSlot $InstallDir $Slot $InstallationId $Root $RegistryDir
   exit $LASTEXITCODE
 }
