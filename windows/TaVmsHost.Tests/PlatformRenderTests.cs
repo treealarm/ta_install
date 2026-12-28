@@ -78,6 +78,9 @@ public sealed class PlatformRenderTests
       Assert.Contains($"\"realm\": \"{site.Keycloak["realm"]}\"", realm);
       Assert.Contains($"\"clientId\": \"{site.Keycloak["client"]}\"", realm);
       Assert.DoesNotContain("${KEYCLOAK_REALM_NAME}", realm);
+      // The template's known admin/admin credential must not be copied into a rendered realm.
+      Assert.DoesNotContain("\"value\": \"admin\"", realm);
+      Assert.Contains(PlatformRenderers.RealmAdminPasswordPlaceholder, realm);
       var mediamtx = files.Single(f => f.RelativePath == $"instances/{node.Slot}/config/mediamtx.yml").Content;
       Assert.Equal(File.ReadAllText(Path.Combine(RepoRoot, "init_files", "config", "mediamtx.yml")), mediamtx);
       foreach (var file in files)
@@ -88,6 +91,20 @@ public sealed class PlatformRenderTests
       foreach (var file in PlatformRenderers.For(platform).Render(plan, Context(platform)))
         Assert.DoesNotContain("golden-", file.Content);
     }
+    // The Kubernetes realm Secret carries the generated application-realm password, not the
+    // template's known one; the manifest is base64-encoded.
+    var kube = PlatformRenderers.For("kubernetes").Render(plan, Context("kubernetes"))
+      .Single(f => f.RelativePath == KubernetesRenderer.InstanceManifestPath(site.Slot)).Content;
+    var realmSecret = kube.Split("\n---\n").Single(d =>
+      d.Contains("kind: Secret", StringComparison.Ordinal) &&
+      d.Contains("  name: keycloak-realm\n", StringComparison.Ordinal));
+    var encoded = realmSecret.Split('\n')
+      .Single(l => l.StartsWith("  realm.json:", StringComparison.Ordinal))
+      .Split(':', 2)[1].Trim();
+    var decoded = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(encoded));
+    Assert.Contains("golden-keycloak-realm-admin.password", decoded);
+    Assert.DoesNotContain(PlatformRenderers.RealmAdminPasswordPlaceholder, decoded);
+    Assert.DoesNotContain("\"value\": \"admin\"", decoded);
   }
 
   [Fact]

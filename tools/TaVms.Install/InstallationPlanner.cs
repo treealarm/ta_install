@@ -140,14 +140,16 @@ public static class InstallationPlanner
 
     if (planInstances.Count > 1 && planInstances.Count(i => i.Role == "site") > 1)
       throw new ManifestException("an installation has one site at most");
-    // VmsCfg on a site reads the node registry from MEDIA_SERVER_PAIRS; a manifest's site gets
-    // the pairs of every node in the same installation.
+    // VmsCfg on a site reads the node registry configuration from MEDIA_SERVER_PAIRS; a manifest's
+    // site gets an explicit (possibly empty) value. A new Site imports it once and marks the rows
+    // registered without admission; the legacy layout keeps seeding them at every start.
     var manifestNodePairs = planInstances.Where(i => i.Role == "node" &&
         !string.IsNullOrEmpty(i.MediaServerPair)).Select(i => i.MediaServerPair!).ToList();
-    if (manifestNodePairs.Count > 0)
+    foreach (var instancePlan in planInstances)
     {
-      foreach (var sitePlan in planInstances.Where(i => i.Role == "site"))
-        sitePlan.Env["MEDIA_SERVER_PAIRS"] = string.Join(",", manifestNodePairs);
+      instancePlan.Env["TAVMS_INSTALLATION_PROFILE"] = plan.Profile;
+      if (instancePlan.Role == "site")
+        instancePlan.Env["MEDIA_SERVER_PAIRS"] = string.Join(",", manifestNodePairs);
     }
 
     if (newInfrastructure)
@@ -777,8 +779,15 @@ public static class InstallationPlanner
     refs["RABBITMQ_DEFAULT_PASS"] = $"instances/{slot}/secrets/rabbitmq.password";
     if (role == "site")
     {
+      // Keycloak's own master-realm bootstrap administrator, used by the web for user management.
       refs["KEYCLOAK_ADMIN_PASSWORD"] = $"instances/{slot}/secrets/keycloak-admin.password";
+      // The application realm's initial administrator user (imported from the realm template):
+      // generated separately instead of copying the template's known password, and distinct from
+      // the master realm above.
+      refs["KEYCLOAK_REALM_ADMIN_PASSWORD"] = $"instances/{slot}/secrets/keycloak-realm-admin.password";
       refs["VMS_WHEP_SESSION_KEY"] = $"instances/{slot}/secrets/whep-session.key";
+      // The recovery key that encrypts Site backup bundles; kept separately from the service secrets.
+      refs["BACKUP_RECOVERY_KEY"] = $"instances/{slot}/secrets/backup-recovery.key";
     }
     if (mediaMtx)
     {

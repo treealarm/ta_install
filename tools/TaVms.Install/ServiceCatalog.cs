@@ -17,15 +17,22 @@ internal static class ServiceCatalog
 {
   public const int PortBlockSize = ResourcePlanner.PortBlockSize;
 
+  // The Site is the store's authority: configuration and its registry, the map, utilities, the
+  // singletons and login. It never runs a video node's processes (vms, vmsfs, ONVIF, roitrc,
+  // analytics workers or that node's MediaMTX). VmsLogger is per instance: a Site's logger reads
+  // only the Site's own logs, and each node's logger its own.
   private static readonly ServiceDefinition[] SiteServices =
   [
     new("vmscfg", "site", "fixed:vmscfg", "grpc"),
     new("vmsmap", "site", "fixed:vmsmap", "grpc", NeedsData: true),
-    new("vmsbacnet", "site", "fixed:vmsbacnet", "http", NeedsData: false),
     new("vmsutils", "site", "fixed:vmsutils", "grpc", NeedsData: false),
     new("vmssingleton", "site", "fixed:vmssingleton", "grpc", Placement: true),
     new("vmsptztrackingsingleton", "site", "fixed:vmsptztrackingsingleton", "grpc", Placement: true),
+    new("vmslogger", "site", "fixed:vmslogger", "grpc"),
     new("web-vms", "site", "fixed:web-vms", "http", NeedsExports: true),
+    // The pre-47a integration adapter was a fixed process of a single-machine install; a new Site
+    // runs integrations as instances and a node-side process, so it is kept only for legacy import.
+    new("vmsbacnet", "site", "fixed:vmsbacnet", "http", NeedsData: false, LegacyOnly: true),
   ];
 
   private static readonly ServiceDefinition[] NodeServices =
@@ -45,7 +52,7 @@ internal static class ServiceCatalog
 
   public static IReadOnlyList<ServiceDefinition> ForRole(string role, bool includeLegacy = false) => role switch
   {
-    "site" => SiteServices,
+    "site" => includeLegacy ? SiteServices : SiteServices.Where(s => !s.LegacyOnly).ToList(),
     "node" => includeLegacy ? NodeServices : NodeServices.Where(s => !s.LegacyOnly).ToList(),
     _ => throw new ManifestException($"unknown role '{role}'"),
   };

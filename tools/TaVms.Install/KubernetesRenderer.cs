@@ -181,7 +181,11 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
       keycloakEnv["KC_HTTP_PORT"] = keycloakPort.ToString();
       keycloakEnv["JAVA_OPTS_KC_HEAP"] = "-Xms64m -Xmx512m";
       docs.Add(SecretDoc(ns, "keycloak-env", keycloakEnv));
-      docs.Add(ConfigMapDoc(ns, "keycloak-realm", "realm.json", PlatformRenderers.RenderRealm(instance, context)));
+      docs.Add(SecretDoc(ns, "keycloak-realm", new SortedDictionary<string, string>(StringComparer.Ordinal)
+      {
+        ["realm.json"] = PlatformRenderers.RenderRealm(instance, context.ReadAsset("keycloak/realm.json"),
+          secrets["KEYCLOAK_REALM_ADMIN_PASSWORD"]),
+      }));
       docs.Add(RenderKeycloakDeployment(instance, ns, keycloakPort));
       docs.Add(ServiceDoc(ns, $"keycloak-{slot}", $"keycloak-{slot}", [("http", keycloakPort, "TCP")]));
     }

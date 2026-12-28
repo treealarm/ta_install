@@ -228,7 +228,7 @@ public static partial class LegacyImporter
     Dictionary<string, string> env, List<ResolvedApp> apps, string dataRoot,
     string logs, string storage, string exports, HashSet<string> sourceFiles)
   {
-    var services = ServiceCatalog.ServicesFor("site", "main");
+    var services = ServiceCatalog.ServicesFor("site", "main", includeLegacy: true);
     var appIds = new SortedDictionary<string, string>(StringComparer.Ordinal);
     var ports = new SortedDictionary<string, int>(StringComparer.Ordinal);
     foreach (var service in services)

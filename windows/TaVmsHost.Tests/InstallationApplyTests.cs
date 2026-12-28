@@ -239,4 +239,64 @@ public sealed class InstallationApplyTests : IDisposable
     Assert.DoesNotContain(ports, p => p >= 21000 && p <= 21099);
     Assert.Contains(21256, ports);
   }
+
+  [Fact]
+  public void Keycloak_realm_gets_a_generated_application_admin_secret_distinct_from_master_and_stable_on_restart()
+  {
+    var result = InstallationApplier.Apply(
+      Manifest("""{ "formatVersion": 1, "installationId": "pc-1", "profile": "site" }"""), Options());
+    var site = result.Plan.Instances.Single(i => i.Role == "site");
+    var assets = Path.Combine(FindRepoRoot(), "init_files");
+
+    ServiceMaterializer.WriteKeycloakRealmFiles(result.Plan, new SecretStore(_root), assets);
+    var realmPath = Path.Combine(_root, "instances", site.Slot, "config", "keycloak-realm.json");
+    var realm = File.ReadAllText(realmPath);
+    var realmAdminSecret = SecretValue(
+      Path.Combine(_root, "instances", site.Slot, "secrets", "keycloak-realm-admin.password"));
+    var masterAdminSecret = SecretValue(
+      Path.Combine(_root, "instances", site.Slot, "secrets", "keycloak-admin.password"));
+
+    Assert.NotEqual("admin", realmAdminSecret);
+    Assert.NotEqual(masterAdminSecret, realmAdminSecret);
+    Assert.Contains($"\"value\": \"{realmAdminSecret}\"", realm);
+    Assert.DoesNotContain("\"value\": \"admin\"", realm);
+    Assert.DoesNotContain(PlatformRenderers.RealmAdminPasswordPlaceholder, realm);
+    // The template still carries the old credential; the deployed file never does.
+    Assert.Contains("\"value\": \"admin\"",
+      File.ReadAllText(Path.Combine(assets, "keycloak", "realm.json")));
+    // The recovery key is a separate secret for backup bundles, not a service credential.
+    Assert.True(File.Exists(Path.Combine(_root, "instances", site.Slot, "secrets", "backup-recovery.key")));
+    if (!OperatingSystem.IsWindows())
+      Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(realmPath));
+
+    // A restart repeats materialization: the generated secrets are kept and the realm file is
+    // byte-identical (no re-seed with a new password).
+    var realmBefore = File.ReadAllText(realmPath);
+    var second = InstallationApplier.Apply(
+      Manifest("""{ "formatVersion": 1, "installationId": "pc-1", "profile": "site" }"""), Options());
+    ServiceMaterializer.WriteKeycloakRealmFiles(second.Plan, new SecretStore(_root), assets);
+    Assert.Equal(realmBefore, File.ReadAllText(realmPath));
+    Assert.Equal(realmAdminSecret, SecretValue(
+      Path.Combine(_root, "instances", site.Slot, "secrets", "keycloak-realm-admin.password")));
+
+    // Changing the operator's secret file is picked up by the next materialization without
+    // touching the other secrets; Keycloak's guarded first import is what prevents a re-seed.
+    var rotated = "rotated-" + Guid.NewGuid().ToString("N");
+    File.WriteAllText(Path.Combine(_root, "instances", site.Slot, "secrets", "keycloak-realm-admin.password"),
+      rotated + "\n");
+    ServiceMaterializer.WriteKeycloakRealmFiles(second.Plan, new SecretStore(_root), assets);
+    Assert.Contains($"\"value\": \"{rotated}\"", File.ReadAllText(realmPath));
+    Assert.Equal(masterAdminSecret, SecretValue(
+      Path.Combine(_root, "instances", site.Slot, "secrets", "keycloak-admin.password")));
+  }
+
+  private static string FindRepoRoot()
+  {
+    for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+    {
+      if (File.Exists(Path.Combine(dir.FullName, "tools", "TaVms.Install", "TaVms.Install.csproj")))
+        return dir.FullName;
+    }
+    throw new DirectoryNotFoundException("ta_install repository root not found");
+  }
 }

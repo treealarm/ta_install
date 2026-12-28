@@ -183,6 +183,8 @@ try
           secret: platform == "kubernetes" || file.RelativePath.StartsWith("instances/", StringComparison.Ordinal) &&
             file.RelativePath.Contains("/dapr/", StringComparison.Ordinal));
       }
+      if (apply && platform != "kubernetes")
+        ServiceMaterializer.WriteKeycloakRealmFiles(planResult.Plan, store, assetsDir);
       if (options.ContainsKey("validate") && platform == "kubernetes")
         KubernetesRenderer.Validate(files, planResult.Plan);
       Console.WriteLine(JsonSerializer.Serialize(new

@@ -79,14 +79,27 @@ public static class PlatformRenderers
   /// <summary>YAML double-quoted scalar: JSON escapes are valid YAML double-quoted escapes.</summary>
   public static string Quote(string value) => JsonSerializer.Serialize(value);
 
-  /// <summary>The Keycloak realm template with this slot's realm and client names substituted, so
-  /// every Site has its own realm, client and issuer hostname.</summary>
-  public static string RenderRealm(InstanceStatePlan instance, RenderContext context)
+  /// <summary>The placeholder the secret-free realm render carries where the application realm's
+  /// initial administrator password goes. Materialization substitutes the generated secret.</summary>
+  public const string RealmAdminPasswordPlaceholder = "__TAVMS_REALM_ADMIN_PASSWORD__";
+
+  /// <summary>
+  /// The Keycloak realm template with this slot's realm and client names substituted, so every Site
+  /// has its own realm, client and issuer hostname. The template's known "admin" credential is
+  /// replaced by the placeholder; it never reaches a rendered file.
+  /// </summary>
+  public static string RenderRealm(InstanceStatePlan instance, RenderContext context) =>
+    RenderRealm(instance, context.ReadAsset("keycloak/realm.json"), adminPassword: null);
+
+  public static string RenderRealm(InstanceStatePlan instance, string template, string? adminPassword)
   {
-    var template = context.ReadAsset("keycloak/realm.json");
-    return template
+    var realm = template
       .Replace("${KEYCLOAK_REALM_NAME}", instance.Keycloak["realm"])
-      .Replace("${KEYCLOAK_CLIENT_ID}", instance.Keycloak["client"]);
+      .Replace("${KEYCLOAK_CLIENT_ID}", instance.Keycloak["client"])
+      .Replace("\"value\": \"admin\"", $"\"value\": {JsonSerializer.Serialize(RealmAdminPasswordPlaceholder)}");
+    if (adminPassword is not null)
+      realm = realm.Replace(JsonSerializer.Serialize(RealmAdminPasswordPlaceholder), JsonSerializer.Serialize(adminPassword));
+    return realm;
   }
 }
 

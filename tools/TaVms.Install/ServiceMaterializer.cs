@@ -46,6 +46,27 @@ public static class ServiceMaterializer
     return true;
   }
 
+  /// <summary>
+  /// Writes each Site's Keycloak realm import with the generated application-realm administrator
+  /// password substituted. The secret-free render output stays placeholder-bearing; the deployed
+  /// file under the instance's config directory is owner-only and holds the real value.
+  /// </summary>
+  public static void WriteKeycloakRealmFiles(InstallationPlan plan, SecretStore store, string assetsDir)
+  {
+    var templatePath = Path.Combine(assetsDir.Replace('/', Path.DirectorySeparatorChar), "keycloak", "realm.json");
+    if (!File.Exists(templatePath))
+      throw new ManifestException($"render asset 'keycloak/realm.json' is missing under '{assetsDir}'");
+    var template = File.ReadAllText(templatePath).ReplaceLineEndings("\n");
+    foreach (var instance in plan.Instances.Where(i =>
+               i.Role == "site" && i.Databases.ContainsKey("keycloak")))
+    {
+      var secrets = ResolveSecrets(instance, store.ReadSecret);
+      var realm = PlatformRenderers.RenderRealm(instance, template,
+        secrets["KEYCLOAK_REALM_ADMIN_PASSWORD"]);
+      store.WriteFile($"instances/{instance.Slot}/config/keycloak-realm.json", realm, secret: true);
+    }
+  }
+
   public static IReadOnlyList<string> DatabaseKeysFor(string serviceKey) =>
     ServiceDatabases.TryGetValue(serviceKey, out var keys) ? keys : [];
 
@@ -55,7 +76,8 @@ public static class ServiceMaterializer
     {
       foreach (var (_, relative) in instance.SecretRefs)
       {
-        var kind = relative.EndsWith("whep-session.key", StringComparison.Ordinal)
+        var kind = relative.EndsWith("whep-session.key", StringComparison.Ordinal) ||
+                   relative.EndsWith("backup-recovery.key", StringComparison.Ordinal)
           ? SecretKind.Base64Key
           : SecretKind.Hex;
         store.EnsureSecret(relative, kind);

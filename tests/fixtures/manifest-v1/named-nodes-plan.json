@@ -41,36 +41,36 @@
         "placement.grpc": 21161,
         "placement.healthz": 21168,
         "placement.metrics": 21169,
-        "vmsbacnet.app": 21002,
-        "vmsbacnet.dapr-grpc": 21066,
-        "vmsbacnet.dapr-http": 21034,
-        "vmsbacnet.dapr-internal": 21098,
-        "vmsbacnet.metrics": 21130,
         "vmscfg.app": 21000,
         "vmscfg.dapr-grpc": 21064,
         "vmscfg.dapr-http": 21032,
         "vmscfg.dapr-internal": 21096,
         "vmscfg.metrics": 21128,
+        "vmslogger.app": 21005,
+        "vmslogger.dapr-grpc": 21069,
+        "vmslogger.dapr-http": 21037,
+        "vmslogger.dapr-internal": 21101,
+        "vmslogger.metrics": 21133,
         "vmsmap.app": 21001,
         "vmsmap.dapr-grpc": 21065,
         "vmsmap.dapr-http": 21033,
         "vmsmap.dapr-internal": 21097,
         "vmsmap.metrics": 21129,
-        "vmsptztrackingsingleton.app": 21005,
-        "vmsptztrackingsingleton.dapr-grpc": 21069,
-        "vmsptztrackingsingleton.dapr-http": 21037,
-        "vmsptztrackingsingleton.dapr-internal": 21101,
-        "vmsptztrackingsingleton.metrics": 21133,
-        "vmssingleton.app": 21004,
-        "vmssingleton.dapr-grpc": 21068,
-        "vmssingleton.dapr-http": 21036,
-        "vmssingleton.dapr-internal": 21100,
-        "vmssingleton.metrics": 21132,
-        "vmsutils.app": 21003,
-        "vmsutils.dapr-grpc": 21067,
-        "vmsutils.dapr-http": 21035,
-        "vmsutils.dapr-internal": 21099,
-        "vmsutils.metrics": 21131,
+        "vmsptztrackingsingleton.app": 21004,
+        "vmsptztrackingsingleton.dapr-grpc": 21068,
+        "vmsptztrackingsingleton.dapr-http": 21036,
+        "vmsptztrackingsingleton.dapr-internal": 21100,
+        "vmsptztrackingsingleton.metrics": 21132,
+        "vmssingleton.app": 21003,
+        "vmssingleton.dapr-grpc": 21067,
+        "vmssingleton.dapr-http": 21035,
+        "vmssingleton.dapr-internal": 21099,
+        "vmssingleton.metrics": 21131,
+        "vmsutils.app": 21002,
+        "vmsutils.dapr-grpc": 21066,
+        "vmsutils.dapr-http": 21034,
+        "vmsutils.dapr-internal": 21098,
+        "vmsutils.metrics": 21130,
         "web-vms.app": 21006,
         "web-vms.dapr-grpc": 21070,
         "web-vms.dapr-http": 21038,
@@ -124,8 +124,8 @@
         "realm": "tavms-ta1"
       },
       "appIds": {
-        "vmsbacnet": "vmsbacnet",
         "vmscfg": "vmscfg",
+        "vmslogger": "vmslogger",
         "vmsmap": "vmsmap",
         "vmsptztrackingsingleton": "vmsptztrackingsingleton",
         "vmssingleton": "vmssingleton",
@@ -156,6 +156,7 @@
         "TAVMS_DAPR_RESOLVER": "instances/ta1/dapr/nameresolution.db",
         "TAVMS_DATA_DIR": "instances/ta1/data",
         "TAVMS_INSTALLATION_ID": "pc-1",
+        "TAVMS_INSTALLATION_PROFILE": "standalone",
         "TAVMS_INSTANCE_KEY": "pc-1/site/main",
         "TAVMS_INSTANCE_ROOT": "instances/ta1",
         "TAVMS_MEDIAMTX": "0",
@@ -167,21 +168,23 @@
         "VMS_STORAGE_BASE_PATH": "instances/ta1/media_storage"
       },
       "secretRefs": {
-        "APP_API_TOKEN_VMSBACNET": "instances/ta1/secrets/dapr/vmsbacnet.app-token",
         "APP_API_TOKEN_VMSCFG": "instances/ta1/secrets/dapr/vmscfg.app-token",
+        "APP_API_TOKEN_VMSLOGGER": "instances/ta1/secrets/dapr/vmslogger.app-token",
         "APP_API_TOKEN_VMSMAP": "instances/ta1/secrets/dapr/vmsmap.app-token",
         "APP_API_TOKEN_VMSPTZTRACKINGSINGLETON": "instances/ta1/secrets/dapr/vmsptztrackingsingleton.app-token",
         "APP_API_TOKEN_VMSSINGLETON": "instances/ta1/secrets/dapr/vmssingleton.app-token",
         "APP_API_TOKEN_VMSUTILS": "instances/ta1/secrets/dapr/vmsutils.app-token",
         "APP_API_TOKEN_WEB_VMS": "instances/ta1/secrets/dapr/web-vms.app-token",
-        "DAPR_API_TOKEN_VMSBACNET": "instances/ta1/secrets/dapr/vmsbacnet.api-token",
+        "BACKUP_RECOVERY_KEY": "instances/ta1/secrets/backup-recovery.key",
         "DAPR_API_TOKEN_VMSCFG": "instances/ta1/secrets/dapr/vmscfg.api-token",
+        "DAPR_API_TOKEN_VMSLOGGER": "instances/ta1/secrets/dapr/vmslogger.api-token",
         "DAPR_API_TOKEN_VMSMAP": "instances/ta1/secrets/dapr/vmsmap.api-token",
         "DAPR_API_TOKEN_VMSPTZTRACKINGSINGLETON": "instances/ta1/secrets/dapr/vmsptztrackingsingleton.api-token",
         "DAPR_API_TOKEN_VMSSINGLETON": "instances/ta1/secrets/dapr/vmssingleton.api-token",
         "DAPR_API_TOKEN_VMSUTILS": "instances/ta1/secrets/dapr/vmsutils.api-token",
         "DAPR_API_TOKEN_WEB_VMS": "instances/ta1/secrets/dapr/web-vms.api-token",
         "KEYCLOAK_ADMIN_PASSWORD": "instances/ta1/secrets/keycloak-admin.password",
+        "KEYCLOAK_REALM_ADMIN_PASSWORD": "instances/ta1/secrets/keycloak-realm-admin.password",
         "POSTGRES_ANALYTICS_PASSWORD": "instances/ta1/secrets/db-analytics.password",
         "POSTGRES_CFG_PASSWORD": "instances/ta1/secrets/db-cfg.password",
         "POSTGRES_KEYCLOAK_PASSWORD": "instances/ta1/secrets/db-keycloak.password",
@@ -206,15 +209,6 @@
           "protocol": "grpc",
           "placement": false,
           "needsData": true,
-          "needsStorage": false,
-          "needsExports": false
-        },
-        {
-          "key": "vmsbacnet",
-          "appId": "vmsbacnet",
-          "protocol": "http",
-          "placement": false,
-          "needsData": false,
           "needsStorage": false,
           "needsExports": false
         },
@@ -246,6 +240,15 @@
           "needsExports": false
         },
         {
+          "key": "vmslogger",
+          "appId": "vmslogger",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
           "key": "web-vms",
           "appId": "web-vms",
           "protocol": "http",
@@ -256,36 +259,6 @@
         }
       ],
       "mounts": [
-        {
-          "service": "vmsbacnet",
-          "source": "instances/ta1/config/vmsbacnet.env",
-          "target": "/run/secrets/env",
-          "mode": "ro"
-        },
-        {
-          "service": "vmsbacnet",
-          "source": "instances/ta1/logs",
-          "target": "/var/lib/ta-vms/logs",
-          "mode": "rw"
-        },
-        {
-          "service": "vmsbacnet.dapr",
-          "source": "instances/ta1/dapr",
-          "target": "/dapr/state",
-          "mode": "rw"
-        },
-        {
-          "service": "vmsbacnet.dapr",
-          "source": "instances/ta1/dapr/components",
-          "target": "/dapr/components",
-          "mode": "ro"
-        },
-        {
-          "service": "vmsbacnet.dapr",
-          "source": "instances/ta1/secrets/dapr/vmsbacnet.api-token",
-          "target": "/run/secrets/dapr-api-token",
-          "mode": "ro"
-        },
         {
           "service": "vmscfg",
           "source": "instances/ta1/config/vmscfg.env",
@@ -319,6 +292,42 @@
         {
           "service": "vmscfg.dapr",
           "source": "instances/ta1/secrets/dapr/vmscfg.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmslogger",
+          "source": "instances/ta1/config/vmslogger.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmslogger",
+          "source": "instances/ta1/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmslogger",
+          "source": "instances/ta1/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmslogger.dapr",
+          "source": "instances/ta1/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmslogger.dapr",
+          "source": "instances/ta1/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmslogger.dapr",
+          "source": "instances/ta1/secrets/dapr/vmslogger.api-token",
           "target": "/run/secrets/dapr-api-token",
           "mode": "ro"
         },
@@ -638,6 +647,7 @@
         "TAVMS_DAPR_RESOLVER": "instances/ta2/dapr/nameresolution.db",
         "TAVMS_DATA_DIR": "instances/ta2/data",
         "TAVMS_INSTALLATION_ID": "pc-1",
+        "TAVMS_INSTALLATION_PROFILE": "standalone",
         "TAVMS_INSTANCE_KEY": "pc-1/node/east",
         "TAVMS_INSTANCE_ROOT": "instances/ta2",
         "TAVMS_MEDIAMTX": "1",
@@ -1195,6 +1205,7 @@
         "TAVMS_DAPR_RESOLVER": "instances/ta3/dapr/nameresolution.db",
         "TAVMS_DATA_DIR": "instances/ta3/data",
         "TAVMS_INSTALLATION_ID": "pc-1",
+        "TAVMS_INSTALLATION_PROFILE": "standalone",
         "TAVMS_INSTANCE_KEY": "pc-1/node/west",
         "TAVMS_INSTANCE_ROOT": "instances/ta3",
         "TAVMS_MEDIAMTX": "0",
