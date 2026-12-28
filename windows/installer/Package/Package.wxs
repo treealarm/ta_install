@@ -23,16 +23,18 @@
 
     <!-- Never change UpgradeCode: it is how an upgrade finds the installation it replaces.
 
-         afterInstallInitialize: the old version is removed inside this transaction, before the new
-         files are copied, so a failed upgrade rolls back to the old version. Its removal stops the
-         services first (TaVmsStop below, in the old version's own sequence) and leaves them
-         registered: the paths do not change, and TaVmsSetUp then starts them again.
-         Same-version upgrades are allowed so that two CI builds of one version replace each
-         other instead of being installed side by side. -->
-    <MajorUpgrade
-      Schedule="afterInstallInitialize"
-      AllowSameVersionUpgrades="yes"
-      DowngradeErrorMessage="A newer version of TreeAlarm VMS is already installed." />
+         The old MSI package is removed only in legacy (machine-wide, no manifest slot) mode and
+         inside this transaction, as afterInstallInitialize did: its removal stops the legacy
+         services (TaVmsStop below, in the old version's own sequence) and leaves them registered.
+         Slot mode copies its own versioned files under the installation root, so removing or
+         repairing the shared package never removes another slot; its scripts switch one slot at a
+         time. Same-version upgrades are allowed so two CI builds of one version replace each other. -->
+    <Upgrade Id="B123BB74-D5F9-40DC-9EC2-AF3F5467A6C6">
+      <UpgradeVersion Minimum="$(var.ProductVersion)" IncludeMinimum="no" OnlyDetect="yes" Property="NEWVERSIONDETECTED" />
+      <UpgradeVersion Minimum="1.0.0" Maximum="$(var.ProductVersion)" IncludeMinimum="yes" IncludeMaximum="yes" Property="OLDERVERSIONDETECTED" />
+    </Upgrade>
+    <Launch Condition="NOT NEWVERSIONDETECTED"
+            Message="A newer version of TreeAlarm VMS is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <Icon Id="ta_vms.ico" SourceFile="!(bindpath.Installer)\ta_vms.ico" />
@@ -63,6 +65,13 @@
     <Property Id="TAVMSNODENAME" Secure="yes" />
     <Property Id="NODEPACKAGE" Secure="yes" />
     <Property Id="NODEMEDIAMTX" Secure="yes" />
+    <!-- Manifest slot mode (plan 47a): one slot of an installation under TAVMSROOT. Empty keeps
+         the legacy machine-wide install above. Slot data, versions, services, pipes, registry keys
+         and firewall rules are per slot; the MSI package itself stays the machine-wide tool. -->
+    <Property Id="TAVMSSLOT" Secure="yes" />
+    <Property Id="TAVMSINSTALLATIONID" Secure="yes" />
+    <Property Id="TAVMSROOT" Secure="yes" />
+    <Property Id="TAVMSREGISTRYDIR" Secure="yes" />
 
     <!-- The Inno Setup installation of 0.1.5 and before, which this replaces (see
          TaVmsRemoveInno). Inno wrote its uninstall key into the 64-bit view. -->
@@ -117,7 +126,7 @@
       Execute="deferred"
       Impersonate="no"
       Return="check"
-      ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]setup\Install-TaVms.ps1&quot; -InstallDir &quot;[INSTALLFOLDER].&quot; -DataDir &quot;[DATADIR]&quot; -StoragePath &quot;[STORAGEPATH].&quot; -Role &quot;[TAVMSROLE]&quot; -Address &quot;[TAVMSADDRESS]&quot; -CoreAddress &quot;[TAVMSCOREADDRESS]&quot; -NodeName &quot;[TAVMSNODENAME]&quot; -NodePackage &quot;[NODEPACKAGE]&quot; -NodeMediaMtx &quot;[NODEMEDIAMTX]&quot;" />
+      ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]setup\Install-TaVms.ps1&quot; -InstallDir &quot;[INSTALLFOLDER].&quot; -DataDir &quot;[DATADIR]&quot; -StoragePath &quot;[STORAGEPATH].&quot; -Role &quot;[TAVMSROLE]&quot; -Address &quot;[TAVMSADDRESS]&quot; -CoreAddress &quot;[TAVMSCOREADDRESS]&quot; -NodeName &quot;[TAVMSNODENAME]&quot; -NodePackage &quot;[NODEPACKAGE]&quot; -NodeMediaMtx &quot;[NODEMEDIAMTX]&quot; -Slot &quot;[TAVMSSLOT]&quot; -InstallationId &quot;[TAVMSINSTALLATIONID]&quot; -Root &quot;[TAVMSROOT]&quot; -Version &quot;[ProductVersion]&quot; -RegistryDir &quot;[TAVMSREGISTRYDIR]&quot;" />
     <!-- A first install whose set-up failed takes its services with it; an upgrade's are the old
          version's, which the rollback restores. -->
     <CustomAction
@@ -159,15 +168,18 @@
       Directory="System64Folder"
       Execute="deferred"
       Impersonate="no"
-      Return="ignore"
-      ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]setup\Uninstall-TaVms.ps1&quot; -InstallDir &quot;[INSTALLFOLDER].&quot; -DataDir &quot;[DATADIR]&quot;" />
+      Return="check"
+      ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]setup\Uninstall-TaVms.ps1&quot; -InstallDir &quot;[INSTALLFOLDER].&quot; -DataDir &quot;[DATADIR]&quot; -Slot &quot;[TAVMSSLOT]&quot; -InstallationId &quot;[TAVMSINSTALLATIONID]&quot; -Root &quot;[TAVMSROOT]&quot; -RegistryDir &quot;[TAVMSREGISTRYDIR]&quot;" />
 
     <InstallExecuteSequence>
-      <Custom Action="TaVmsStopBeforeValidate" Before="InstallValidate" Condition="(WIX_UPGRADE_DETECTED OR INNOINSTALLLOCATION OR REINSTALL) AND NOT REMOVE" />
-      <Custom Action="TaVmsRemoveInno" After="InstallInitialize" Condition="INNOINSTALLLOCATION AND NOT REMOVE" />
-      <Custom Action="TaVmsStop" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE" />
+      <!-- Legacy upgrades only: slot mode has its own per-slot staging and never mass-stops
+           processes by the shared installation path. -->
+      <Custom Action="TaVmsStopBeforeValidate" Before="InstallValidate" Condition="(WIX_UPGRADE_DETECTED OR INNOINSTALLLOCATION OR REINSTALL OR OLDERVERSIONDETECTED) AND NOT REMOVE AND NOT TAVMSSLOT" />
+      <Custom Action="TaVmsRemoveInno" After="InstallInitialize" Condition="INNOINSTALLLOCATION AND NOT REMOVE AND NOT TAVMSSLOT" />
+      <RemoveExistingProducts After="InstallInitialize" Condition="OLDERVERSIONDETECTED AND NOT TAVMSSLOT AND NOT REMOVE" />
+      <Custom Action="TaVmsStop" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE AND NOT TAVMSSLOT" />
       <Custom Action="TaVmsRemove" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="TaVmsRollbackSetUp" Before="TaVmsSetUp" Condition="NOT REMOVE AND NOT WIX_UPGRADE_DETECTED AND NOT INNOINSTALLLOCATION" />
+      <Custom Action="TaVmsRollbackSetUp" Before="TaVmsSetUp" Condition="NOT REMOVE AND NOT OLDERVERSIONDETECTED AND NOT INNOINSTALLLOCATION AND NOT TAVMSSLOT" />
       <Custom Action="TaVmsSetUp" After="InstallFiles" Condition="NOT REMOVE" />
     </InstallExecuteSequence>
   </Package>

@@ -9,10 +9,19 @@
   supervisor did not take down with it. Windows PowerShell 5.1.
 #>
 param(
-  [Parameter(Mandatory)] [string] $InstallDir
+  [Parameter(Mandatory)] [string] $InstallDir,
+  [string] $Slot = '',
+  [string] $InstallationId = '',
+  [string] $Root = '',
+  [string] $RegistryDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Slot) {
+  . (Join-Path $PSScriptRoot 'TaVmsSlots.ps1')
+  Stop-TaVmsSlot $Slot $InstallationId $Root $RegistryDir
+  exit 0
+}
 # The MSI passes directories as "<dir>\.", a bare trailing backslash would escape the closing quote.
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
 

@@ -75,6 +75,12 @@
     <Variable Name="JoinPassword" Hidden="yes" />
     <Variable Name="NodePackage" bal:Overridable="yes" />
     <Variable Name="NodeMediaMtx" Type="numeric" Value="1" bal:Overridable="yes" />
+    <!-- Manifest slot mode (plan 47a): add, update or remove one slot of an installation applied
+         with ta-install. Slot=<taN> InstallationId=<id> [InstallationRoot=<dir>] [RegistryDir=<dir>]. -->
+    <Variable Name="Slot" bal:Overridable="yes" />
+    <Variable Name="InstallationId" bal:Overridable="yes" />
+    <Variable Name="InstallationRoot" bal:Overridable="yes" />
+    <Variable Name="RegistryDir" bal:Overridable="yes" />
 
     <!-- An upgrade stays where the installation is: where the MSI recorded it, or, coming from the
          Inno Setup installer of 0.1.5 and before, where that one put it. A search that finds
@@ -151,6 +157,10 @@
         <MsiProperty Name="TAVMSNODENAME" Value="[NodeName]" />
         <MsiProperty Name="NODEPACKAGE" Value="[NodePackage]" />
         <MsiProperty Name="NODEMEDIAMTX" Value="[NodeMediaMtx]" />
+        <MsiProperty Name="TAVMSSLOT" Value="[Slot]" />
+        <MsiProperty Name="TAVMSINSTALLATIONID" Value="[InstallationId]" />
+        <MsiProperty Name="TAVMSROOT" Value="[InstallationRoot]" />
+        <MsiProperty Name="TAVMSREGISTRYDIR" Value="[RegistryDir]" />
       </MsiPackage>
     </Chain>
   </Bundle>

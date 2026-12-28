@@ -11,10 +11,25 @@
 #>
 param(
   [string] $InstallDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path,
-  [string] $DataDir = (Join-Path $env:ProgramData 'TreeAlarm\VMS')
+  [string] $DataDir = (Join-Path $env:ProgramData 'TreeAlarm\VMS'),
+  [string] $Slot = '',
+  [string] $InstallationId = '',
+  [string] $Root = '',
+  [string] $RegistryDir = ''
 )
 
 $ErrorActionPreference = 'Continue'
+. (Join-Path $PSScriptRoot 'TaVmsSlots.ps1')
+if ($Slot) {
+  Uninstall-TaVmsSlot $InstallDir $Slot $InstallationId $Root $RegistryDir
+  exit $LASTEXITCODE
+}
+try {
+  Assert-NoSlotsForLegacyUninstall
+} catch {
+  Write-Host $_.Exception.Message
+  exit 1
+}
 
 # The MSI passes directories as "<dir>\.", a bare trailing backslash would escape the closing quote.
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)

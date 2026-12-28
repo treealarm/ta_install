@@ -311,6 +311,35 @@ namespace
     return true;
   }
 
+  // Manifest slot and installation id: ta<positive number> and the 2..20 character slug the
+  // manifest tool accepts. A slot operation with an invalid name is refused before MSI runs.
+  bool IsSlotName(const std::wstring& name)
+  {
+    if (name.size() < 3 || name[0] != L't' || name[1] != L'a' || name[2] == L'0')
+      return false;
+    for (size_t i = 2; i < name.size(); ++i)
+    {
+      if (name[i] < L'0' || name[i] > L'9')
+        return false;
+    }
+    return name.size() <= 12;
+  }
+
+  bool IsInstallationSlug(const std::wstring& name)
+  {
+    if (name.size() < 2 || name.size() > 20 || name.front() < L'a' || name.front() > L'z')
+      return false;
+    const wchar_t last = name.back();
+    if (!((last >= L'a' && last <= L'z') || (last >= L'0' && last <= L'9')))
+      return false;
+    for (const wchar_t c : name)
+    {
+      if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'-'))
+        return false;
+    }
+    return true;
+  }
+
   // This computer's name, as a node's: what Install-TaVms.ps1 would choose.
   std::wstring DefaultNodeName()
   {
@@ -420,10 +449,29 @@ public:
     BOOTSTRAPPER_REQUEST_STATE recommendedState, BOOTSTRAPPER_CACHE_TYPE recommendedCacheType,
     BOOTSTRAPPER_REQUEST_STATE* pRequestedState, BOOTSTRAPPER_CACHE_TYPE* pRequestedCacheType, BOOL* pfCancel) override
   {
-    if (IsNamed(wzPackageId, L"TaVms") && state == BOOTSTRAPPER_PACKAGE_STATE_PRESENT
-      && *pRequestedState == BOOTSTRAPPER_REQUEST_STATE_PRESENT && !GetVariable(L"Role").empty())
+    // A Role or a manifest Slot given over the same version: repairing TaVms runs the settle-up
+    // script, which applies the role or stages, switches and starts that one slot. Repair must not
+    // reset other slots' registry or services; Install-TaVms.ps1 updates only the named slot.
+    const bool roleGiven = !GetVariable(L"Role").empty();
+    const bool slotGiven = !GetVariable(L"Slot").empty();
+    if (slotGiven)
     {
-      BalLog(BOOTSTRAPPER_LOG_LEVEL_STANDARD, "Role given over the same version: repairing TaVms to apply it");
+      const auto slot = GetVariable(L"Slot");
+      const auto installation = GetVariable(L"InstallationId");
+      if (!IsSlotName(slot) || !IsInstallationSlug(installation))
+      {
+        BalLog(BOOTSTRAPPER_LOG_LEVEL_ERROR,
+          "Slot '%ls' / InstallationId '%ls' is invalid: expected ta<N> and a lower-case installation id",
+          slot.c_str(), installation.c_str());
+        *pfCancel = TRUE;
+        return S_OK;
+      }
+    }
+    if (IsNamed(wzPackageId, L"TaVms") && state == BOOTSTRAPPER_PACKAGE_STATE_PRESENT
+      && *pRequestedState == BOOTSTRAPPER_REQUEST_STATE_PRESENT && (roleGiven || slotGiven))
+    {
+      BalLog(BOOTSTRAPPER_LOG_LEVEL_STANDARD, "%ls given over the same version: repairing TaVms to apply it",
+        slotGiven ? L"Slot" : L"Role");
       *pRequestedState = BOOTSTRAPPER_REQUEST_STATE_REPAIR;
     }
     return __super::OnPlanPackageBegin(wzPackageId, state, fCached, installCondition, repairCondition,

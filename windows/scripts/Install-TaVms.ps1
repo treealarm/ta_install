@@ -49,7 +49,14 @@ param(
   [string] $NodePackage = '',
   # A new node: 0 for no MediaMTX here, its cameras then publishing to the core's. Anything else,
   # empty included, runs one.
-  [string] $NodeMediaMtx = ''
+  [string] $NodeMediaMtx = '',
+  # Manifest slot mode (plan 47a): one slot of an installation described by a manifest applied
+  # with ta-install. Empty keeps the legacy machine-wide installation of the sections above.
+  [string] $Slot = '',
+  [string] $InstallationId = '',
+  [string] $Root = '',
+  [string] $Version = '',
+  [string] $RegistryDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -620,6 +627,12 @@ function Wait-WebInterface([int] $seconds = 180) {
     try { $client.Connect('127.0.0.1', $port); Write-Host 'up'; return } catch { Start-Sleep -Seconds 2 } finally { $client.Dispose() }
   }
   Write-Host "WARNING: nothing listens on port $port after $seconds s; see $(Join-Path $DataDir 'host-logs')"
+}
+
+if ($Slot) {
+  . (Join-Path $PSScriptRoot 'TaVmsSlots.ps1')
+  Install-TaVmsSlot -InstallDir $InstallDir -Slot $Slot -InstallationId $InstallationId -Root $Root -Version $Version -RegistryDir $RegistryDir
+  exit $LASTEXITCODE
 }
 
 $logDir = Join-Path $DataDir 'install-logs'

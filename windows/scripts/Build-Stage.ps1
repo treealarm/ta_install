@@ -95,6 +95,11 @@ dotnet publish (Join-Path $windows 'TaVmsHost\TaVmsHost.csproj') -c Release -r w
   --nologo -o (Join-Path $Stage 'host')
 if ($LASTEXITCODE -ne 0) { throw 'dotnet publish TaVmsHost failed' }
 
+# The manifest tool (plan 47a): the installer scripts apply/render/provision slots with it.
+dotnet publish (Join-Path $repo 'tools\TaVms.Install\TaVms.Install.csproj') -c Release -r win-x64 --self-contained false `
+  --nologo -o (Join-Path $Stage 'ta-install')
+if ($LASTEXITCODE -ne 0) { throw 'dotnet publish TaVms.Install failed' }
+
 # Dapr and MediaMTX; Sentry and Consul for a deployment over several machines (services.json runs
 # them on a core or a node only). The licence text in Consul's archive is the one in licenses\.
 Expand-Into (Get-Component 'daprd') (Join-Path $Stage 'dapr')
@@ -211,7 +216,11 @@ foreach ($infra in (Get-Content (Join-Path $windows 'config\services.json') -Raw
 }
 $setup = New-Item -ItemType Directory -Force (Join-Path $Stage 'setup')
 Copy-Item (Join-Path $windows 'scripts\Install-TaVms.ps1'), (Join-Path $windows 'scripts\Uninstall-TaVms.ps1'), `
-  (Join-Path $windows 'scripts\Stop-TaVms.ps1') $setup
+  (Join-Path $windows 'scripts\Stop-TaVms.ps1'), (Join-Path $windows 'scripts\TaVmsSlots.ps1') $setup
+# Renderer assets for per-slot manifests (Keycloak realm and MediaMTX configuration).
+New-Item -ItemType Directory -Force (Join-Path $Stage 'assets\keycloak'), (Join-Path $Stage 'assets\config') | Out-Null
+Copy-Item (Join-Path $repo 'init_files\keycloak\realm.json') (Join-Path $Stage 'assets\keycloak\realm.json') -Force
+Copy-Item (Join-Path $repo 'init_files\config\mediamtx.yml') (Join-Path $Stage 'assets\config\mediamtx.yml') -Force
 
 # Licences. Every component is listed with the licence versions.json gives it and the file holding
 # its full text; a component whose file is missing fails the build rather than shipping without it.
