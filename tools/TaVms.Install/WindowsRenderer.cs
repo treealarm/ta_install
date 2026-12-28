@@ -83,6 +83,7 @@ public sealed class WindowsRenderer : IPlatformRenderer
       "@rem One Erlang node, cookie, base directory and distribution range per installation.",
       $"set HOME={baseDir}",
       $"set USERPROFILE={baseDir}",
+      $"set NODENAME={names["rabbitNodename"]}",
       $"set RABBITMQ_NODENAME={names["rabbitNodename"]}",
       $"set RABBITMQ_BASE={baseDir}",
       $"set RABBITMQ_NODE_PORT={ports["rabbitmq"]}",

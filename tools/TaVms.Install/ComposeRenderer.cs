@@ -199,6 +199,7 @@ public sealed class ComposeRenderer : IPlatformRenderer
     if (targets.Contains(ContainerRoot + "/media_storage")) env["VMS_STORAGE_BASE_PATH"] = ContainerRoot + "/media_storage";
     if (targets.Contains(ContainerRoot + "/exports")) env["VMS_EXPORT_BASE_PATH"] = ContainerRoot + "/exports";
     env["TAVMS_INSTANCE_ROOT"] = ContainerRoot;
+    env["ROI_ALLOWED_ROOTS"] = ContainerRoot;
 
     var dbKeys = ServiceMaterializer.DatabaseKeysFor(service.Key)
       .Where(instance.Databases.ContainsKey).ToList();

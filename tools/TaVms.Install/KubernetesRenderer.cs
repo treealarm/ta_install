@@ -217,6 +217,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     var env = new SortedDictionary<string, string>(StringComparer.Ordinal)
     {
       ["TAVMS_INSTANCE_ROOT"] = "/var/lib/ta-vms",
+      ["ROI_ALLOWED_ROOTS"] = "/var/lib/ta-vms",
       ["VMS_LOG_PATH"] = "/var/lib/ta-vms/logs",
       ["DAPR_HTTP_PORT"] = "3500",
       ["DAPR_GRPC_PORT"] = "50001",

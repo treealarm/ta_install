@@ -132,6 +132,8 @@ public static class ServiceMaterializer
     if (instance.Ports.TryGetValue($"{service.Key}.app", out var appPort) &&
         PlatformCatalog.TryFor(service.Key, out var platformService))
       env[platformService.PortVariable] = appPort.ToString();
+    if (service.Key == "roitrc" && instance.Paths.TryGetValue("root", out var instanceRoot))
+      env["ROI_ALLOWED_ROOTS"] = instanceRoot;
 
     // Only the service that seeds the MediaMTX row gets its credentials; every other service
     // reads the row from VmsCfg. A site without a local MediaMTX has none.

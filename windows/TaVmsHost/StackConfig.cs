@@ -565,7 +565,8 @@ internal sealed class StackConfig
 
   private static bool IsPathVariable(string key) =>
     key is "TAVMS_INSTANCE_ROOT" or "TAVMS_DATA_DIR" or "VMS_LOG_PATH" or "VMS_STORAGE_BASE_PATH" or
-      "VMS_EXPORT_BASE_PATH" or "TAVMS_SECRETS_DIR" or "TAVMS_DAPR_COMPONENTS" or "TAVMS_DAPR_RESOLVER";
+      "VMS_EXPORT_BASE_PATH" or "TAVMS_SECRETS_DIR" or "TAVMS_DAPR_COMPONENTS" or "TAVMS_DAPR_RESOLVER" or
+      "ROI_ALLOWED_ROOTS";
 
   private string ResolveExe(string exe) => Path.GetFullPath(Path.Combine(Home, Expand(exe, "services.json exe")));
 
