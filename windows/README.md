@@ -45,6 +45,30 @@ Uninstalling (Apps and Features, or `ta_vms-setup-x64.exe /uninstall /quiet`) re
 and the services and **keeps the data directory**: the database, the recordings and the passwords.
 Delete `C:\ProgramData\TreeAlarm\VMS` by hand to remove those too.
 
+## Manifest slots (plan 47a)
+
+In addition to the machine-wide install above, the installer carries one MSI/Burn package as the
+machine-wide management tool while each manifest slot is installed, updated and removed without
+touching another slot. A manifest is applied first with the shipped `ta-install.exe` (for example
+`ta-install.exe apply manifest.json --root C:\ProgramData\TreeAlarm\Instances --no-check-host-ports
+--base-env "<InstallDir>\config\ta_vms.env"`), then the installer is run with the slot properties:
+
+```
+ta_vms-setup-x64.exe /quiet /norestart Slot=ta1 InstallationId=pc-1
+ msiexec /i ta_vms-x64.msi /qn TAVMSSLOT=ta1 TAVMSINSTALLATIONID=pc-1 [TAVMSROOT=<root>] [TAVMSREGISTRYDIR=<dir>]
+```
+
+Every slot gets its own staged version directory under `<root>\instances\<slot>\app\<version>`, its
+own SCM service `TaVmsHost-<slot>`, control pipe, firewall group, per-slot registry key
+(`HKLM\SOFTWARE\TreeAlarm\VMS\Instances\<slot>`), data/config/secrets and WFP loopback isolation by
+service SID. The installation's PostgreSQL and RabbitMQ are separate services with their own data
+directories, ports, Erlang node name, cookie and distribution/EPMD ports. Updating a slot stages the
+new version and switches only that slot's service (rolling back on failure); repair re-applies the
+named slot without resetting its registry; uninstalling a slot removes only its service, rules,
+registry key and staged code, keeping saved data. `TaVmsHost --root <root> --installation <id>
+--slot <slot>` runs a slot; `TaVmsHost isolation apply|remove` manages the WFP filters from an
+elevated console. Uninstalling the shared MSI package is refused while slot services exist.
+
 ## Several machines: a core and nodes
 
 One installation is one machine (`standalone`). A deployment can also be spread out: a **core**

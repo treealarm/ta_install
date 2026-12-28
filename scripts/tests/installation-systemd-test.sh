@@ -105,5 +105,5 @@ try:
 except PermissionError:
     print('denied')
 ")
-check "a second OS account cannot read the slot's exposed systemd files and secrets" test "$probe" = denied
+check "a second OS account cannot read the slot's rendered files and secrets" test "$probe" = denied
 echo "all checks passed"

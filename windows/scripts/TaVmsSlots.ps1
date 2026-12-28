@@ -126,7 +126,7 @@ function Install-SlotFirewall([hashtable] $ctx, [string] $stage, [string] $group
       -Program $mtx | Out-Null
   }
   foreach ($service in $instance.services) {
-    $port = $instance.ports.($service.key + '.dapr-internal')
+    $port = $instance.ports.PSObject.Properties[$service.key + '.dapr-internal'].Value
     if ($port) {
       New-NetFirewallRule @common -DisplayName ("TreeAlarm VMS " + $ctx.Slot + " - " + $service.key + " sidecar") `
         -Protocol TCP -LocalPort $port -RemoteAddress 'LocalSubnet' | Out-Null
