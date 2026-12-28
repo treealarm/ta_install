@@ -8,10 +8,11 @@ namespace TaVmsHost;
 // `TaVmsHost status` and `TaVmsHost restart <name>` talk to the running host through this pipe:
 // with the whole stack under one Windows service, this is how a single process is looked at or
 // restarted. One line in, the answer back, then the connection closes. The pipe's default ACL lets
-// only administrators and the service's own account open it for writing.
-internal sealed class ControlPipe(Supervisor supervisor, ILogger<ControlPipe> log) : BackgroundService
+// only administrators and the service's own account open it for writing. A manifest slot listens on
+// its own pipe name (manifest names.controlPipe), so two slots never share a control endpoint.
+internal sealed class ControlPipe(Supervisor supervisor, StackConfig config, ILogger<ControlPipe> log) : BackgroundService
 {
-  public const string PipeName = "TaVmsHost.control";
+  public const string DefaultPipeName = "TaVmsHost.control";
   private static readonly TimeSpan RestartStopTimeout = TimeSpan.FromSeconds(10);
 
   protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -21,7 +22,7 @@ internal sealed class ControlPipe(Supervisor supervisor, ILogger<ControlPipe> lo
       try
       {
         await using var pipe = new NamedPipeServerStream(
-          PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+          config.PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
         await pipe.WaitForConnectionAsync(stoppingToken);
 
         using var reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
@@ -61,9 +62,9 @@ internal sealed class ControlPipe(Supervisor supervisor, ILogger<ControlPipe> lo
   }
 
   // The client side, run by `TaVmsHost status|restart`.
-  public static int Send(string command)
+  public static int Send(string pipeName, string command)
   {
-    using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut);
+    using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
     try
     {
       pipe.Connect(3000);

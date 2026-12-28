@@ -38,52 +38,121 @@ using TaVmsHost;
 
 var home = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
 var data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "TreeAlarm", "VMS");
+string? root = null;
+string? installation = null;
+string? slot = null;
+string? registryDir = null;
 var positional = new List<string>();
 for (var i = 0; i < args.Length; i++)
 {
-  if (args[i] == "--data" && i + 1 < args.Length) data = Path.GetFullPath(args[++i]);
-  else positional.Add(args[i]);
+  switch (args[i])
+  {
+    case "--data" when i + 1 < args.Length:
+      data = Path.GetFullPath(args[++i]);
+      break;
+    case "--root" when i + 1 < args.Length:
+      root = Path.GetFullPath(args[++i]);
+      break;
+    case "--installation" when i + 1 < args.Length:
+      installation = args[++i];
+      break;
+    case "--slot" when i + 1 < args.Length:
+      slot = args[++i];
+      break;
+    case "--registry" when i + 1 < args.Length:
+      registryDir = Path.GetFullPath(args[++i]);
+      break;
+    default:
+      positional.Add(args[i]);
+      break;
+  }
 }
+var slotRequested = slot is not null || installation is not null || root is not null;
+
+StackConfig LoadConfig() =>
+  slot is not null
+    ? StackConfig.LoadSlot(home,
+        root ?? throw new InvalidOperationException("--root is required with --slot"),
+        installation ?? throw new InvalidOperationException("--installation is required with --slot"),
+        slot,
+        registryDir ?? Environment.GetEnvironmentVariable("TAVMS_REGISTRY_DIR") ??
+          Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "TreeAlarm", "Registry"))
+    : StackConfig.Load(home, data);
 
 switch (positional)
 {
   case [] or ["run"]:
-    return await RunAsync(home, data);
+    return await RunAsync(home, LoadConfig());
   case ["status"]:
-    return ControlPipe.Send("status");
+  {
+    var config = LoadConfig();
+    return ControlPipe.Send(config.PipeName, "status");
+  }
   case ["restart", var name]:
-    return ControlPipe.Send($"restart {name}");
+  {
+    var config = LoadConfig();
+    return ControlPipe.Send(config.PipeName, $"restart {name}");
+  }
   case ["check-db"]:
-    return await CheckDatabasesAsync(home, data);
+    return await CheckDatabasesAsync(home, LoadConfig());
   case ["env", var key]:
-    return PrintEnv(home, data, key);
-  case ["core", var address]:
+    return PrintEnv(LoadConfig(), key);
+  case ["isolation", "apply"]:
+  {
+    try
+    {
+      SlotIsolation.Apply(LoadConfig());
+      Console.WriteLine($"isolation applied for slot {slot}");
+      return 0;
+    }
+    catch (Exception ex)
+    {
+      Console.Error.WriteLine(ex.Message);
+      return 1;
+    }
+  }
+  case ["isolation", "remove"]:
+  {
+    try
+    {
+      SlotIsolation.Remove(LoadConfig());
+      Console.WriteLine($"isolation removed for slot {slot}");
+      return 0;
+    }
+    catch (Exception ex)
+    {
+      Console.Error.WriteLine(ex.Message);
+      return 1;
+    }
+  }
+  case ["core", var address] when !slotRequested:
     return RunDistributed(home, data, c => Distributed.Core(c, RequireLocal(address), Console.Out));
-  case ["join", "--core", var core, "--name", var node, var address]:
+  case ["join", "--core", var core, "--name", var node, var address] when !slotRequested:
     return await JoinCoreAsync(home, data, core, node, RequireLocal(address), mediaMtx: true);
-  case ["join", "--core", var core, "--name", var node, var address, "--no-mediamtx"]:
+  case ["join", "--core", var core, "--name", var node, var address, "--no-mediamtx"] when !slotRequested:
     return await JoinCoreAsync(home, data, core, node, RequireLocal(address), mediaMtx: false);
-  case ["join", var package, var address]:
+  case ["join", var package, var address] when !slotRequested:
     return RunDistributed(home, data, c => Distributed.Join(c, Path.GetFullPath(package), RequireLocal(address), mediaMtx: true, Console.Out));
-  case ["join", var package, var address, "--no-mediamtx"]:
+  case ["join", var package, var address, "--no-mediamtx"] when !slotRequested:
     return RunDistributed(home, data, c => Distributed.Join(c, Path.GetFullPath(package), RequireLocal(address), mediaMtx: false, Console.Out));
-  case ["instances", "apply", .. var options]:
+  case ["instances", "apply", .. var options] when !slotRequested:
     return await RunInstancesAsync(home, data, options);
-  case ["ensure"]:
+  case ["ensure"] when !slotRequested:
     return RunDistributed(home, data, c => Distributed.EnsureCoreFiles(c, Console.Out));
-  case ["fingerprint"]:
+  case ["fingerprint"] when !slotRequested:
     return RunDistributed(home, data, c => Console.WriteLine(Distributed.Fingerprint(c)));
   case ["send-ctrl-c", var pid] when OperatingSystem.IsWindows():
     // Internal: see Native.SendCtrlC.
     Native.SendCtrlC(int.Parse(pid, System.Globalization.CultureInfo.InvariantCulture));
     return 0;
   default:
-    Console.Error.WriteLine("usage: TaVmsHost [run] | status | restart <name> | check-db | env <KEY> | core <address> | join (<package> | --core <core[:port]> --name <node>) <address> [--no-mediamtx] | ensure | instances apply [--no-restart] [--definitions-file <file>] | fingerprint   [--data <dir>]");
+    Console.Error.WriteLine("usage: TaVmsHost [run] | status | restart <name> | check-db | env <KEY> | isolation apply|remove | core <address> | join (<package> | --core <core[:port]> --name <node>) <address> [--no-mediamtx] | ensure | instances apply [--no-restart] [--definitions-file <file>] | fingerprint   [--data <dir>] [--root <dir> --installation <id> --slot <slot> [--registry <dir>]]");
     return 2;
 }
 
-static async Task<int> RunAsync(string home, string data)
+static async Task<int> RunAsync(string home, StackConfig config)
 {
+  var data = config.Data;
   Log.Logger = new LoggerConfiguration()
     .MinimumLevel.Information()
     .MinimumLevel.Override("Microsoft", LogEventLevel.Warning)
@@ -98,7 +167,7 @@ static async Task<int> RunAsync(string home, string data)
     .CreateLogger();
   try
   {
-    Log.Information("TaVmsHost starting: home {Home}, data {Data}", home, data);
+    Log.Information("TaVmsHost starting: home {Home}, data {Data}, service {Service}", home, data, config.ServiceName);
     if (OperatingSystem.IsWindows())
     {
       try
@@ -111,14 +180,12 @@ static async Task<int> RunAsync(string home, string data)
       }
     }
 
-    var config = StackConfig.Load(home, data);
-
     var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
     {
       Args = [],
       ContentRootPath = AppContext.BaseDirectory,
     });
-    builder.Services.AddWindowsService(o => o.ServiceName = "TaVmsHost");
+    builder.Services.AddWindowsService(o => o.ServiceName = config.ServiceName);
     builder.Services.AddSerilog();
     // Covers Supervisor.StopAsync's tiers (apps, sidecars, infrastructure) with room to spare.
     builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(60));
@@ -188,16 +255,17 @@ static async Task<int> RunInstancesAsync(string home, string data, IReadOnlyList
   }
 }
 
-static async Task<int> CheckDatabasesAsync(string home, string data)
+static async Task<int> CheckDatabasesAsync(string home, StackConfig config)
 {
   Log.Logger = new LoggerConfiguration()
     .WriteTo.Console(outputTemplate: "{Message:lj}{NewLine}{Exception}")
     .CreateLogger();
   try
   {
-    var config = StackConfig.Load(home, data);
     var log = new SerilogLoggerFactory(Log.Logger).CreateLogger("check-db");
-    var missing = await Infrastructure.EnsureDatabasesAsync(config, checkOnly: true, log, CancellationToken.None);
+    var missing = config.Slot is not null
+      ? await Infrastructure.CheckSlotDatabasesAsync(config, log, CancellationToken.None)
+      : await Infrastructure.EnsureDatabasesAsync(config, checkOnly: true, log, CancellationToken.None);
     return missing == 0 ? 0 : 1;
   }
   catch (Exception ex)
@@ -211,11 +279,11 @@ static async Task<int> CheckDatabasesAsync(string home, string data)
   }
 }
 
-static int PrintEnv(string home, string data, string key)
+static int PrintEnv(StackConfig config, string key)
 {
   try
   {
-    Console.WriteLine(StackConfig.Load(home, data).Require(key));
+    Console.WriteLine(config.Require(key));
     return 0;
   }
   catch (Exception ex)

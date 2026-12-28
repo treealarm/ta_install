@@ -36,6 +36,17 @@ internal sealed class Supervisor(StackConfig config, ILogger<Supervisor> log) : 
     try
     {
       Directory.CreateDirectory(config.HostLogDir);
+      if (config.Slot is not null)
+      {
+        SlotIsolation.EnsureProof(config, log);
+        await Infrastructure.WaitForSlotInfrastructureAsync(config, log, stoppingToken);
+        await EnsureKeycloakRealmAsync(config, stoppingToken);
+        await StartInfrastructureAsync(stoppingToken);
+        foreach (var app in config.Manifest.Apps)
+          await StartAppAsync(app, stoppingToken);
+        log.LogInformation("All {Count} processes started", All.Count());
+        return;
+      }
       DaprComponents.Write(config);
 
       // Every role waits for the PostgreSQL server(s) its databases live on and ensures them before
@@ -136,6 +147,55 @@ internal sealed class Supervisor(StackConfig config, ILogger<Supervisor> log) : 
         "Core PostgreSQL/RabbitMQ is not available after {Timeout:0}s; starting the node's remaining processes without it",
         timeout.TotalSeconds);
     }
+  }
+
+  // A manifest site slot imports its own realm file into its own Keycloak database once, before
+  // the server starts. The shared install directory's data\import cannot hold two sites' realms.
+  private static async Task EnsureKeycloakRealmAsync(StackConfig config, CancellationToken ct)
+  {
+    if (config.Slot is not { RoleName: "site" } slot) return;
+    var keycloak = config.Manifest.Infrastructure.FirstOrDefault(p => p.Name == "keycloak");
+    if (keycloak is null) return;
+    if (File.Exists(slot.KeycloakMarkerPath)) return;
+    if (!File.Exists(slot.KeycloakRealmPath))
+      throw new InvalidOperationException(
+        $"{slot.KeycloakRealmPath} is missing: render the slot's Windows files before starting it");
+    var spec = config.Infra(keycloak);
+    var psi = new System.Diagnostics.ProcessStartInfo(spec.FileName)
+    {
+      WorkingDirectory = spec.WorkingDirectory,
+      UseShellExecute = false,
+      CreateNoWindow = true,
+      RedirectStandardOutput = true,
+      RedirectStandardError = true,
+    };
+    psi.ArgumentList.Add("import");
+    psi.ArgumentList.Add("--file");
+    psi.ArgumentList.Add(slot.KeycloakRealmPath);
+    foreach (var (key, value) in spec.Env) psi.Environment[key] = value;
+    using var process = System.Diagnostics.Process.Start(psi)
+      ?? throw new InvalidOperationException("Keycloak import process did not start");
+    var stdout = process.StandardOutput.ReadToEndAsync();
+    var stderr = process.StandardError.ReadToEndAsync();
+    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+    timeout.CancelAfter(TimeSpan.FromSeconds(120));
+    try
+    {
+      await process.WaitForExitAsync(timeout.Token);
+    }
+    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+    {
+      process.Kill(entireProcessTree: true);
+      throw new InvalidOperationException("Keycloak realm import timed out");
+    }
+    if (process.ExitCode != 0)
+    {
+      var output = (await stdout) + (await stderr);
+      throw new InvalidOperationException(
+        $"Keycloak realm import for slot {slot.Slot} failed with exit code {process.ExitCode}: {output.Trim()}");
+    }
+    Directory.CreateDirectory(Path.GetDirectoryName(slot.KeycloakMarkerPath)!);
+    File.WriteAllText(slot.KeycloakMarkerPath, DateTime.UtcNow.ToString("O") + "\n");
   }
 
   private async Task StartInfrastructureAsync(CancellationToken ct)

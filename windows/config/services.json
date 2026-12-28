@@ -75,7 +75,7 @@
       // ta_vms's dotnet/dapr.yaml: on this one localhost 9208 was vmsbacnet's sidecar metrics,
       // which left that sidecar unable to bind and restarting forever.
       "args": ["--port", "${DAPR_PLACEMENT_PORT}", "--listen-address", "127.0.0.1",
-               "--healthz-port", "6051", "--healthz-listen-address", "127.0.0.1", "--metrics-port", "9211"],
+               "--healthz-port", "${DAPR_PLACEMENT_HEALTHZ_PORT}", "--healthz-listen-address", "127.0.0.1", "--metrics-port", "${DAPR_PLACEMENT_METRICS_PORT}"],
       "readyPort": "${DAPR_PLACEMENT_PORT}"
     },
     {
@@ -84,7 +84,7 @@
       "roles": ["core"],
       "exe": "dapr\\placement.exe",
       "args": ["--port", "${DAPR_PLACEMENT_PORT}", "--listen-address", "${DAPR_HOST_IP}",
-               "--healthz-port", "6051", "--healthz-listen-address", "127.0.0.1", "--metrics-port", "9211",
+               "--healthz-port", "${DAPR_PLACEMENT_HEALTHZ_PORT}", "--healthz-listen-address", "127.0.0.1", "--metrics-port", "${DAPR_PLACEMENT_METRICS_PORT}",
                "--tls-enabled", "--trust-anchors-file", "${TAVMS_DATA}\\distributed\\sentry\\ca.crt",
                "--sentry-address", "${CORE_ADDRESS}:${DAPR_SENTRY_PORT}"],
       "env": { "DAPR_SENTRY_TOKEN_FILE": "${TAVMS_DATA}\\distributed\\tokens\\dapr-placement.token" },

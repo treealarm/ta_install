@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 using RabbitMQ.Client;
+using TaVms.Install;
 
 namespace TaVmsHost;
 
@@ -61,6 +62,51 @@ internal static partial class Infrastructure
         await cmd.ExecuteScalarAsync(ct);
       });
     }
+  }
+
+  // Waits for the installation's PostgreSQL and RabbitMQ and verifies each of this slot's
+  // databases answers to its own least-privilege owner role (provisioned by the installer). A
+  // manifest slot never uses the administrative account to create or inspect databases here.
+  public static async Task WaitForSlotInfrastructureAsync(
+    StackConfig c, ILogger log, CancellationToken ct)
+  {
+    var slot = c.Slot ?? throw new InvalidOperationException("not a manifest slot");
+    var plan = slot.Plan;
+    var adminPassword = File.Exists(slot.PostgresAdminSecretPath)
+      ? File.ReadAllText(slot.PostgresAdminSecretPath).Trim()
+      : throw new InvalidOperationException(
+        $"{slot.PostgresAdminSecretPath} is missing: run the installation materialize step first");
+    var admin = new PostgresServer("127.0.0.1", c.PlanPostgresPort, ComposeMaterializer.PostgresAdminUser, adminPassword);
+    await WaitForServersAsync([admin], log, ct);
+
+    foreach (var (dbKey, dbName) in plan.Databases)
+    {
+      var secretName = $"POSTGRES_{dbKey.ToUpperInvariant()}_PASSWORD";
+      if (!plan.SecretRefs.TryGetValue(secretName, out var relative))
+        throw new InvalidOperationException($"slot {slot.Slot} has no secret reference for {secretName}");
+      var password = File.ReadAllText(slot.Absolute(relative)).Trim();
+      var role = plan.DatabaseRoles[dbKey];
+      var server = new PostgresServer("127.0.0.1", c.PlanPostgresPort, role, password);
+      await RetryAsync($"database {dbName} as {role}", log, ct, async () =>
+      {
+        await using var conn = new NpgsqlConnection(server.ConnectionString(dbName));
+        await conn.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand("SELECT 1", conn);
+        await cmd.ExecuteScalarAsync(ct);
+      });
+    }
+
+    var factory = new ConnectionFactory
+    {
+      HostName = "127.0.0.1",
+      Port = c.PlanRabbitMqPort,
+      UserName = slot.RabbitMqUser,
+      Password = slot.RabbitMqPassword,
+    };
+    await RetryAsync($"RabbitMQ {slot.RabbitMqUser}", log, ct, async () =>
+    {
+      await using var conn = await factory.CreateConnectionAsync(ct);
+    });
   }
 
   public static async Task WaitForRabbitMqAsync(StackConfig c, ILogger log, CancellationToken ct)
@@ -221,6 +267,69 @@ internal static partial class Infrastructure
       throw new InvalidOperationException(
         $"Cannot connect to database '{name}' ({variable}) on {server.Host}:{server.Port}: {ex.Message}", ex);
     }
+  }
+
+  // `TaVmsHost check-db` for a manifest slot: reports only, creating nothing. Each database must
+  // answer to its own owner role; the administrative connection only proves the server is there.
+  public static async Task<int> CheckSlotDatabasesAsync(
+    StackConfig c, ILogger log, CancellationToken ct)
+  {
+    var slot = c.Slot ?? throw new InvalidOperationException("not a manifest slot");
+    var plan = slot.Plan;
+    var missing = 0;
+    try
+    {
+      if (!File.Exists(slot.PostgresAdminSecretPath))
+        throw new InvalidOperationException($"{slot.PostgresAdminSecretPath} is missing");
+      var admin = new PostgresServer("127.0.0.1", c.PlanPostgresPort, ComposeMaterializer.PostgresAdminUser,
+        File.ReadAllText(slot.PostgresAdminSecretPath).Trim());
+      await using (var conn = new NpgsqlConnection(admin.ConnectionString("postgres")))
+      {
+        await conn.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand("SELECT 1", conn);
+        await cmd.ExecuteScalarAsync(ct);
+      }
+    }
+    catch (Exception ex)
+    {
+      log.LogWarning("[MISSING] PostgreSQL {Host}:{Port}: {Error}", "127.0.0.1", c.PlanPostgresPort, ex.Message);
+      return plan.Databases.Count == 0 ? 1 : plan.Databases.Count;
+    }
+    foreach (var (dbKey, dbName) in plan.Databases)
+    {
+      var secretName = $"POSTGRES_{dbKey.ToUpperInvariant()}_PASSWORD";
+      if (!plan.SecretRefs.TryGetValue(secretName, out var relative))
+      {
+        log.LogWarning("[MISSING] database {Name}: no {Secret}", dbName, secretName);
+        missing++;
+        continue;
+      }
+      var role = plan.DatabaseRoles[dbKey];
+      var password = File.Exists(slot.Absolute(relative))
+        ? File.ReadAllText(slot.Absolute(relative)).Trim()
+        : null;
+      if (password is null)
+      {
+        log.LogWarning("[MISSING] database {Name}: secret {Path} is missing", dbName, slot.Absolute(relative));
+        missing++;
+        continue;
+      }
+      var server = new PostgresServer("127.0.0.1", c.PlanPostgresPort, role, password);
+      try
+      {
+        await using var conn = new NpgsqlConnection(server.ConnectionString(dbName));
+        await conn.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand("SELECT 1", conn);
+        await cmd.ExecuteScalarAsync(ct);
+        log.LogInformation("[ ok ] database {Name} as {Role}", dbName, role);
+      }
+      catch (Exception ex)
+      {
+        log.LogWarning("[MISSING] database {Name} as {Role}: {Error}", dbName, role, ex.Message);
+        missing++;
+      }
+    }
+    return missing;
   }
 
   private static async Task RetryAsync(string what, ILogger log, CancellationToken ct, Func<Task> attempt)
