@@ -1,0 +1,166 @@
+using System.Text.Json;
+using TaVms.Install;
+
+var positional = new List<string>();
+var options = new Dictionary<string, string>(StringComparer.Ordinal);
+for (var i = 0; i < args.Length; i++)
+{
+  var arg = args[i];
+  if (arg.StartsWith("--", StringComparison.Ordinal))
+  {
+    var eq = arg.IndexOf('=');
+    if (eq > 0)
+    {
+      options[arg[2..eq]] = arg[(eq + 1)..];
+    }
+    else if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal) &&
+             arg is not "--import-legacy")
+    {
+      options[arg[2..]] = args[++i];
+    }
+    else
+    {
+      options[arg[2..]] = "true";
+    }
+  }
+  else
+  {
+    positional.Add(arg);
+  }
+}
+
+try
+{
+  if (positional.Count == 0 || positional[0] is "help" or "--help" or "-h")
+  {
+    Usage();
+    return 0;
+  }
+
+  switch (positional[0])
+  {
+    case "version":
+      Console.WriteLine("ta-install manifest format 1");
+      return 0;
+
+    case "validate":
+    {
+      if (positional.Count != 2) throw new ManifestException("usage: ta-install validate <manifest.json>");
+      var manifest = ManifestReader.ParseFile(positional[1]);
+      ValidateOnly(manifest);
+      Console.WriteLine($"manifest ok: installationId={manifest.InstallationId ?? "<auto>"}");
+      return 0;
+    }
+
+    case "plan":
+    {
+      if (positional.Count != 2) throw new ManifestException("usage: ta-install plan <manifest.json> [--registry <dir>] [--host <name>] [--root <dir>] [--import-legacy]");
+      var manifest = ManifestReader.ParseFile(positional[1]);
+      var registryDir = RegistryDir(options);
+      var registry = HostRegistry.Load(registryDir);
+      var hostName = options.GetValueOrDefault("host") ?? Environment.MachineName;
+      var legacy = options.ContainsKey("import-legacy") || manifest.Instances?.Any(i => i.Legacy == true) == true;
+      var result = InstallationPlanner.Plan(manifest, registry, new PlannerOptions(
+        hostName, LegacyImport: legacy, AllowExistingInstallation: options.ContainsKey("allow-existing")));
+      Console.Write(PlanJson.Write(result.Plan));
+      return 0;
+    }
+
+    case "import-legacy":
+    {
+      if (positional.Count != 3)
+        throw new ManifestException("usage: ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node] [--registry <dir>] [--output <manifest.json>]");
+      var installationId = options.GetValueOrDefault("installation-id")
+        ?? throw new ManifestException("--installation-id is required for an explicit legacy import");
+      var role = options.GetValueOrDefault("role");
+      bool? mediaMtx = null;
+      if (options.TryGetValue("media-mtx", out var mt))
+        mediaMtx = mt is "1" or "true" or "yes";
+      if (options.ContainsKey("no-mediamtx")) mediaMtx = false;
+      var manifest = LegacyImporter.Import(positional[1], positional[2], installationId, role, mediaMtx);
+      if (options.TryGetValue("output", out var output))
+      {
+        var dir = Path.GetDirectoryName(Path.GetFullPath(output));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllText(output, ManifestWriter.Write(manifest));
+        Console.Error.WriteLine($"wrote {output}");
+      }
+      else
+      {
+        Console.Write(ManifestWriter.Write(manifest));
+      }
+      return 0;
+    }
+
+    default:
+      throw new ManifestException($"unknown command '{positional[0]}'");
+  }
+}
+catch (ManifestException ex)
+{
+  Console.Error.WriteLine($"error: {ex.Message}");
+  return 1;
+}
+catch (Exception ex)
+{
+  Console.Error.WriteLine($"error: {ex.Message}");
+  return 1;
+}
+
+static void ValidateOnly(ManifestDocument manifest)
+{
+  if (manifest.FormatVersion != ManifestDocument.CurrentFormatVersion)
+    throw new ManifestException($"unsupported formatVersion {manifest.FormatVersion}");
+  if (manifest.Profile is { Length: > 0 } profile)
+  {
+    if (profile == "core")
+      throw new ManifestException(
+        "profile 'core' is not runnable until plan 47j; import a legacy core explicitly with --import-legacy");
+    if (profile is not ("standalone" or "site" or "node"))
+      throw new ManifestException($"unknown profile '{profile}': expected standalone, site or node");
+  }
+  if (manifest.Instances is not null)
+  {
+    var names = new HashSet<(string, string)>();
+    foreach (var instance in manifest.Instances)
+    {
+      if (instance.Role == "core")
+        throw new ManifestException(
+          "role 'core' is not runnable until plan 47j; import a legacy core explicitly with --import-legacy");
+      if (instance.Role is not ("site" or "node"))
+        throw new ManifestException($"unknown role '{instance.Role}': expected site or node");
+      if (!string.IsNullOrEmpty(instance.LocalName))
+      {
+        Slug.Require(instance.LocalName, $"{instance.Role} localName");
+        if (!names.Add((instance.Role, instance.LocalName)))
+          throw new ManifestException(
+            $"local name '{instance.LocalName}' occurs twice in role '{instance.Role}'");
+      }
+    }
+  }
+  if (manifest.InstallationId is { Length: > 0 })
+    Slug.Require(manifest.InstallationId, "installationId");
+}
+
+static string RegistryDir(Dictionary<string, string> options)
+{
+  if (options.TryGetValue("registry", out var registry)) return Path.GetFullPath(registry);
+  var env = Environment.GetEnvironmentVariable("TAVMS_REGISTRY_DIR");
+  if (!string.IsNullOrWhiteSpace(env)) return Path.GetFullPath(env);
+  return OperatingSystem.IsWindows()
+    ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "TreeAlarm", "Registry")
+    : "/var/lib/treealarm/registry";
+}
+
+static void Usage()
+{
+  Console.WriteLine("""
+    ta-install — installation manifest v1 (plan 47a)
+
+    usage:
+      ta-install validate <manifest.json>
+      ta-install plan <manifest.json> [--registry <dir>] [--host <name>] [--import-legacy] [--allow-existing]
+      ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
+                                [--media-mtx true|false | --no-mediamtx] [--output <manifest.json>]
+    """);
+}

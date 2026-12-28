@@ -1,0 +1,9 @@
+{
+  "formatVersion": 1,
+  "installationId": "pc-1",
+  "instances": [
+    { "role": "site", "localName": "main" },
+    { "role": "node", "localName": "east", "mediaMtx": true },
+    { "role": "node", "localName": "west", "mediaMtx": false }
+  ]
+}

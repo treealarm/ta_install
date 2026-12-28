@@ -1,0 +1,110 @@
+namespace TaVms.Install;
+
+/// <summary>One service of a profile, as far as placement and dry-run need it. Images, executables
+/// and dependency edges stay in the platform launch files until the platform renderers use them.</summary>
+internal sealed record ServiceDefinition(
+  string Key,
+  string Role,
+  string AppIdKind,
+  string Protocol,
+  bool Placement = false,
+  bool NeedsData = true,
+  bool NeedsStorage = false,
+  bool NeedsExports = false,
+  bool LegacyOnly = false);
+
+internal static class ServiceCatalog
+{
+  public const int PortBlockSize = ResourcePlanner.PortBlockSize;
+
+  private static readonly ServiceDefinition[] SiteServices =
+  [
+    new("vmscfg", "site", "fixed:vmscfg", "grpc"),
+    new("vmsmap", "site", "fixed:vmsmap", "grpc", NeedsData: true),
+    new("vmsbacnet", "site", "fixed:vmsbacnet", "http", NeedsData: false),
+    new("vmsutils", "site", "fixed:vmsutils", "grpc", NeedsData: false),
+    new("vmssingleton", "site", "fixed:vmssingleton", "grpc", Placement: true),
+    new("vmsptztrackingsingleton", "site", "fixed:vmsptztrackingsingleton", "grpc", Placement: true),
+    new("web-vms", "site", "fixed:web-vms", "http", NeedsExports: true),
+  ];
+
+  private static readonly ServiceDefinition[] NodeServices =
+  [
+    new("vms", "node", "pair:server", "grpc", NeedsStorage: true),
+    new("vmsfs", "node", "pair:fs", "grpc", NeedsStorage: true, NeedsExports: true),
+    new("vmsonvif", "node", "pair:onvif", "grpc", Placement: true),
+    new("vmsonvif-actors", "node", "suffix:vmsonvif-actors", "http", Placement: true),
+    new("vmslogger", "node", "pair:logger", "grpc"),
+    new("vmsanalytics", "node", "pair:analytics", "grpc", NeedsStorage: true),
+    new("roitrc", "node", "suffix:roitrc", "grpc", NeedsStorage: true),
+    new("analytics-worker", "node", "suffix:analytics-worker", "grpc", NeedsData: false),
+    // Pre-47a joined nodes ran their own web under the node suffix; kept only when importing
+    // that layout, never part of a new Node profile (47b).
+    new("web-vms", "node", "suffix:web-vms", "http", NeedsExports: true, LegacyOnly: true),
+  ];
+
+  public static IReadOnlyList<ServiceDefinition> ForRole(string role, bool includeLegacy = false) => role switch
+  {
+    "site" => SiteServices,
+    "node" => includeLegacy ? NodeServices : NodeServices.Where(s => !s.LegacyOnly).ToList(),
+    _ => throw new ManifestException($"unknown role '{role}'"),
+  };
+
+  public static string NodeSuffix(string localName) => localName == "main" ? "" : "-" + localName;
+
+  public static string ResolveAppId(ServiceDefinition service, string localName)
+  {
+    if (service.AppIdKind.StartsWith("fixed:", StringComparison.Ordinal))
+      return service.AppIdKind["fixed:".Length..];
+    var suffix = NodeSuffix(localName);
+    if (service.AppIdKind.StartsWith("suffix:", StringComparison.Ordinal))
+      return service.AppIdKind["suffix:".Length..] + suffix;
+    // pair:server/fs/onvif/logger/analytics share the same suffix rule as NodePackage.Pair.
+    var prefix = service.AppIdKind["pair:".Length..] switch
+    {
+      "server" => "vms",
+      "fs" => "vmsfs",
+      "onvif" => "vmsonvif",
+      "logger" => "vmslogger",
+      "analytics" => "vmsanalytics",
+      var other => throw new InvalidOperationException($"unknown pair kind {other}"),
+    };
+    return prefix + suffix;
+  }
+
+  public static List<PlannedService> ServicesFor(string role, string localName, bool includeLegacy = false) =>
+    ForRole(role, includeLegacy)
+      .Select(s => new PlannedService
+      {
+        Key = s.Key,
+        AppId = ResolveAppId(s, localName),
+        Protocol = s.Protocol,
+        Placement = s.Placement,
+        NeedsData = s.NeedsData,
+        NeedsStorage = s.NeedsStorage,
+        NeedsExports = s.NeedsExports,
+      })
+      .ToList();
+}
+
+internal static class ResourcePlanner
+{
+  public const int PortBlockSize = 256;
+  public const int PortRangeStart = 21000;
+  public const int PortRangeEndExclusive = 32000;
+
+  // Within an instance block.
+  public const int AppOffset = 0;
+  public const int DaprHttpOffset = 32;
+  public const int DaprGrpcOffset = 64;
+  public const int DaprInternalOffset = 96;
+  public const int MetricsOffset = 128;
+  public const int InstanceInfraOffset = 160;
+
+  // Within the installation-wide infrastructure block.
+  public const int InfrastructurePostgres = 0;
+  public const int InfrastructureRabbitMq = 1;
+  public const int InfrastructureRabbitMqManagement = 2;
+  public const int InfrastructureErlangDistribution = 3;
+  public const int InfrastructureEpmd = 4;
+}

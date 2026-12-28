@@ -1,0 +1,1597 @@
+{
+  "formatVersion": 1,
+  "installationId": "pc-1",
+  "profile": "standalone",
+  "legacy": false,
+  "resources": {
+    "ports": {
+      "epmd": 21772,
+      "erlang-distribution": 21771,
+      "postgres": 21768,
+      "rabbitmq": 21769,
+      "rabbitmq-management": 21770
+    },
+    "paths": {
+      "logs": "infrastructure/logs",
+      "postgres": "infrastructure/postgres",
+      "rabbitmq": "infrastructure/rabbitmq",
+      "root": "infrastructure",
+      "secrets": "infrastructure/secrets"
+    },
+    "names": {
+      "postgresOsUser": "tavms-pg-pc-1",
+      "postgresService": "TaVms.Postgres-pc-1",
+      "rabbitNodename": "tavms-pc-1@localhost",
+      "rabbitmqOsUser": "tavms-rmq-pc-1",
+      "rabbitmqService": "TaVms.RabbitMQ-pc-1"
+    }
+  },
+  "instances": [
+    {
+      "key": "pc-1/site/main",
+      "installationId": "pc-1",
+      "role": "site",
+      "localName": "main",
+      "slot": "ta1",
+      "contour": "ta1",
+      "legacy": false,
+      "mediaMtx": false,
+      "ports": {
+        "keycloak.http": 21160,
+        "placement.grpc": 21161,
+        "vmsbacnet.app": 21002,
+        "vmsbacnet.dapr-grpc": 21066,
+        "vmsbacnet.dapr-http": 21034,
+        "vmsbacnet.dapr-internal": 21098,
+        "vmsbacnet.metrics": 21130,
+        "vmscfg.app": 21000,
+        "vmscfg.dapr-grpc": 21064,
+        "vmscfg.dapr-http": 21032,
+        "vmscfg.dapr-internal": 21096,
+        "vmscfg.metrics": 21128,
+        "vmsmap.app": 21001,
+        "vmsmap.dapr-grpc": 21065,
+        "vmsmap.dapr-http": 21033,
+        "vmsmap.dapr-internal": 21097,
+        "vmsmap.metrics": 21129,
+        "vmsptztrackingsingleton.app": 21005,
+        "vmsptztrackingsingleton.dapr-grpc": 21069,
+        "vmsptztrackingsingleton.dapr-http": 21037,
+        "vmsptztrackingsingleton.dapr-internal": 21101,
+        "vmsptztrackingsingleton.metrics": 21133,
+        "vmssingleton.app": 21004,
+        "vmssingleton.dapr-grpc": 21068,
+        "vmssingleton.dapr-http": 21036,
+        "vmssingleton.dapr-internal": 21100,
+        "vmssingleton.metrics": 21132,
+        "vmsutils.app": 21003,
+        "vmsutils.dapr-grpc": 21067,
+        "vmsutils.dapr-http": 21035,
+        "vmsutils.dapr-internal": 21099,
+        "vmsutils.metrics": 21131,
+        "web-vms.app": 21006,
+        "web-vms.dapr-grpc": 21070,
+        "web-vms.dapr-http": 21038,
+        "web-vms.dapr-internal": 21102,
+        "web-vms.metrics": 21134
+      },
+      "paths": {
+        "components": "instances/ta1/dapr/components",
+        "config": "instances/ta1/config",
+        "data": "instances/ta1/data",
+        "exports": "instances/ta1/exports",
+        "logs": "instances/ta1/logs",
+        "resolver": "instances/ta1/dapr/nameresolution.db",
+        "root": "instances/ta1",
+        "secrets": "instances/ta1/secrets",
+        "staging": "instances/ta1/staging",
+        "storage": "instances/ta1/media_storage"
+      },
+      "names": {
+        "composeProject": "tavms-ta1",
+        "contour": "ta1",
+        "controlPipe": "TaVmsHost-ta1.control",
+        "firewallGroup": "TreeAlarm VMS ta1",
+        "osUser": "tavms-ta1",
+        "registryKey": "SOFTWARE\\TreeAlarm\\VMS\\Instances\\ta1",
+        "systemdPrefix": "tavms-ta1",
+        "windowsService": "TaVmsHost-ta1"
+      },
+      "databases": {
+        "analytics": "ta_analytics_ta1",
+        "cfg": "ta_cfg_ta1",
+        "keycloak": "ta_keycloak_ta1",
+        "map": "ta_map_ta1",
+        "state": "ta_state_ta1"
+      },
+      "databaseRoles": {
+        "analytics": "tavms_ta1_analytics",
+        "cfg": "tavms_ta1_cfg",
+        "keycloak": "tavms_ta1_keycloak",
+        "map": "tavms_ta1_map",
+        "state": "tavms_ta1_state"
+      },
+      "broker": {
+        "user": "tavms_ta1",
+        "vhost": "tavms-ta1"
+      },
+      "keycloak": {
+        "adminUsername": "admin",
+        "client": "web-ta1",
+        "issuerPath": "realms/tavms-ta1",
+        "realm": "tavms-ta1"
+      },
+      "appIds": {
+        "vmsbacnet": "vmsbacnet",
+        "vmscfg": "vmscfg",
+        "vmsmap": "vmsmap",
+        "vmsptztrackingsingleton": "vmsptztrackingsingleton",
+        "vmssingleton": "vmssingleton",
+        "vmsutils": "vmsutils",
+        "web-vms": "web-vms"
+      },
+      "env": {
+        "DAPR_STATE_STORE_NAME": "statestore",
+        "KEYCLOAK_CLIENT_ID": "web-ta1",
+        "KEYCLOAK_PORT": "21160",
+        "KEYCLOAK_REALM_NAME": "tavms-ta1",
+        "POSTGRES_ANALYTICS_DB": "ta_analytics_ta1",
+        "POSTGRES_ANALYTICS_USER": "tavms_ta1_analytics",
+        "POSTGRES_CFG_DB": "ta_cfg_ta1",
+        "POSTGRES_CFG_USER": "tavms_ta1_cfg",
+        "POSTGRES_KEYCLOAK_DB": "ta_keycloak_ta1",
+        "POSTGRES_KEYCLOAK_USER": "tavms_ta1_keycloak",
+        "POSTGRES_MAP_DB": "ta_map_ta1",
+        "POSTGRES_MAP_USER": "tavms_ta1_map",
+        "POSTGRES_STATE_DB": "ta_state_ta1",
+        "POSTGRES_STATE_USER": "tavms_ta1_state",
+        "PUBSUB_NAME": "orderpubsub",
+        "RABBITMQ_USER": "tavms_ta1",
+        "RABBITMQ_VHOST": "tavms-ta1",
+        "TAVMS_CONTOUR": "ta1",
+        "TAVMS_DAPR_COMPONENTS": "instances/ta1/dapr/components",
+        "TAVMS_DAPR_RESOLVER": "instances/ta1/dapr/nameresolution.db",
+        "TAVMS_DATA_DIR": "instances/ta1/data",
+        "TAVMS_INSTALLATION_ID": "pc-1",
+        "TAVMS_INSTANCE_KEY": "pc-1/site/main",
+        "TAVMS_INSTANCE_ROOT": "instances/ta1",
+        "TAVMS_MEDIAMTX": "0",
+        "TAVMS_ROLE": "site",
+        "TAVMS_SECRETS_DIR": "instances/ta1/secrets",
+        "TAVMS_SLOT": "ta1",
+        "VMS_EXPORT_BASE_PATH": "instances/ta1/exports",
+        "VMS_LOG_PATH": "instances/ta1/logs",
+        "VMS_STORAGE_BASE_PATH": "instances/ta1/media_storage"
+      },
+      "secretRefs": {
+        "APP_API_TOKEN_VMSBACNET": "instances/ta1/secrets/dapr/vmsbacnet.app-token",
+        "APP_API_TOKEN_VMSCFG": "instances/ta1/secrets/dapr/vmscfg.app-token",
+        "APP_API_TOKEN_VMSMAP": "instances/ta1/secrets/dapr/vmsmap.app-token",
+        "APP_API_TOKEN_VMSPTZTRACKINGSINGLETON": "instances/ta1/secrets/dapr/vmsptztrackingsingleton.app-token",
+        "APP_API_TOKEN_VMSSINGLETON": "instances/ta1/secrets/dapr/vmssingleton.app-token",
+        "APP_API_TOKEN_VMSUTILS": "instances/ta1/secrets/dapr/vmsutils.app-token",
+        "APP_API_TOKEN_WEB_VMS": "instances/ta1/secrets/dapr/web-vms.app-token",
+        "DAPR_API_TOKEN_VMSBACNET": "instances/ta1/secrets/dapr/vmsbacnet.api-token",
+        "DAPR_API_TOKEN_VMSCFG": "instances/ta1/secrets/dapr/vmscfg.api-token",
+        "DAPR_API_TOKEN_VMSMAP": "instances/ta1/secrets/dapr/vmsmap.api-token",
+        "DAPR_API_TOKEN_VMSPTZTRACKINGSINGLETON": "instances/ta1/secrets/dapr/vmsptztrackingsingleton.api-token",
+        "DAPR_API_TOKEN_VMSSINGLETON": "instances/ta1/secrets/dapr/vmssingleton.api-token",
+        "DAPR_API_TOKEN_VMSUTILS": "instances/ta1/secrets/dapr/vmsutils.api-token",
+        "DAPR_API_TOKEN_WEB_VMS": "instances/ta1/secrets/dapr/web-vms.api-token",
+        "KEYCLOAK_ADMIN_PASSWORD": "instances/ta1/secrets/keycloak-admin.password",
+        "POSTGRES_ANALYTICS_PASSWORD": "instances/ta1/secrets/db-analytics.password",
+        "POSTGRES_CFG_PASSWORD": "instances/ta1/secrets/db-cfg.password",
+        "POSTGRES_KEYCLOAK_PASSWORD": "instances/ta1/secrets/db-keycloak.password",
+        "POSTGRES_MAP_PASSWORD": "instances/ta1/secrets/db-map.password",
+        "POSTGRES_STATE_PASSWORD": "instances/ta1/secrets/db-state.password",
+        "RABBITMQ_DEFAULT_PASS": "instances/ta1/secrets/rabbitmq.password",
+        "VMS_WHEP_SESSION_KEY": "instances/ta1/secrets/whep-session.key"
+      },
+      "services": [
+        {
+          "key": "vmscfg",
+          "appId": "vmscfg",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmsmap",
+          "appId": "vmsmap",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmsbacnet",
+          "appId": "vmsbacnet",
+          "protocol": "http",
+          "placement": false,
+          "needsData": false,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmsutils",
+          "appId": "vmsutils",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": false,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmssingleton",
+          "appId": "vmssingleton",
+          "protocol": "grpc",
+          "placement": true,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmsptztrackingsingleton",
+          "appId": "vmsptztrackingsingleton",
+          "protocol": "grpc",
+          "placement": true,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "web-vms",
+          "appId": "web-vms",
+          "protocol": "http",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": true
+        }
+      ],
+      "mounts": [
+        {
+          "service": "vmsbacnet",
+          "source": "instances/ta1/config/vmsbacnet.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsbacnet",
+          "source": "instances/ta1/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsbacnet.dapr",
+          "source": "instances/ta1/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsbacnet.dapr",
+          "source": "instances/ta1/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsbacnet.dapr",
+          "source": "instances/ta1/secrets/dapr/vmsbacnet.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmscfg",
+          "source": "instances/ta1/config/vmscfg.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmscfg",
+          "source": "instances/ta1/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmscfg",
+          "source": "instances/ta1/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmscfg.dapr",
+          "source": "instances/ta1/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmscfg.dapr",
+          "source": "instances/ta1/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmscfg.dapr",
+          "source": "instances/ta1/secrets/dapr/vmscfg.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsmap",
+          "source": "instances/ta1/config/vmsmap.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsmap",
+          "source": "instances/ta1/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsmap",
+          "source": "instances/ta1/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsmap.dapr",
+          "source": "instances/ta1/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsmap.dapr",
+          "source": "instances/ta1/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsmap.dapr",
+          "source": "instances/ta1/secrets/dapr/vmsmap.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsptztrackingsingleton",
+          "source": "instances/ta1/config/vmsptztrackingsingleton.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsptztrackingsingleton",
+          "source": "instances/ta1/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsptztrackingsingleton",
+          "source": "instances/ta1/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsptztrackingsingleton.dapr",
+          "source": "instances/ta1/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsptztrackingsingleton.dapr",
+          "source": "instances/ta1/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsptztrackingsingleton.dapr",
+          "source": "instances/ta1/secrets/dapr/vmsptztrackingsingleton.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmssingleton",
+          "source": "instances/ta1/config/vmssingleton.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmssingleton",
+          "source": "instances/ta1/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmssingleton",
+          "source": "instances/ta1/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmssingleton.dapr",
+          "source": "instances/ta1/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmssingleton.dapr",
+          "source": "instances/ta1/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmssingleton.dapr",
+          "source": "instances/ta1/secrets/dapr/vmssingleton.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsutils",
+          "source": "instances/ta1/config/vmsutils.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsutils",
+          "source": "instances/ta1/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsutils.dapr",
+          "source": "instances/ta1/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsutils.dapr",
+          "source": "instances/ta1/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsutils.dapr",
+          "source": "instances/ta1/secrets/dapr/vmsutils.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "web-vms",
+          "source": "instances/ta1/config/web-vms.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "web-vms",
+          "source": "instances/ta1/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "web-vms",
+          "source": "instances/ta1/exports",
+          "target": "/var/lib/ta-vms/exports",
+          "mode": "rw"
+        },
+        {
+          "service": "web-vms",
+          "source": "instances/ta1/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "web-vms.dapr",
+          "source": "instances/ta1/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "web-vms.dapr",
+          "source": "instances/ta1/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "web-vms.dapr",
+          "source": "instances/ta1/secrets/dapr/web-vms.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        }
+      ]
+    },
+    {
+      "key": "pc-1/node/east",
+      "installationId": "pc-1",
+      "role": "node",
+      "localName": "east",
+      "slot": "ta2",
+      "contour": "ta2",
+      "legacy": false,
+      "serverId": "vms-east",
+      "roiId": "roitrc-east",
+      "pair": [
+        "vms-east",
+        "vmsfs-east",
+        "vmsonvif-east",
+        "vmslogger-east",
+        "vmsanalytics-east"
+      ],
+      "mediaServerPair": "vms-east:vmsfs-east:vmsonvif-east:vmslogger-east:roitrc-east:vmsanalytics-east",
+      "mediaMtx": true,
+      "ports": {
+        "analytics-worker.app": 21263,
+        "analytics-worker.dapr-grpc": 21327,
+        "analytics-worker.dapr-http": 21295,
+        "analytics-worker.dapr-internal": 21359,
+        "analytics-worker.metrics": 21391,
+        "mediamtx.api": 21420,
+        "mediamtx.ice-udp": 21423,
+        "mediamtx.rtcp-udp": 21422,
+        "mediamtx.rtp-udp": 21421,
+        "mediamtx.rtsp": 21418,
+        "mediamtx.webrtc": 21419,
+        "placement.grpc": 21417,
+        "roitrc.app": 21262,
+        "roitrc.dapr-grpc": 21326,
+        "roitrc.dapr-http": 21294,
+        "roitrc.dapr-internal": 21358,
+        "roitrc.metrics": 21390,
+        "vms.app": 21256,
+        "vms.dapr-grpc": 21320,
+        "vms.dapr-http": 21288,
+        "vms.dapr-internal": 21352,
+        "vms.metrics": 21384,
+        "vmsanalytics.app": 21261,
+        "vmsanalytics.dapr-grpc": 21325,
+        "vmsanalytics.dapr-http": 21293,
+        "vmsanalytics.dapr-internal": 21357,
+        "vmsanalytics.metrics": 21389,
+        "vmsfs.app": 21257,
+        "vmsfs.dapr-grpc": 21321,
+        "vmsfs.dapr-http": 21289,
+        "vmsfs.dapr-internal": 21353,
+        "vmsfs.metrics": 21385,
+        "vmslogger.app": 21260,
+        "vmslogger.dapr-grpc": 21324,
+        "vmslogger.dapr-http": 21292,
+        "vmslogger.dapr-internal": 21356,
+        "vmslogger.metrics": 21388,
+        "vmsonvif-actors.app": 21259,
+        "vmsonvif-actors.dapr-grpc": 21323,
+        "vmsonvif-actors.dapr-http": 21291,
+        "vmsonvif-actors.dapr-internal": 21355,
+        "vmsonvif-actors.metrics": 21387,
+        "vmsonvif.app": 21258,
+        "vmsonvif.dapr-grpc": 21322,
+        "vmsonvif.dapr-http": 21290,
+        "vmsonvif.dapr-internal": 21354,
+        "vmsonvif.metrics": 21386
+      },
+      "paths": {
+        "components": "instances/ta2/dapr/components",
+        "config": "instances/ta2/config",
+        "data": "instances/ta2/data",
+        "exports": "instances/ta2/exports",
+        "logs": "instances/ta2/logs",
+        "resolver": "instances/ta2/dapr/nameresolution.db",
+        "root": "instances/ta2",
+        "secrets": "instances/ta2/secrets",
+        "staging": "instances/ta2/staging",
+        "storage": "instances/ta2/media_storage"
+      },
+      "names": {
+        "composeProject": "tavms-ta2",
+        "contour": "ta2",
+        "controlPipe": "TaVmsHost-ta2.control",
+        "firewallGroup": "TreeAlarm VMS ta2",
+        "osUser": "tavms-ta2",
+        "registryKey": "SOFTWARE\\TreeAlarm\\VMS\\Instances\\ta2",
+        "systemdPrefix": "tavms-ta2",
+        "windowsService": "TaVmsHost-ta2"
+      },
+      "databases": {
+        "fs": "ta_fs_ta2",
+        "state": "ta_state_ta2"
+      },
+      "databaseRoles": {
+        "fs": "tavms_ta2_fs",
+        "state": "tavms_ta2_state"
+      },
+      "broker": {
+        "user": "tavms_ta2",
+        "vhost": "tavms-ta2"
+      },
+      "keycloak": {},
+      "appIds": {
+        "analytics-worker": "analytics-worker-east",
+        "roitrc": "roitrc-east",
+        "vms": "vms-east",
+        "vmsanalytics": "vmsanalytics-east",
+        "vmsfs": "vmsfs-east",
+        "vmslogger": "vmslogger-east",
+        "vmsonvif": "vmsonvif-east",
+        "vmsonvif-actors": "vmsonvif-actors-east"
+      },
+      "env": {
+        "DAPR_STATE_STORE_NAME": "statestore",
+        "MEDIA_SERVER_PAIRS": "vms-east:vmsfs-east:vmsonvif-east:vmslogger-east:roitrc-east:vmsanalytics-east",
+        "POSTGRES_FS_DB": "ta_fs_ta2",
+        "POSTGRES_FS_USER": "tavms_ta2_fs",
+        "POSTGRES_STATE_DB": "ta_state_ta2",
+        "POSTGRES_STATE_USER": "tavms_ta2_state",
+        "PUBSUB_NAME": "orderpubsub",
+        "RABBITMQ_USER": "tavms_ta2",
+        "RABBITMQ_VHOST": "tavms-ta2",
+        "TAVMS_CONTOUR": "ta2",
+        "TAVMS_DAPR_COMPONENTS": "instances/ta2/dapr/components",
+        "TAVMS_DAPR_RESOLVER": "instances/ta2/dapr/nameresolution.db",
+        "TAVMS_DATA_DIR": "instances/ta2/data",
+        "TAVMS_INSTALLATION_ID": "pc-1",
+        "TAVMS_INSTANCE_KEY": "pc-1/node/east",
+        "TAVMS_INSTANCE_ROOT": "instances/ta2",
+        "TAVMS_MEDIAMTX": "1",
+        "TAVMS_ROLE": "node",
+        "TAVMS_SECRETS_DIR": "instances/ta2/secrets",
+        "TAVMS_SLOT": "ta2",
+        "VMS_EXPORT_BASE_PATH": "instances/ta2/exports",
+        "VMS_LOG_PATH": "instances/ta2/logs",
+        "VMS_STORAGE_BASE_PATH": "instances/ta2/media_storage"
+      },
+      "secretRefs": {
+        "APP_API_TOKEN_ANALYTICS_WORKER": "instances/ta2/secrets/dapr/analytics-worker.app-token",
+        "APP_API_TOKEN_ROITRC": "instances/ta2/secrets/dapr/roitrc.app-token",
+        "APP_API_TOKEN_VMS": "instances/ta2/secrets/dapr/vms.app-token",
+        "APP_API_TOKEN_VMSANALYTICS": "instances/ta2/secrets/dapr/vmsanalytics.app-token",
+        "APP_API_TOKEN_VMSFS": "instances/ta2/secrets/dapr/vmsfs.app-token",
+        "APP_API_TOKEN_VMSLOGGER": "instances/ta2/secrets/dapr/vmslogger.app-token",
+        "APP_API_TOKEN_VMSONVIF": "instances/ta2/secrets/dapr/vmsonvif.app-token",
+        "APP_API_TOKEN_VMSONVIF_ACTORS": "instances/ta2/secrets/dapr/vmsonvif-actors.app-token",
+        "DAPR_API_TOKEN_ANALYTICS_WORKER": "instances/ta2/secrets/dapr/analytics-worker.api-token",
+        "DAPR_API_TOKEN_ROITRC": "instances/ta2/secrets/dapr/roitrc.api-token",
+        "DAPR_API_TOKEN_VMS": "instances/ta2/secrets/dapr/vms.api-token",
+        "DAPR_API_TOKEN_VMSANALYTICS": "instances/ta2/secrets/dapr/vmsanalytics.api-token",
+        "DAPR_API_TOKEN_VMSFS": "instances/ta2/secrets/dapr/vmsfs.api-token",
+        "DAPR_API_TOKEN_VMSLOGGER": "instances/ta2/secrets/dapr/vmslogger.api-token",
+        "DAPR_API_TOKEN_VMSONVIF": "instances/ta2/secrets/dapr/vmsonvif.api-token",
+        "DAPR_API_TOKEN_VMSONVIF_ACTORS": "instances/ta2/secrets/dapr/vmsonvif-actors.api-token",
+        "POSTGRES_FS_PASSWORD": "instances/ta2/secrets/db-fs.password",
+        "POSTGRES_STATE_PASSWORD": "instances/ta2/secrets/db-state.password",
+        "RABBITMQ_DEFAULT_PASS": "instances/ta2/secrets/rabbitmq.password",
+        "VMS_MEDIAMTX_PUBLISH_PASS": "instances/ta2/secrets/mediamtx-publish.password",
+        "VMS_MEDIAMTX_READ_PASS": "instances/ta2/secrets/mediamtx-read.password"
+      },
+      "services": [
+        {
+          "key": "vms",
+          "appId": "vms-east",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": true,
+          "needsExports": false
+        },
+        {
+          "key": "vmsfs",
+          "appId": "vmsfs-east",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": true,
+          "needsExports": true
+        },
+        {
+          "key": "vmsonvif",
+          "appId": "vmsonvif-east",
+          "protocol": "grpc",
+          "placement": true,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmsonvif-actors",
+          "appId": "vmsonvif-actors-east",
+          "protocol": "http",
+          "placement": true,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmslogger",
+          "appId": "vmslogger-east",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmsanalytics",
+          "appId": "vmsanalytics-east",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": true,
+          "needsExports": false
+        },
+        {
+          "key": "roitrc",
+          "appId": "roitrc-east",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": true,
+          "needsExports": false
+        },
+        {
+          "key": "analytics-worker",
+          "appId": "analytics-worker-east",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": false,
+          "needsStorage": false,
+          "needsExports": false
+        }
+      ],
+      "mounts": [
+        {
+          "service": "analytics-worker",
+          "source": "instances/ta2/config/analytics-worker.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "analytics-worker",
+          "source": "instances/ta2/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "analytics-worker.dapr",
+          "source": "instances/ta2/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "analytics-worker.dapr",
+          "source": "instances/ta2/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "analytics-worker.dapr",
+          "source": "instances/ta2/secrets/dapr/analytics-worker.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "roitrc",
+          "source": "instances/ta2/config/roitrc.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "roitrc",
+          "source": "instances/ta2/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "roitrc",
+          "source": "instances/ta2/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "roitrc",
+          "source": "instances/ta2/media_storage",
+          "target": "/var/lib/ta-vms/media_storage",
+          "mode": "rw"
+        },
+        {
+          "service": "roitrc.dapr",
+          "source": "instances/ta2/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "roitrc.dapr",
+          "source": "instances/ta2/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "roitrc.dapr",
+          "source": "instances/ta2/secrets/dapr/roitrc.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vms",
+          "source": "instances/ta2/config/vms.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vms",
+          "source": "instances/ta2/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vms",
+          "source": "instances/ta2/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vms",
+          "source": "instances/ta2/media_storage",
+          "target": "/var/lib/ta-vms/media_storage",
+          "mode": "rw"
+        },
+        {
+          "service": "vms.dapr",
+          "source": "instances/ta2/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vms.dapr",
+          "source": "instances/ta2/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vms.dapr",
+          "source": "instances/ta2/secrets/dapr/vms.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsanalytics",
+          "source": "instances/ta2/config/vmsanalytics.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsanalytics",
+          "source": "instances/ta2/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsanalytics",
+          "source": "instances/ta2/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsanalytics",
+          "source": "instances/ta2/media_storage",
+          "target": "/var/lib/ta-vms/media_storage",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsanalytics.dapr",
+          "source": "instances/ta2/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsanalytics.dapr",
+          "source": "instances/ta2/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsanalytics.dapr",
+          "source": "instances/ta2/secrets/dapr/vmsanalytics.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsfs",
+          "source": "instances/ta2/config/vmsfs.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsfs",
+          "source": "instances/ta2/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsfs",
+          "source": "instances/ta2/exports",
+          "target": "/var/lib/ta-vms/exports",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsfs",
+          "source": "instances/ta2/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsfs",
+          "source": "instances/ta2/media_storage",
+          "target": "/var/lib/ta-vms/media_storage",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsfs.dapr",
+          "source": "instances/ta2/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsfs.dapr",
+          "source": "instances/ta2/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsfs.dapr",
+          "source": "instances/ta2/secrets/dapr/vmsfs.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmslogger",
+          "source": "instances/ta2/config/vmslogger.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmslogger",
+          "source": "instances/ta2/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmslogger",
+          "source": "instances/ta2/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmslogger.dapr",
+          "source": "instances/ta2/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmslogger.dapr",
+          "source": "instances/ta2/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmslogger.dapr",
+          "source": "instances/ta2/secrets/dapr/vmslogger.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsonvif",
+          "source": "instances/ta2/config/vmsonvif.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsonvif",
+          "source": "instances/ta2/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsonvif",
+          "source": "instances/ta2/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsonvif-actors",
+          "source": "instances/ta2/config/vmsonvif-actors.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsonvif-actors",
+          "source": "instances/ta2/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsonvif-actors",
+          "source": "instances/ta2/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsonvif-actors.dapr",
+          "source": "instances/ta2/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsonvif-actors.dapr",
+          "source": "instances/ta2/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsonvif-actors.dapr",
+          "source": "instances/ta2/secrets/dapr/vmsonvif-actors.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsonvif.dapr",
+          "source": "instances/ta2/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsonvif.dapr",
+          "source": "instances/ta2/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsonvif.dapr",
+          "source": "instances/ta2/secrets/dapr/vmsonvif.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        }
+      ]
+    },
+    {
+      "key": "pc-1/node/west",
+      "installationId": "pc-1",
+      "role": "node",
+      "localName": "west",
+      "slot": "ta3",
+      "contour": "ta3",
+      "legacy": false,
+      "serverId": "vms-west",
+      "roiId": "roitrc-west",
+      "pair": [
+        "vms-west",
+        "vmsfs-west",
+        "vmsonvif-west",
+        "vmslogger-west",
+        "vmsanalytics-west"
+      ],
+      "mediaServerPair": "vms-west:vmsfs-west:vmsonvif-west:vmslogger-west:roitrc-west:vmsanalytics-west",
+      "mediaMtx": false,
+      "ports": {
+        "analytics-worker.app": 21519,
+        "analytics-worker.dapr-grpc": 21583,
+        "analytics-worker.dapr-http": 21551,
+        "analytics-worker.dapr-internal": 21615,
+        "analytics-worker.metrics": 21647,
+        "placement.grpc": 21673,
+        "roitrc.app": 21518,
+        "roitrc.dapr-grpc": 21582,
+        "roitrc.dapr-http": 21550,
+        "roitrc.dapr-internal": 21614,
+        "roitrc.metrics": 21646,
+        "vms.app": 21512,
+        "vms.dapr-grpc": 21576,
+        "vms.dapr-http": 21544,
+        "vms.dapr-internal": 21608,
+        "vms.metrics": 21640,
+        "vmsanalytics.app": 21517,
+        "vmsanalytics.dapr-grpc": 21581,
+        "vmsanalytics.dapr-http": 21549,
+        "vmsanalytics.dapr-internal": 21613,
+        "vmsanalytics.metrics": 21645,
+        "vmsfs.app": 21513,
+        "vmsfs.dapr-grpc": 21577,
+        "vmsfs.dapr-http": 21545,
+        "vmsfs.dapr-internal": 21609,
+        "vmsfs.metrics": 21641,
+        "vmslogger.app": 21516,
+        "vmslogger.dapr-grpc": 21580,
+        "vmslogger.dapr-http": 21548,
+        "vmslogger.dapr-internal": 21612,
+        "vmslogger.metrics": 21644,
+        "vmsonvif-actors.app": 21515,
+        "vmsonvif-actors.dapr-grpc": 21579,
+        "vmsonvif-actors.dapr-http": 21547,
+        "vmsonvif-actors.dapr-internal": 21611,
+        "vmsonvif-actors.metrics": 21643,
+        "vmsonvif.app": 21514,
+        "vmsonvif.dapr-grpc": 21578,
+        "vmsonvif.dapr-http": 21546,
+        "vmsonvif.dapr-internal": 21610,
+        "vmsonvif.metrics": 21642
+      },
+      "paths": {
+        "components": "instances/ta3/dapr/components",
+        "config": "instances/ta3/config",
+        "data": "instances/ta3/data",
+        "exports": "instances/ta3/exports",
+        "logs": "instances/ta3/logs",
+        "resolver": "instances/ta3/dapr/nameresolution.db",
+        "root": "instances/ta3",
+        "secrets": "instances/ta3/secrets",
+        "staging": "instances/ta3/staging",
+        "storage": "instances/ta3/media_storage"
+      },
+      "names": {
+        "composeProject": "tavms-ta3",
+        "contour": "ta3",
+        "controlPipe": "TaVmsHost-ta3.control",
+        "firewallGroup": "TreeAlarm VMS ta3",
+        "osUser": "tavms-ta3",
+        "registryKey": "SOFTWARE\\TreeAlarm\\VMS\\Instances\\ta3",
+        "systemdPrefix": "tavms-ta3",
+        "windowsService": "TaVmsHost-ta3"
+      },
+      "databases": {
+        "fs": "ta_fs_ta3",
+        "state": "ta_state_ta3"
+      },
+      "databaseRoles": {
+        "fs": "tavms_ta3_fs",
+        "state": "tavms_ta3_state"
+      },
+      "broker": {
+        "user": "tavms_ta3",
+        "vhost": "tavms-ta3"
+      },
+      "keycloak": {},
+      "appIds": {
+        "analytics-worker": "analytics-worker-west",
+        "roitrc": "roitrc-west",
+        "vms": "vms-west",
+        "vmsanalytics": "vmsanalytics-west",
+        "vmsfs": "vmsfs-west",
+        "vmslogger": "vmslogger-west",
+        "vmsonvif": "vmsonvif-west",
+        "vmsonvif-actors": "vmsonvif-actors-west"
+      },
+      "env": {
+        "DAPR_STATE_STORE_NAME": "statestore",
+        "MEDIA_SERVER_PAIRS": "vms-west:vmsfs-west:vmsonvif-west:vmslogger-west:roitrc-west:vmsanalytics-west",
+        "POSTGRES_FS_DB": "ta_fs_ta3",
+        "POSTGRES_FS_USER": "tavms_ta3_fs",
+        "POSTGRES_STATE_DB": "ta_state_ta3",
+        "POSTGRES_STATE_USER": "tavms_ta3_state",
+        "PUBSUB_NAME": "orderpubsub",
+        "RABBITMQ_USER": "tavms_ta3",
+        "RABBITMQ_VHOST": "tavms-ta3",
+        "TAVMS_CONTOUR": "ta3",
+        "TAVMS_DAPR_COMPONENTS": "instances/ta3/dapr/components",
+        "TAVMS_DAPR_RESOLVER": "instances/ta3/dapr/nameresolution.db",
+        "TAVMS_DATA_DIR": "instances/ta3/data",
+        "TAVMS_INSTALLATION_ID": "pc-1",
+        "TAVMS_INSTANCE_KEY": "pc-1/node/west",
+        "TAVMS_INSTANCE_ROOT": "instances/ta3",
+        "TAVMS_MEDIAMTX": "0",
+        "TAVMS_ROLE": "node",
+        "TAVMS_SECRETS_DIR": "instances/ta3/secrets",
+        "TAVMS_SLOT": "ta3",
+        "VMS_EXPORT_BASE_PATH": "instances/ta3/exports",
+        "VMS_LOG_PATH": "instances/ta3/logs",
+        "VMS_STORAGE_BASE_PATH": "instances/ta3/media_storage"
+      },
+      "secretRefs": {
+        "APP_API_TOKEN_ANALYTICS_WORKER": "instances/ta3/secrets/dapr/analytics-worker.app-token",
+        "APP_API_TOKEN_ROITRC": "instances/ta3/secrets/dapr/roitrc.app-token",
+        "APP_API_TOKEN_VMS": "instances/ta3/secrets/dapr/vms.app-token",
+        "APP_API_TOKEN_VMSANALYTICS": "instances/ta3/secrets/dapr/vmsanalytics.app-token",
+        "APP_API_TOKEN_VMSFS": "instances/ta3/secrets/dapr/vmsfs.app-token",
+        "APP_API_TOKEN_VMSLOGGER": "instances/ta3/secrets/dapr/vmslogger.app-token",
+        "APP_API_TOKEN_VMSONVIF": "instances/ta3/secrets/dapr/vmsonvif.app-token",
+        "APP_API_TOKEN_VMSONVIF_ACTORS": "instances/ta3/secrets/dapr/vmsonvif-actors.app-token",
+        "DAPR_API_TOKEN_ANALYTICS_WORKER": "instances/ta3/secrets/dapr/analytics-worker.api-token",
+        "DAPR_API_TOKEN_ROITRC": "instances/ta3/secrets/dapr/roitrc.api-token",
+        "DAPR_API_TOKEN_VMS": "instances/ta3/secrets/dapr/vms.api-token",
+        "DAPR_API_TOKEN_VMSANALYTICS": "instances/ta3/secrets/dapr/vmsanalytics.api-token",
+        "DAPR_API_TOKEN_VMSFS": "instances/ta3/secrets/dapr/vmsfs.api-token",
+        "DAPR_API_TOKEN_VMSLOGGER": "instances/ta3/secrets/dapr/vmslogger.api-token",
+        "DAPR_API_TOKEN_VMSONVIF": "instances/ta3/secrets/dapr/vmsonvif.api-token",
+        "DAPR_API_TOKEN_VMSONVIF_ACTORS": "instances/ta3/secrets/dapr/vmsonvif-actors.api-token",
+        "POSTGRES_FS_PASSWORD": "instances/ta3/secrets/db-fs.password",
+        "POSTGRES_STATE_PASSWORD": "instances/ta3/secrets/db-state.password",
+        "RABBITMQ_DEFAULT_PASS": "instances/ta3/secrets/rabbitmq.password"
+      },
+      "services": [
+        {
+          "key": "vms",
+          "appId": "vms-west",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": true,
+          "needsExports": false
+        },
+        {
+          "key": "vmsfs",
+          "appId": "vmsfs-west",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": true,
+          "needsExports": true
+        },
+        {
+          "key": "vmsonvif",
+          "appId": "vmsonvif-west",
+          "protocol": "grpc",
+          "placement": true,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmsonvif-actors",
+          "appId": "vmsonvif-actors-west",
+          "protocol": "http",
+          "placement": true,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmslogger",
+          "appId": "vmslogger-west",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmsanalytics",
+          "appId": "vmsanalytics-west",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": true,
+          "needsExports": false
+        },
+        {
+          "key": "roitrc",
+          "appId": "roitrc-west",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": true,
+          "needsExports": false
+        },
+        {
+          "key": "analytics-worker",
+          "appId": "analytics-worker-west",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": false,
+          "needsStorage": false,
+          "needsExports": false
+        }
+      ],
+      "mounts": [
+        {
+          "service": "analytics-worker",
+          "source": "instances/ta3/config/analytics-worker.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "analytics-worker",
+          "source": "instances/ta3/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "analytics-worker.dapr",
+          "source": "instances/ta3/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "analytics-worker.dapr",
+          "source": "instances/ta3/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "analytics-worker.dapr",
+          "source": "instances/ta3/secrets/dapr/analytics-worker.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "roitrc",
+          "source": "instances/ta3/config/roitrc.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "roitrc",
+          "source": "instances/ta3/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "roitrc",
+          "source": "instances/ta3/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "roitrc",
+          "source": "instances/ta3/media_storage",
+          "target": "/var/lib/ta-vms/media_storage",
+          "mode": "rw"
+        },
+        {
+          "service": "roitrc.dapr",
+          "source": "instances/ta3/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "roitrc.dapr",
+          "source": "instances/ta3/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "roitrc.dapr",
+          "source": "instances/ta3/secrets/dapr/roitrc.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vms",
+          "source": "instances/ta3/config/vms.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vms",
+          "source": "instances/ta3/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vms",
+          "source": "instances/ta3/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vms",
+          "source": "instances/ta3/media_storage",
+          "target": "/var/lib/ta-vms/media_storage",
+          "mode": "rw"
+        },
+        {
+          "service": "vms.dapr",
+          "source": "instances/ta3/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vms.dapr",
+          "source": "instances/ta3/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vms.dapr",
+          "source": "instances/ta3/secrets/dapr/vms.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsanalytics",
+          "source": "instances/ta3/config/vmsanalytics.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsanalytics",
+          "source": "instances/ta3/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsanalytics",
+          "source": "instances/ta3/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsanalytics",
+          "source": "instances/ta3/media_storage",
+          "target": "/var/lib/ta-vms/media_storage",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsanalytics.dapr",
+          "source": "instances/ta3/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsanalytics.dapr",
+          "source": "instances/ta3/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsanalytics.dapr",
+          "source": "instances/ta3/secrets/dapr/vmsanalytics.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsfs",
+          "source": "instances/ta3/config/vmsfs.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsfs",
+          "source": "instances/ta3/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsfs",
+          "source": "instances/ta3/exports",
+          "target": "/var/lib/ta-vms/exports",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsfs",
+          "source": "instances/ta3/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsfs",
+          "source": "instances/ta3/media_storage",
+          "target": "/var/lib/ta-vms/media_storage",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsfs.dapr",
+          "source": "instances/ta3/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsfs.dapr",
+          "source": "instances/ta3/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsfs.dapr",
+          "source": "instances/ta3/secrets/dapr/vmsfs.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmslogger",
+          "source": "instances/ta3/config/vmslogger.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmslogger",
+          "source": "instances/ta3/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmslogger",
+          "source": "instances/ta3/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmslogger.dapr",
+          "source": "instances/ta3/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmslogger.dapr",
+          "source": "instances/ta3/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmslogger.dapr",
+          "source": "instances/ta3/secrets/dapr/vmslogger.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsonvif",
+          "source": "instances/ta3/config/vmsonvif.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsonvif",
+          "source": "instances/ta3/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsonvif",
+          "source": "instances/ta3/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsonvif-actors",
+          "source": "instances/ta3/config/vmsonvif-actors.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsonvif-actors",
+          "source": "instances/ta3/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsonvif-actors",
+          "source": "instances/ta3/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsonvif-actors.dapr",
+          "source": "instances/ta3/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsonvif-actors.dapr",
+          "source": "instances/ta3/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsonvif-actors.dapr",
+          "source": "instances/ta3/secrets/dapr/vmsonvif-actors.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsonvif.dapr",
+          "source": "instances/ta3/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmsonvif.dapr",
+          "source": "instances/ta3/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmsonvif.dapr",
+          "source": "instances/ta3/secrets/dapr/vmsonvif.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        }
+      ]
+    }
+  ]
+}

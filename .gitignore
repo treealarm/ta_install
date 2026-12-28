@@ -10,3 +10,7 @@ docker-compose.override.yml
 # Windows installer: .NET build output
 windows/**/bin/
 windows/**/obj/
+
+# Shared installation tool (.NET build output)
+tools/**/bin/
+tools/**/obj/
