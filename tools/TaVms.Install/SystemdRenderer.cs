@@ -266,6 +266,16 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"Group={instance.Names["osUser"]}",
       $"WorkingDirectory={SystemdArg(context.Root.TrimEnd('/'))}",
       $"EnvironmentFile={SystemdArg(envFile)}",
+    };
+    if (instance.Role == "site" && service.Key == "vmssingleton")
+    {
+      // The scheduled Site backup drives the local installer task; it reads its own backup
+      // credentials, so only the roots and the tool path are handed to VmsSingleton.
+      lines.Add($"Environment={SystemdArg("TAVMS_INSTALL_ROOT=" + context.Root.TrimEnd('/'))}");
+      lines.Add($"Environment={SystemdArg("TAVMS_BACKUP_COMMAND=" + prefix + "/ta-install")}");
+    }
+    lines.AddRange(new[]
+    {
       $"ExecStart={SystemdArg(prefix + "/" + platform.LinuxExecutable)}",
       "Restart=on-failure",
       "RestartSec=2s",
@@ -274,7 +284,7 @@ public sealed class SystemdRenderer : IPlatformRenderer
       "ProtectSystem=strict",
       "ProtectHome=yes",
       "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
-    };
+    });
     if (mounts.Count > 0)
       lines.Add("ReadWritePaths=" + string.Join(' ', mounts.Select(SystemdArg)));
     lines.Add("[Install]");

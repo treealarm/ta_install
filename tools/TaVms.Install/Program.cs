@@ -206,6 +206,50 @@ try
       return 0;
     }
 
+    case "backup":
+    {
+      var root = options.TryGetValue("root", out var rootValue)
+        ? Path.GetFullPath(rootValue)
+        : throw new ManifestException("--root is required for backup");
+      var installation = options.GetValueOrDefault("installation")
+        ?? throw new ManifestException("--installation is required for backup");
+      var target = options.GetValueOrDefault("target")
+        ?? throw new ManifestException("--target is required for backup");
+      var period = options.GetValueOrDefault("period")
+        ?? throw new ManifestException("--period is required for backup");
+      var result = SiteBackupTask.Backup(root, installation, target, period);
+      Console.WriteLine(JsonSerializer.Serialize(new
+      {
+        ok = result.Ok,
+        bundlePath = result.BundlePath,
+        error = result.Error,
+      }, new JsonSerializerOptions { WriteIndented = false }));
+      return result.Ok ? 0 : 1;
+    }
+
+    case "restore":
+    {
+      var root = options.TryGetValue("root", out var rootValue)
+        ? Path.GetFullPath(rootValue)
+        : throw new ManifestException("--root is required for restore");
+      var installation = options.GetValueOrDefault("installation")
+        ?? throw new ManifestException("--installation is required for restore");
+      var bundle = options.GetValueOrDefault("bundle")
+        ?? throw new ManifestException("--bundle is required for restore");
+      var keyFile = options.GetValueOrDefault("recovery-key-file")
+        ?? throw new ManifestException("--recovery-key-file is required for restore");
+      var result = SiteBackupTask.Restore(root, bundle, keyFile, installation);
+      Console.WriteLine(JsonSerializer.Serialize(new
+      {
+        ok = result.Ok,
+        verified = result.Verified,
+        error = result.Error,
+        siteId = result.SiteId,
+        journalPath = result.JournalPath,
+      }, new JsonSerializerOptions { WriteIndented = false }));
+      return result.Ok ? 0 : 1;
+    }
+
     case "recover":
     {
       if (positional.Count != 1)
@@ -396,6 +440,8 @@ static void Usage()
                         [--out <dir>] [--apply] [--validate] [--base-env <file>] [--assets <dir>]
                         [--install-prefix <dir>] [--registry <dir>] [--host <name>]
       ta-install recover --root <dir> [--registry <dir>]
+      ta-install backup --root <dir> --installation <id> --target <dir> --period <key>
+      ta-install restore --root <dir> --installation <id> --bundle <file> --recovery-key-file <file>
       ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
                                 [--media-mtx true|false | --no-mediamtx] [--output <manifest.json>]
     """);

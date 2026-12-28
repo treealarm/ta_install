@@ -45,6 +45,45 @@ public static class InfrastructureProvisioner
           : throw new ManifestException($"instance '{instance.Key}' has no secret reference for {secretName}");
         EnsureRole(connection, role, rolePassword);
         EnsureDatabase(connection, dbName, role);
+        EnsureExtensions(connection, dbName, dbKey, host, port, user, password);
+      }
+    }
+  }
+
+  /// <summary>
+  /// PostGIS and pgvector are not trusted extensions: the database owner cannot create them from
+  /// the service migration. The administrative provisioning step creates them in the database
+  /// that needs them, so the service's own role runs its idempotent CREATE EXTENSION as a no-op.
+  /// </summary>
+  private static void EnsureExtensions(
+    NpgsqlConnection _, string database, string dbKey, string host, int port, string user, string password)
+  {
+    var extensions = dbKey switch
+    {
+      "map" => new[] { "postgis", "pg_trgm" },
+      "analytics" => new[] { "vector" },
+      "cfg" => new[] { "pgcrypto", "pg_trgm" },
+      _ => Array.Empty<string>(),
+    };
+    if (extensions.Length == 0) return;
+    var builder = new NpgsqlConnectionStringBuilder
+    {
+      Host = host, Port = port, Username = user, Password = password,
+      Database = database, Pooling = false, Timeout = 10,
+    };
+    using var connection = new NpgsqlConnection(builder.ConnectionString);
+    connection.Open();
+    foreach (var extension in extensions)
+    {
+      try
+      {
+        using var create = new NpgsqlCommand($"CREATE EXTENSION IF NOT EXISTS {QuoteIdentifier(extension)};", connection);
+        create.ExecuteNonQuery();
+      }
+      catch (PostgresException ex)
+      {
+        throw new ManifestException(
+          $"database '{database}' needs the '{extension}' extension, which the provisioning PostgreSQL could not create: {ex.MessageText}");
       }
     }
   }

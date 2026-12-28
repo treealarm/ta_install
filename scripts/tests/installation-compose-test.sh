@@ -33,9 +33,8 @@ check() { local what=$1; shift; if "$@"; then ok "$what"; else fail "$what"; fi;
 cd "$ROOT"
 command -v docker >/dev/null || fail "docker is required"
 docker compose version >/dev/null 2>&1 || fail "docker compose is required"
-if ! docker image inspect treealarm/postgres:latest >/dev/null 2>&1; then
-  docker tag postgis/postgis:latest treealarm/postgres:latest >/dev/null \
-    || fail "treealarm/postgres:latest is missing and postgis/postgis:latest cannot be tagged as it"
+if ! docker image inspect "${TAVMS_TEST_POSTGRES_IMAGE:-treealarm/postgres:latest}" >/dev/null 2>&1; then
+  fail "treealarm/postgres:latest is missing: build the deployment PostgreSQL image (PostGIS + pgvector) first"
 fi
 
 dotnet build tools/TaVms.Install/TaVms.Install.csproj -c Release --nologo >/dev/null
@@ -130,15 +129,20 @@ check "keycloak 1 serves only its own realm" test \
   "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$K1/realms/tavms-ta3/.well-known/openid-configuration")" = 404
 check "keycloak 3 serves only its own realm" test \
   "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$K3/realms/tavms-ta1/.well-known/openid-configuration")" = 404
+K1P=$(cat "$WORK/root/instances/ta1/secrets/keycloak-realm-admin.password")
+K3P=$(cat "$WORK/root/instances/ta3/secrets/keycloak-realm-admin.password")
+check "realm admin secret differs from Keycloak master admin secret" test \
+  "$K1P" != "$(cat "$WORK/root/instances/ta1/secrets/keycloak-admin.password")"
+check "realm admin secret is not the template's known password" test "$K1P" != admin
 T1=$(curl -sS -X POST "http://127.0.0.1:$K1/realms/tavms-ta1/protocol/openid-connect/token" \
-  -d grant_type=password -d client_id=web-ta1 -d username=admin -d password=admin | jq -r '.access_token // empty')
+  -d grant_type=password -d client_id=web-ta1 -d username=admin -d password="$K1P" | jq -r '.access_token // empty')
 T3=$(curl -sS -X POST "http://127.0.0.1:$K3/realms/tavms-ta3/protocol/openid-connect/token" \
-  -d grant_type=password -d client_id=web-ta3 -d username=admin -d password=admin | jq -r '.access_token // empty')
+  -d grant_type=password -d client_id=web-ta3 -d username=admin -d password="$K3P" | jq -r '.access_token // empty')
 check "keycloak 1 issued a token for realm tavms-ta1" test -n "$T1"
 check "keycloak 3 issued a token for realm tavms-ta3" test -n "$T3"
 check "keycloak 1 refuses another slot's client" test \
   "$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$K1/realms/tavms-ta1/protocol/openid-connect/token" \
-    -d grant_type=password -d client_id=web-ta3 -d username=admin -d password=admin)" = 401
+    -d grant_type=password -d client_id=web-ta3 -d username=admin -d password="$K1P")" = 401
 check "slot ta1 web points at its own Keycloak hostname" \
   grep -q "http://keycloak-ta1:8080" "$WORK/root/instances/ta1/compose.yml"
 check "slot ta3 web points at its own Keycloak hostname" \

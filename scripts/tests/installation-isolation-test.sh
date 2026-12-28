@@ -39,7 +39,7 @@ CLI=(dotnet tools/TaVms.Install/bin/Release/net10.0/ta-install.dll)
 
 docker run -d --name "$PG_NAME" \
   -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD="$PG_PASS" -e POSTGRES_DB=postgres \
-  -p "127.0.0.1:$PG_PORT:5432" postgis/postgis:latest >/dev/null
+  -p "127.0.0.1:$PG_PORT:5432" ${TAVMS_TEST_POSTGRES_IMAGE:-treealarm/postgres:latest} >/dev/null
 docker run -d --name "$RMQ_NAME" \
   -e RABBITMQ_DEFAULT_USER="$RMQ_USER" -e RABBITMQ_DEFAULT_PASS="$RMQ_PASS" \
   -p "127.0.0.1:$RMQ_MGMT_PORT:15672" rabbitmq:management >/dev/null

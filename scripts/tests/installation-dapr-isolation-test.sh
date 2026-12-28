@@ -59,7 +59,7 @@ RMQ2_MGMT=$(jq -r '.resources.ports["rabbitmq-management"]' "$WORK/plan2.json")
 start_pg() {
   local name=$1 port=$2
   docker run -d --name "$name" -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD="$ADMIN_PW" \
-    -e POSTGRES_DB=postgres -p "127.0.0.1:$port:5432" postgis/postgis:latest >/dev/null
+    -e POSTGRES_DB=postgres -p "127.0.0.1:$port:5432" ${TAVMS_TEST_POSTGRES_IMAGE:-treealarm/postgres:latest} >/dev/null
   for _ in $(seq 1 60); do
     docker exec "$name" pg_isready -U postgres -q >/dev/null 2>&1 && return 0
     sleep 1

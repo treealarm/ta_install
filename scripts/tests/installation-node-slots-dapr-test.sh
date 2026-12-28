@@ -51,7 +51,7 @@ RMQ_PORT=$(jq -r '.resources.ports.rabbitmq' "$M")
 MGMT_PORT=$(jq -r '.resources.ports["rabbitmq-management"]' "$M")
 
 docker run -d --name "$PG" -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=adminpw \
-  -e POSTGRES_DB=postgres -p "127.0.0.1:$PG_PORT:5432" postgis/postgis:latest >/dev/null
+  -e POSTGRES_DB=postgres -p "127.0.0.1:$PG_PORT:5432" ${TAVMS_TEST_POSTGRES_IMAGE:-treealarm/postgres:latest} >/dev/null
 docker run -d --name "$RMQ" -e RABBITMQ_DEFAULT_USER=admin -e RABBITMQ_DEFAULT_PASS=adminpw \
   -p "127.0.0.1:$RMQ_PORT:5672" -p "127.0.0.1:$MGMT_PORT:15672" rabbitmq:management >/dev/null
 for _ in $(seq 1 60); do docker exec "$PG" pg_isready -U postgres -q >/dev/null 2>&1 && break; sleep 1; done
