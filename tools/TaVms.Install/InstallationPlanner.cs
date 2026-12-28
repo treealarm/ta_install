@@ -140,6 +140,15 @@ public static class InstallationPlanner
 
     if (planInstances.Count > 1 && planInstances.Count(i => i.Role == "site") > 1)
       throw new ManifestException("an installation has one site at most");
+    // VmsCfg on a site reads the node registry from MEDIA_SERVER_PAIRS; a manifest's site gets
+    // the pairs of every node in the same installation.
+    var manifestNodePairs = planInstances.Where(i => i.Role == "node" &&
+        !string.IsNullOrEmpty(i.MediaServerPair)).Select(i => i.MediaServerPair!).ToList();
+    if (manifestNodePairs.Count > 0)
+    {
+      foreach (var sitePlan in planInstances.Where(i => i.Role == "site"))
+        sitePlan.Env["MEDIA_SERVER_PAIRS"] = string.Join(",", manifestNodePairs);
+    }
 
     if (newInfrastructure)
     {
@@ -548,7 +557,7 @@ public static class InstallationPlanner
     var roles = new SortedDictionary<string, string>(StringComparer.Ordinal);
     var dbKeys = role == "site"
       ? new[] { "cfg", "map", "analytics", "state", "keycloak" }
-      : new[] { "fs", "state" };
+      : new[] { "fs", "state", "analytics" };
     var dbBases = new Dictionary<string, string>(StringComparer.Ordinal)
     {
       ["cfg"] = "ta_cfg", ["map"] = "ta_map", ["analytics"] = "ta_analytics",

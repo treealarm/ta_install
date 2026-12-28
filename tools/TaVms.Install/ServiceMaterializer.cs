@@ -29,10 +29,16 @@ public static class ServiceMaterializer
     if (key.StartsWith("POSTGRES_", StringComparison.Ordinal) ||
         key.StartsWith("RABBITMQ_", StringComparison.Ordinal) ||
         key.StartsWith("KEYCLOAK_", StringComparison.Ordinal) ||
-        key.StartsWith("DAPR_", StringComparison.Ordinal) ||
         key.StartsWith("TAVMS_", StringComparison.Ordinal) ||
         key.StartsWith("VMS_MTX_", StringComparison.Ordinal))
       return false;
+    if (key.StartsWith("DAPR_", StringComparison.Ordinal))
+    {
+      // App-id variables are configuration; tokens, ports and addresses are per instance/sidecar.
+      return key is "DAPR_STATE_STORE_NAME" ||
+             key.EndsWith("_APP_ID", StringComparison.Ordinal) ||
+             key.EndsWith("_APP_IDS", StringComparison.Ordinal);
+    }
     foreach (var secret in new[] { "PASS", "SECRET", "TOKEN", "_KEY", "SIGNING", "COOKIE" })
     {
       if (key.Contains(secret, StringComparison.OrdinalIgnoreCase)) return false;
@@ -134,6 +140,9 @@ public static class ServiceMaterializer
       env[platformService.PortVariable] = appPort.ToString();
     if (service.Key == "roitrc" && instance.Paths.TryGetValue("root", out var instanceRoot))
       env["ROI_ALLOWED_ROOTS"] = instanceRoot;
+    if (instance.Role == "node" && !string.IsNullOrEmpty(instance.ServerId) &&
+        service.Key is "vmsonvif" or "vmsonvif-actors" or "vmsanalytics")
+      env["OWN_SERVER_ID"] = instance.ServerId;
 
     // Only the service that seeds the MediaMTX row gets its credentials; every other service
     // reads the row from VmsCfg. A site without a local MediaMTX has none.
@@ -179,6 +188,8 @@ public static class ServiceMaterializer
         }
       }
     }
+    if (service.Key == "web-vms" && secrets.TryGetValue("VMS_WHEP_SESSION_KEY", out var whepKey))
+      env["VMS_WHEP_SESSION_KEY"] = whepKey;
     if (service.Key == "web-vms" && instance.Keycloak.TryGetValue("realm", out var realm) &&
         instance.Keycloak.TryGetValue("client", out var client))
     {
@@ -371,6 +382,7 @@ public static class ServiceMaterializer
     if (!instance.Databases.TryGetValue("keycloak", out var db)) return null;
     return new SortedDictionary<string, string>(StringComparer.Ordinal)
     {
+      ["KC_DB"] = "postgres",
       ["KC_DB_URL"] = $"jdbc:postgresql://127.0.0.1:{plan.Resources.Ports["postgres"]}/{db}",
       ["KC_DB_USERNAME"] = instance.DatabaseRoles["keycloak"],
       ["KC_DB_PASSWORD"] = secrets["POSTGRES_KEYCLOAK_PASSWORD"],
@@ -379,6 +391,7 @@ public static class ServiceMaterializer
       ["KC_HTTP_PORT"] = instance.Ports["keycloak.http"].ToString(),
       ["KC_HOSTNAME_STRICT"] = "false",
       ["KC_CACHE"] = "local",
+      ["JAVA_OPTS_KC_HEAP"] = "-Xms64m -Xmx512m",
       ["KC_BOOTSTRAP_ADMIN_USERNAME"] = instance.Keycloak["adminUsername"],
       ["KC_BOOTSTRAP_ADMIN_PASSWORD"] = secrets["KEYCLOAK_ADMIN_PASSWORD"],
       ["KEYCLOAK_REALM_NAME"] = instance.Keycloak["realm"],

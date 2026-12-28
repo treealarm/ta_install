@@ -137,6 +137,7 @@
         "KEYCLOAK_CLIENT_ID": "web-ta1",
         "KEYCLOAK_PORT": "21160",
         "KEYCLOAK_REALM_NAME": "tavms-ta1",
+        "MEDIA_SERVER_PAIRS": "vms-east:vmsfs-east:vmsonvif-east:vmslogger-east:roitrc-east:vmsanalytics-east,vms-west:vmsfs-west:vmsonvif-west:vmslogger-west:roitrc-west:vmsanalytics-west",
         "POSTGRES_ANALYTICS_DB": "ta_analytics_ta1",
         "POSTGRES_ANALYTICS_USER": "tavms_ta1_analytics",
         "POSTGRES_CFG_DB": "ta_cfg_ta1",
@@ -596,10 +597,12 @@
         "windowsService": "TaVmsHost-ta2"
       },
       "databases": {
+        "analytics": "ta_analytics_ta2",
         "fs": "ta_fs_ta2",
         "state": "ta_state_ta2"
       },
       "databaseRoles": {
+        "analytics": "tavms_ta2_analytics",
         "fs": "tavms_ta2_fs",
         "state": "tavms_ta2_state"
       },
@@ -621,6 +624,8 @@
       "env": {
         "DAPR_STATE_STORE_NAME": "statestore",
         "MEDIA_SERVER_PAIRS": "vms-east:vmsfs-east:vmsonvif-east:vmslogger-east:roitrc-east:vmsanalytics-east",
+        "POSTGRES_ANALYTICS_DB": "ta_analytics_ta2",
+        "POSTGRES_ANALYTICS_USER": "tavms_ta2_analytics",
         "POSTGRES_FS_DB": "ta_fs_ta2",
         "POSTGRES_FS_USER": "tavms_ta2_fs",
         "POSTGRES_STATE_DB": "ta_state_ta2",
@@ -660,6 +665,7 @@
         "DAPR_API_TOKEN_VMSLOGGER": "instances/ta2/secrets/dapr/vmslogger.api-token",
         "DAPR_API_TOKEN_VMSONVIF": "instances/ta2/secrets/dapr/vmsonvif.api-token",
         "DAPR_API_TOKEN_VMSONVIF_ACTORS": "instances/ta2/secrets/dapr/vmsonvif-actors.api-token",
+        "POSTGRES_ANALYTICS_PASSWORD": "instances/ta2/secrets/db-analytics.password",
         "POSTGRES_FS_PASSWORD": "instances/ta2/secrets/db-fs.password",
         "POSTGRES_STATE_PASSWORD": "instances/ta2/secrets/db-state.password",
         "RABBITMQ_DEFAULT_PASS": "instances/ta2/secrets/rabbitmq.password",
@@ -674,7 +680,7 @@
           "placement": false,
           "needsData": true,
           "needsStorage": true,
-          "needsExports": false
+          "needsExports": true
         },
         {
           "key": "vmsfs",
@@ -823,6 +829,12 @@
           "service": "vms",
           "source": "instances/ta2/data",
           "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vms",
+          "source": "instances/ta2/exports",
+          "target": "/var/lib/ta-vms/exports",
           "mode": "rw"
         },
         {
@@ -1142,10 +1154,12 @@
         "windowsService": "TaVmsHost-ta3"
       },
       "databases": {
+        "analytics": "ta_analytics_ta3",
         "fs": "ta_fs_ta3",
         "state": "ta_state_ta3"
       },
       "databaseRoles": {
+        "analytics": "tavms_ta3_analytics",
         "fs": "tavms_ta3_fs",
         "state": "tavms_ta3_state"
       },
@@ -1167,6 +1181,8 @@
       "env": {
         "DAPR_STATE_STORE_NAME": "statestore",
         "MEDIA_SERVER_PAIRS": "vms-west:vmsfs-west:vmsonvif-west:vmslogger-west:roitrc-west:vmsanalytics-west",
+        "POSTGRES_ANALYTICS_DB": "ta_analytics_ta3",
+        "POSTGRES_ANALYTICS_USER": "tavms_ta3_analytics",
         "POSTGRES_FS_DB": "ta_fs_ta3",
         "POSTGRES_FS_USER": "tavms_ta3_fs",
         "POSTGRES_STATE_DB": "ta_state_ta3",
@@ -1206,6 +1222,7 @@
         "DAPR_API_TOKEN_VMSLOGGER": "instances/ta3/secrets/dapr/vmslogger.api-token",
         "DAPR_API_TOKEN_VMSONVIF": "instances/ta3/secrets/dapr/vmsonvif.api-token",
         "DAPR_API_TOKEN_VMSONVIF_ACTORS": "instances/ta3/secrets/dapr/vmsonvif-actors.api-token",
+        "POSTGRES_ANALYTICS_PASSWORD": "instances/ta3/secrets/db-analytics.password",
         "POSTGRES_FS_PASSWORD": "instances/ta3/secrets/db-fs.password",
         "POSTGRES_STATE_PASSWORD": "instances/ta3/secrets/db-state.password",
         "RABBITMQ_DEFAULT_PASS": "instances/ta3/secrets/rabbitmq.password"
@@ -1218,7 +1235,7 @@
           "placement": false,
           "needsData": true,
           "needsStorage": true,
-          "needsExports": false
+          "needsExports": true
         },
         {
           "key": "vmsfs",
@@ -1367,6 +1384,12 @@
           "service": "vms",
           "source": "instances/ta3/data",
           "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vms",
+          "source": "instances/ta3/exports",
+          "target": "/var/lib/ta-vms/exports",
           "mode": "rw"
         },
         {

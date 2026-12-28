@@ -30,7 +30,7 @@ internal static class ServiceCatalog
 
   private static readonly ServiceDefinition[] NodeServices =
   [
-    new("vms", "node", "pair:server", "grpc", NeedsStorage: true),
+    new("vms", "node", "pair:server", "grpc", NeedsStorage: true, NeedsExports: true),
     new("vmsfs", "node", "pair:fs", "grpc", NeedsStorage: true, NeedsExports: true),
     new("vmsonvif", "node", "pair:onvif", "grpc", Placement: true),
     new("vmsonvif-actors", "node", "suffix:vmsonvif-actors", "http", Placement: true),

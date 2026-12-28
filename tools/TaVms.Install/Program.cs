@@ -123,6 +123,10 @@ try
         ? Path.GetFullPath(rootValue)
         : throw new ManifestException("--root is required for render");
       var outDir = options.TryGetValue("out", out var outValue) ? Path.GetFullPath(outValue) : root;
+      if (!string.Equals(outDir.TrimEnd(Path.DirectorySeparatorChar), root.TrimEnd(Path.DirectorySeparatorChar),
+            StringComparison.Ordinal))
+        throw new ManifestException(
+          "--out must equal --root: rendered files reference the installation root's absolute paths");
       var registryDir = RegistryDir(options);
       var registry = HostRegistry.Load(registryDir);
       var manifest = ManifestReader.ParseFile(positional[1]);

@@ -157,11 +157,15 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
         env[key] = value;
       docs.Add(SecretDoc(ns, $"tavms-{service.Key}-env",
         new SortedDictionary<string, string>(env, StringComparer.Ordinal)));
-      docs.Add(SecretDoc(ns, $"tavms-{service.Key}-dapr-token",
+      docs.Add(SecretDoc(ns, $"tavms-{service.Key}-api-token",
         new SortedDictionary<string, string>(StringComparer.Ordinal)
         {
-          ["dapr-api-token"] = secrets[$"DAPR_API_TOKEN_{upperKey}"],
-          ["app-api-token"] = secrets[$"APP_API_TOKEN_{upperKey}"],
+          ["token"] = secrets[$"DAPR_API_TOKEN_{upperKey}"],
+        }));
+      docs.Add(SecretDoc(ns, $"tavms-{service.Key}-app-token",
+        new SortedDictionary<string, string>(StringComparer.Ordinal)
+        {
+          ["token"] = secrets[$"APP_API_TOKEN_{upperKey}"],
         }));
       docs.Add(RenderAppDeployment(plan, instance, service, ns));
       docs.Add(RenderAppService(instance, service, ns));
@@ -172,9 +176,10 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
       var keycloakEnv = ServiceMaterializer.BuildKeycloakEnv(plan, instance, secrets)
         ?? throw new ManifestException($"site instance {instance.Key} has no keycloak environment");
       keycloakEnv["KC_DB_URL"] = $"jdbc:postgresql://{PostgresHost(plan)}:5432/{instance.Databases["keycloak"]}";
+      keycloakEnv["KC_DB"] = "postgres";
       keycloakEnv["KC_HTTP_HOST"] = "0.0.0.0";
       keycloakEnv["KC_HTTP_PORT"] = keycloakPort.ToString();
-      keycloakEnv["JAVA_OPTS_KC_HEAP"] = "-Xms64m -X512m";
+      keycloakEnv["JAVA_OPTS_KC_HEAP"] = "-Xms64m -Xmx512m";
       docs.Add(SecretDoc(ns, "keycloak-env", keycloakEnv));
       docs.Add(ConfigMapDoc(ns, "keycloak-realm", "realm.json", PlatformRenderers.RenderRealm(instance, context)));
       docs.Add(RenderKeycloakDeployment(instance, ns, keycloakPort));
@@ -217,14 +222,18 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     var env = new SortedDictionary<string, string>(StringComparer.Ordinal)
     {
       ["TAVMS_INSTANCE_ROOT"] = "/var/lib/ta-vms",
-      ["ROI_ALLOWED_ROOTS"] = "/var/lib/ta-vms",
       ["VMS_LOG_PATH"] = "/var/lib/ta-vms/logs",
+      ["TAVMS_DATA_DIR"] = "/var/lib/ta-vms/data",
+      ["VMS_STORAGE_BASE_PATH"] = "/var/lib/ta-vms/media_storage",
+      ["VMS_EXPORT_BASE_PATH"] = "/var/lib/ta-vms/exports",
+      ["TAVMS_SECRETS_DIR"] = "/var/lib/ta-vms/secrets",
+      ["TAVMS_DAPR_COMPONENTS"] = "/var/lib/ta-vms/dapr/components",
+      ["TAVMS_DAPR_RESOLVER"] = "/var/lib/ta-vms/dapr/nameresolution.db",
       ["DAPR_HTTP_PORT"] = "3500",
       ["DAPR_GRPC_PORT"] = "50001",
     };
-    if (service.NeedsData) env["TAVMS_DATA_DIR"] = "/var/lib/ta-vms/data";
-    if (service.NeedsStorage) env["VMS_STORAGE_BASE_PATH"] = "/var/lib/ta-vms/media_storage";
-    if (service.NeedsExports) env["VMS_EXPORT_BASE_PATH"] = "/var/lib/ta-vms/exports";
+    if (service.Key == "roitrc")
+      env["ROI_ALLOWED_ROOTS"] = "/var/lib/ta-vms";
     var dbKeys = ServiceMaterializer.DatabaseKeysFor(service.Key)
       .Where(instance.Databases.ContainsKey).ToList();
     if (dbKeys.Count > 0)
@@ -282,8 +291,8 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     sb.AppendLine($"        dapr.io/app-id: {PlatformRenderers.Quote(service.AppId)}");
     sb.AppendLine($"        dapr.io/app-port: {PlatformRenderers.Quote(appPort.ToString())}");
     sb.AppendLine($"        dapr.io/app-protocol: {PlatformRenderers.Quote(service.Protocol)}");
-    sb.AppendLine($"        dapr.io/api-token-secret: {PlatformRenderers.Quote($"tavms-{service.Key}-dapr-token")}");
-    sb.AppendLine($"        dapr.io/app-api-token-secret: {PlatformRenderers.Quote($"tavms-{service.Key}-dapr-token")}");
+    sb.AppendLine($"        dapr.io/api-token-secret: {PlatformRenderers.Quote($"tavms-{service.Key}-api-token")}");
+    sb.AppendLine($"        dapr.io/app-token-secret: {PlatformRenderers.Quote($"tavms-{service.Key}-app-token")}");
     sb.AppendLine("        dapr.io/log-level: \"info\"");
     sb.AppendLine("    spec:");
     sb.AppendLine("      containers:");
@@ -533,6 +542,23 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
       "  - protocol: TCP",
       "    port: 53",
     ]);
+    yield return NetworkPolicyDoc(ns, "allow-dapr-control-plane", null,
+    [
+      "egress:",
+      "- to:",
+      "  - namespaceSelector:",
+      "      matchLabels:",
+      "        kubernetes.io/metadata.name: dapr-system",
+      "  ports:",
+      "  - protocol: TCP",
+      "    port: 50005",
+      "  - protocol: TCP",
+      "    port: 50001",
+      "  - protocol: TCP",
+      "    port: 443",
+      "  - protocol: TCP",
+      "    port: 80",
+    ]);
     yield return NetworkPolicyDoc(ns, "allow-infrastructure", null,
     [
       "egress:",
@@ -768,7 +794,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
       sb.AppendLine("  podSelector:");
       sb.AppendLine($"    matchLabels: {{ {podSelector} }}");
     }
-    foreach (var line in body) sb.AppendLine(line);
+    foreach (var line in body) sb.AppendLine("  " + line);
     return sb.ToString().TrimEnd('\n');
   }
 
@@ -821,6 +847,12 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
           errors.Add($"{file.RelativePath}: namespace '{ns}' is not a DNS label");
         var key = $"{kind}/{ns ?? ""}/{name}";
         if (!seen.Add(key)) errors.Add($"{file.RelativePath}: duplicate {key}");
+        foreach (Match top in TopLevelKeyPattern().Matches(doc))
+        {
+          var topKey = top.Groups[1].Value;
+          if (topKey is not ("apiVersion" or "kind" or "metadata" or "spec" or "type" or "data" or "stringData"))
+            errors.Add($"{file.RelativePath}: {kind}/{name} has a top-level key '{topKey}' outside spec");
+        }
         objects.Add(new KubeObject(kind, ns ?? "", name, doc));
       }
     }
@@ -900,6 +932,9 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
 
   [GeneratedRegex(@"claimName:[ \t]*[""']?([^""'\s]+)")]
   private static partial Regex ClaimPattern();
+
+  [GeneratedRegex(@"^([A-Za-z][A-Za-z0-9_.-]*):", RegexOptions.Multiline)]
+  private static partial Regex TopLevelKeyPattern();
 
   private sealed record KubeObject(string Kind, string Namespace, string Name, string Yaml);
 }

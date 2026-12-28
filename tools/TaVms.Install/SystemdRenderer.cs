@@ -436,8 +436,9 @@ public sealed class SystemdRenderer : IPlatformRenderer
     var udp = new SortedSet<int>();
     foreach (var service in instance.Services)
     {
-      if (service.Key == "web-vms") continue; // the web UI is reached by the operator under its own auth
-      tcp.Add(instance.Ports[$"{service.Key}.app"]);
+      // The web UI's app port is reached by the operator under its own auth; its Dapr ports stay
+      // restricted like every other service's.
+      if (service.Key != "web-vms") tcp.Add(instance.Ports[$"{service.Key}.app"]);
       tcp.Add(instance.Ports[$"{service.Key}.dapr-http"]);
       tcp.Add(instance.Ports[$"{service.Key}.dapr-grpc"]);
       tcp.Add(instance.Ports[$"{service.Key}.dapr-internal"]);
@@ -566,6 +567,9 @@ public sealed class SystemdRenderer : IPlatformRenderer
         store.WriteFile(cookiePath, cookie + "\n", secret: true);
       }
 
+      foreach (var instance in plan.Instances.Where(i => i.Role == "site" &&
+                 i.Databases.ContainsKey("keycloak")))
+        store.EnsureDirectory($"instances/{instance.Slot}/keycloak", secret: false);
       var env = new SortedDictionary<string, string>(StringComparer.Ordinal)
       {
         ["HOME"] = context.Absolute(paths["rabbitmq"]),

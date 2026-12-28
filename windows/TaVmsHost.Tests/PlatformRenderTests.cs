@@ -209,8 +209,33 @@ public sealed class PlatformRenderTests
       Assert.Contains($"kind: {kind}", manifests);
     Assert.Contains("kind: NetworkPolicy", manifests);
     Assert.Contains("name: default-deny", manifests);
-    Assert.Contains("podSelector: {}", manifests);
+    Assert.Contains("spec:\n  podSelector: {}\n  policyTypes: [Ingress, Egress]", manifests);
+    Assert.Contains("name: allow-dapr-control-plane", manifests);
+    Assert.Contains("kubernetes.io/metadata.name: dapr-system", manifests);
     Assert.Contains($"namespace: {slotNs}", manifests);
+    // Every NetworkPolicy spec body is indented under spec, not emitted at column zero.
+    foreach (var doc in manifests.Split("\n---\n").Where(d => d.Contains("kind: NetworkPolicy", StringComparison.Ordinal)))
+    {
+      var spec = doc[(doc.IndexOf("\nspec:\n", StringComparison.Ordinal) + 7)..];
+      foreach (var line in spec.Split('\n').Where(l => l.Length > 0))
+        Assert.StartsWith("  ", line);
+    }
+    foreach (var service in site.Services)
+    {
+      var deployment = manifests.Split("\n---\n")
+        .Single(d => d.Contains("kind: Deployment", StringComparison.Ordinal) &&
+          d.Contains($"  name: {service.Key}\n", StringComparison.Ordinal) &&
+          d.Contains($"namespace: {slotNs}", StringComparison.Ordinal));
+      Assert.Contains($"dapr.io/api-token-secret: \"tavms-{service.Key}-api-token\"", deployment);
+      Assert.Contains($"dapr.io/app-token-secret: \"tavms-{service.Key}-app-token\"", deployment);
+      Assert.Equal(service.Key == "roitrc", deployment.Contains("ROI_ALLOWED_ROOTS", StringComparison.Ordinal));
+    }
+    var apiTokenSecret = manifests.Split("\n---\n").Single(d =>
+      d.Contains("kind: Secret", StringComparison.Ordinal) && d.Contains("  name: tavms-vmscfg-api-token\n", StringComparison.Ordinal));
+    Assert.Contains("  token: ", apiTokenSecret);
+    Assert.DoesNotContain("app-token", apiTokenSecret);
+    var nodeManifest = files.Single(f => f.RelativePath == KubernetesRenderer.InstanceManifestPath(plan.Instances.Single(i => i.Role == "node").Slot)).Content;
+    Assert.Contains("ROI_ALLOWED_ROOTS", nodeManifest);
     Assert.Contains(KubernetesRenderer.InfraNamespace(plan.InstallationId),
       files.Single(f => f.RelativePath == KubernetesRenderer.InfraManifestPath(plan.InstallationId)).Content);
     // Secrets are base64-encoded only.
@@ -235,6 +260,11 @@ public sealed class PlatformRenderTests
       ? new RenderedFile(f.RelativePath, manifests + "\n---\n" + manifests.Split("\n---\n")[0])
       : f).ToList();
     Assert.Throws<ManifestException>(() => KubernetesRenderer.Validate(duplicated, plan));
+    // An unknown top-level key on a document is rejected instead of being silently ignored.
+    var unknownKey = files.Select(f => f.RelativePath == KubernetesRenderer.InstanceManifestPath(site.Slot)
+      ? new RenderedFile(f.RelativePath, manifests + "\n---\nbogus: true\n")
+      : f).ToList();
+    Assert.Throws<ManifestException>(() => KubernetesRenderer.Validate(unknownKey, plan));
   }
 
   [Fact]

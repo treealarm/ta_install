@@ -192,14 +192,21 @@ public sealed class ComposeRenderer : IPlatformRenderer
   private static SortedDictionary<string, string> AppEnvironmentOverrides(
     InstallationPlan plan, InstanceStatePlan instance, PlannedService service, IReadOnlyList<MountSpec> mounts)
   {
-    var env = new SortedDictionary<string, string>(StringComparer.Ordinal);
-    var targets = mounts.Select(m => m.Target).ToHashSet(StringComparer.Ordinal);
-    if (targets.Contains(ContainerRoot + "/logs")) env["VMS_LOG_PATH"] = ContainerRoot + "/logs";
-    if (targets.Contains(ContainerRoot + "/data")) env["TAVMS_DATA_DIR"] = ContainerRoot + "/data";
-    if (targets.Contains(ContainerRoot + "/media_storage")) env["VMS_STORAGE_BASE_PATH"] = ContainerRoot + "/media_storage";
-    if (targets.Contains(ContainerRoot + "/exports")) env["VMS_EXPORT_BASE_PATH"] = ContainerRoot + "/exports";
-    env["TAVMS_INSTANCE_ROOT"] = ContainerRoot;
-    env["ROI_ALLOWED_ROOTS"] = ContainerRoot;
+    var env = new SortedDictionary<string, string>(StringComparer.Ordinal)
+    {
+      // Always replace the plan-relative paths with container paths: even a service that mounts
+      // no directory (VmsCfg) stores these paths in the database for the services that do.
+      ["VMS_LOG_PATH"] = ContainerRoot + "/logs",
+      ["TAVMS_DATA_DIR"] = ContainerRoot + "/data",
+      ["VMS_STORAGE_BASE_PATH"] = ContainerRoot + "/media_storage",
+      ["VMS_EXPORT_BASE_PATH"] = ContainerRoot + "/exports",
+      ["TAVMS_INSTANCE_ROOT"] = ContainerRoot,
+      ["TAVMS_SECRETS_DIR"] = "/run/secrets",
+      ["TAVMS_DAPR_COMPONENTS"] = "/dapr/components",
+      ["TAVMS_DAPR_RESOLVER"] = "/dapr/nameresolution.db",
+    };
+    if (service.Key == "roitrc")
+      env["ROI_ALLOWED_ROOTS"] = ContainerRoot;
 
     var dbKeys = ServiceMaterializer.DatabaseKeysFor(service.Key)
       .Where(instance.Databases.ContainsKey).ToList();
