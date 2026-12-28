@@ -83,13 +83,16 @@ try
       var provision = options.ContainsKey("provision");
       var checkHostPorts = !options.ContainsKey("no-check-host-ports");
       var failStep = Environment.GetEnvironmentVariable("TAVMS_INSTALL_TEST_FAIL_STEP");
+      var baseEnv = options.TryGetValue("base-env", out var baseEnvPath)
+        ? ReadEnvFile(baseEnvPath)
+        : null;
       var result = InstallationApplier.Apply(manifest, new ApplyOptions(
         registryDir, root, hostName, legacy, provision, checkHostPorts,
         StepHook: step =>
         {
           if (!string.IsNullOrEmpty(failStep) && step == failStep)
             throw new InvalidOperationException($"test hook: simulated failure after '{step}'");
-        }));
+        }, BaseEnv: baseEnv));
       if (options.TryGetValue("output", out var outputPath))
       {
         var dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
@@ -103,6 +106,96 @@ try
         profile = result.Plan.Profile,
         reusedExisting = result.ReusedExisting,
         instances = result.Plan.Instances.Select(i => new { role = i.Role, localName = i.LocalName, slot = i.Slot }),
+      }, new JsonSerializerOptions { WriteIndented = true }));
+      return 0;
+    }
+
+    case "render":
+    {
+      if (positional.Count != 2)
+        throw new ManifestException(
+          "usage: ta-install render <manifest.json> --platform compose|systemd|kubernetes|windows --root <dir> " +
+          "[--out <dir>] [--registry <dir>] [--host <name>] [--base-env <file>] [--assets <dir>] " +
+          "[--install-prefix <dir>] [--apply] [--check-host-ports]");
+      var platform = options.GetValueOrDefault("platform")
+        ?? throw new ManifestException("--platform is required for render: compose, systemd, kubernetes or windows");
+      var root = options.TryGetValue("root", out var rootValue)
+        ? Path.GetFullPath(rootValue)
+        : throw new ManifestException("--root is required for render");
+      var outDir = options.TryGetValue("out", out var outValue) ? Path.GetFullPath(outValue) : root;
+      var registryDir = RegistryDir(options);
+      var registry = HostRegistry.Load(registryDir);
+      var manifest = ManifestReader.ParseFile(positional[1]);
+      var hasStored = manifest.Instances?.Any(i => !string.IsNullOrEmpty(i.Slot) || i.Resources is not null) == true;
+      if (!hasStored && manifest.InstallationId is { Length: > 0 } declaredId)
+      {
+        var activePath = new SecretStore(root).Resolve($"installations/{declaredId}/manifest.json");
+        if (File.Exists(activePath))
+        {
+          var active = InstallationApplier.ReadManifestFile(activePath);
+          manifest = active;
+        }
+      }
+      var hostName = options.GetValueOrDefault("host") ?? Environment.MachineName;
+      var planResult = InstallationPlanner.Plan(manifest, registry, new PlannerOptions(
+        hostName,
+        LegacyImport: manifest.Instances?.Any(i => i.Legacy == true) == true,
+        AllowExistingInstallation: true,
+        PortPolicy: PortPolicy.FromHost(),
+        CheckHostPorts: options.ContainsKey("check-host-ports")));
+      var store = new SecretStore(root);
+      var baseEnv = options.TryGetValue("base-env", out var baseEnvPath) ? ReadEnvFile(baseEnvPath) : null;
+      var assetsDir = PlatformRenderers.FindAssetsDir(options.GetValueOrDefault("assets"));
+      var apply = options.ContainsKey("apply");
+      if (apply)
+      {
+        ServiceMaterializer.EnsureSecrets(planResult.Plan, store);
+        ServiceMaterializer.Materialize(planResult.Plan, store, baseEnv);
+        switch (platform)
+        {
+          case "compose":
+            ComposeMaterializer.Materialize(planResult.Plan, BuildContext(root, assetsDir, options, store, baseEnv), store);
+            break;
+          case "systemd":
+            SystemdRenderer.SystemdMaterializer.Materialize(planResult.Plan,
+              BuildContext(root, assetsDir, options, store, baseEnv), store);
+            break;
+          case "kubernetes":
+            KubernetesMaterializer.Materialize(planResult.Plan,
+              BuildContext(root, assetsDir, options, store, baseEnv), store);
+            break;
+          case "windows":
+            WindowsRenderer.WindowsMaterializer.Materialize(planResult.Plan,
+              BuildContext(root, assetsDir, options, store, baseEnv), store);
+            break;
+        }
+      }
+      var context = BuildContext(root, assetsDir, options, store, baseEnv);
+      var renderer = PlatformRenderers.For(platform);
+      var files = renderer.Render(planResult.Plan, context);
+      foreach (var file in files)
+      {
+        new SecretStore(outDir).WriteFile(file.RelativePath, file.Content,
+          secret: platform == "kubernetes" || file.RelativePath.StartsWith("instances/", StringComparison.Ordinal) &&
+            file.RelativePath.Contains("/dapr/", StringComparison.Ordinal));
+      }
+      if (options.ContainsKey("validate") && platform == "kubernetes")
+        KubernetesRenderer.Validate(files, planResult.Plan);
+      Console.WriteLine(JsonSerializer.Serialize(new
+      {
+        platform,
+        installationId = planResult.Plan.InstallationId,
+        profile = planResult.Plan.Profile,
+        outDir,
+        instances = planResult.Plan.Instances.Select(i => new
+        {
+          role = i.Role,
+          localName = i.LocalName,
+          slot = i.Slot,
+          mediaMtx = i.MediaMtx,
+          services = i.Services.Count,
+        }),
+        files = files.Select(f => f.RelativePath),
       }, new JsonSerializerOptions { WriteIndented = true }));
       return 0;
     }
@@ -245,6 +338,40 @@ static string RegistryDir(Dictionary<string, string> options)
     : "/var/lib/treealarm/registry";
 }
 
+static RenderContext BuildContext(
+  string root, string assetsDir, Dictionary<string, string> options, SecretStore store,
+  Dictionary<string, string>? baseEnv) => new()
+  {
+    Root = root,
+    InstallPrefix = options.GetValueOrDefault("install-prefix") ?? "/opt/treealarm/vms",
+    AssetsDir = assetsDir,
+    ReadSecret = store.TryReadSecret,
+    BaseEnv = baseEnv,
+  };
+
+static Dictionary<string, string> ReadEnvFile(string path)
+{
+  var env = new Dictionary<string, string>(StringComparer.Ordinal);
+  foreach (var raw in File.ReadAllLines(path))
+  {
+    var line = raw.Trim();
+    if (line.Length == 0 || line.StartsWith('#')) continue;
+    var eq = line.IndexOf('=');
+    if (eq <= 0) continue;
+    var key = line[..eq].Trim();
+    var value = line[(eq + 1)..].Trim();
+    if (value.Length >= 2 && (value[0] == '"' && value[^1] == '"' || value[0] == '\'' && value[^1] == '\''))
+      value = value[1..^1];
+    else
+    {
+      var comment = value.IndexOf(" #", StringComparison.Ordinal);
+      if (comment >= 0) value = value[..comment].TrimEnd();
+    }
+    env[key] = value;
+  }
+  return env;
+}
+
 static int ParseOption(Dictionary<string, string> options, string name, int fallback) =>
   options.TryGetValue(name, out var raw)
     ? int.TryParse(raw, out var value) ? value : throw new ManifestException($"--{name} must be an integer")
@@ -258,6 +385,11 @@ static void Usage()
     usage:
       ta-install validate <manifest.json>
       ta-install plan <manifest.json> [--registry <dir>] [--host <name>] [--import-legacy] [--allow-existing]
+      ta-install apply <manifest.json> --root <dir> [--registry <dir>] [--provision] [--base-env <file>]
+      ta-install render <manifest.json> --platform compose|systemd|kubernetes --root <dir>
+                        [--out <dir>] [--apply] [--validate] [--base-env <file>] [--assets <dir>]
+                        [--install-prefix <dir>] [--registry <dir>] [--host <name>]
+      ta-install recover --root <dir> [--registry <dir>]
       ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
                                 [--media-mtx true|false | --no-mediamtx] [--output <manifest.json>]
     """);

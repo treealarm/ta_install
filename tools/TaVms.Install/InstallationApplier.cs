@@ -10,7 +10,8 @@ public sealed record ApplyOptions(
   bool Provision = false,
   bool CheckHostPorts = true,
   Func<string, string?>? Environment = null,
-  Action<string>? StepHook = null);
+  Action<string>? StepHook = null,
+  IReadOnlyDictionary<string, string>? BaseEnv = null);
 
 public sealed record ApplyResult(
   string OperationId,
@@ -136,7 +137,7 @@ public static class InstallationApplier
 
     ServiceMaterializer.EnsureSecrets(planned.Plan, store);
     options.StepHook?.Invoke("secrets");
-    ServiceMaterializer.Materialize(planned.Plan, store);
+    ServiceMaterializer.Materialize(planned.Plan, store, options.BaseEnv);
     options.StepHook?.Invoke("materialized");
 
     if (options.Provision)

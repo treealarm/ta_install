@@ -476,7 +476,12 @@ public static class InstallationPlanner
       requiredOffsets.Add((ResourcePlanner.MetricsOffset + i, false));
     }
     if (role == "site") requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset, false)); // keycloak
-    if (hasPlacement) requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 1, false)); // placement
+    if (hasPlacement)
+    {
+      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 1, false)); // placement grpc
+      requiredOffsets.Add((ResourcePlanner.PlacementHealthzOffset, false));
+      requiredOffsets.Add((ResourcePlanner.PlacementMetricsOffset, false));
+    }
     if (role == "node" && mediaMtx)
     {
       requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 2, false)); // rtsp
@@ -500,7 +505,12 @@ public static class InstallationPlanner
       ports[$"{s.Key}.metrics"] = blockBase + ResourcePlanner.MetricsOffset + i;
     }
     if (role == "site") ports["keycloak.http"] = blockBase + ResourcePlanner.InstanceInfraOffset;
-    if (hasPlacement) ports["placement.grpc"] = blockBase + ResourcePlanner.InstanceInfraOffset + 1;
+    if (hasPlacement)
+    {
+      ports["placement.grpc"] = blockBase + ResourcePlanner.InstanceInfraOffset + 1;
+      ports["placement.healthz"] = blockBase + ResourcePlanner.PlacementHealthzOffset;
+      ports["placement.metrics"] = blockBase + ResourcePlanner.PlacementMetricsOffset;
+    }
     if (role == "node" && mediaMtx)
     {
       ports["mediamtx.rtsp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 2;

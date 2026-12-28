@@ -1,0 +1,294 @@
+using System.Text.Json;
+using TaVms.Install;
+
+namespace TaVmsHost.Tests;
+
+public sealed class PlatformRenderTests
+{
+  private const string LinuxRoot = "/srv/treealarm";
+  private const string WindowsRoot = @"C:\ProgramData\TreeAlarm\Instances";
+  private const string InstallPrefix = "/opt/treealarm/vms";
+
+  private static readonly string RepoRoot = FindRepoRoot();
+  private static readonly string RenderGoldens = Path.GetFullPath(
+    Path.Combine(GoldenFixtures.Root, "..", "render"));
+  private static readonly JsonSerializerOptions GoldenJson = new()
+  {
+    WriteIndented = true,
+    Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+  };
+
+  private static string FindRepoRoot()
+  {
+    for (var dir = new DirectoryInfo(GoldenFixtures.Root); dir is not null; dir = dir.Parent)
+    {
+      if (File.Exists(Path.Combine(dir.FullName, "tools", "TaVms.Install", "TaVms.Install.csproj")))
+        return dir.FullName;
+    }
+    throw new DirectoryNotFoundException("ta_install repository root not found");
+  }
+
+  private static InstallationPlan Plan(string fixture)
+  {
+    var manifest = ManifestReader.ParseFile(Path.Combine(GoldenFixtures.Root, $"{fixture}.json"));
+    return InstallationPlanner.Plan(manifest, new HostRegistryDocument(), new PlannerOptions("ignored")).Plan;
+  }
+
+  private static RenderContext Context(string platform) => new()
+  {
+    Root = platform == "windows" ? WindowsRoot : LinuxRoot,
+    InstallPrefix = InstallPrefix,
+    AssetsDir = Path.Combine(RepoRoot, "init_files"),
+    ReadSecret = relative => "golden-" + Path.GetFileName(relative),
+  };
+
+  private static Dictionary<string, string> RenderGolden(string platform, InstallationPlan plan) =>
+    PlatformRenderers.For(platform).Render(plan, Context(platform))
+      .Where(f => !f.RelativePath.EndsWith("/config/mediamtx.yml", StringComparison.Ordinal))
+      .OrderBy(f => f.RelativePath, StringComparer.Ordinal)
+      .ToDictionary(f => f.RelativePath, f => f.Content, StringComparer.Ordinal);
+
+  [Theory]
+  [InlineData("compose", "standalone")]
+  [InlineData("compose", "named-nodes")]
+  [InlineData("systemd", "standalone")]
+  [InlineData("systemd", "named-nodes")]
+  [InlineData("kubernetes", "standalone")]
+  [InlineData("kubernetes", "named-nodes")]
+  [InlineData("windows", "standalone")]
+  [InlineData("windows", "named-nodes")]
+  public void Renderer_matches_its_golden_fixture(string platform, string fixture)
+  {
+    var files = RenderGolden(platform, Plan(fixture));
+    var expected = File.ReadAllText(Path.Combine(RenderGoldens, $"{platform}-{fixture}.json"));
+    var actual = JsonSerializer.Serialize(files, GoldenJson) + "\n";
+    Assert.Equal(expected, actual);
+  }
+
+  [Fact]
+  public void Keycloak_realm_is_per_slot_and_assets_are_rendered_but_secrets_never_appear_in_cleartext()
+  {
+    var plan = Plan("standalone");
+    var site = plan.Instances.Single(i => i.Role == "site");
+    var node = plan.Instances.Single(i => i.Role == "node");
+    foreach (var platform in new[] { "compose", "systemd" })
+    {
+      var files = PlatformRenderers.For(platform).Render(plan, Context(platform)).ToList();
+      var realm = files.Single(f => f.RelativePath == $"instances/{site.Slot}/config/keycloak-realm.json").Content;
+      Assert.Contains($"\"realm\": \"{site.Keycloak["realm"]}\"", realm);
+      Assert.Contains($"\"clientId\": \"{site.Keycloak["client"]}\"", realm);
+      Assert.DoesNotContain("${KEYCLOAK_REALM_NAME}", realm);
+      var mediamtx = files.Single(f => f.RelativePath == $"instances/{node.Slot}/config/mediamtx.yml").Content;
+      Assert.Equal(File.ReadAllText(Path.Combine(RepoRoot, "init_files", "config", "mediamtx.yml")), mediamtx);
+      foreach (var file in files)
+        Assert.DoesNotContain("golden-", file.Content);
+    }
+    foreach (var platform in new[] { "kubernetes", "windows" })
+    {
+      foreach (var file in PlatformRenderers.For(platform).Render(plan, Context(platform)))
+        Assert.DoesNotContain("golden-", file.Content);
+    }
+  }
+
+  [Fact]
+  public void Disabling_mediamtx_removes_its_process_ports_and_kubernetes_objects()
+  {
+    var plan = Plan("named-nodes");
+    var east = plan.Instances.Single(i => i.LocalName == "east");
+    var west = plan.Instances.Single(i => i.LocalName == "west");
+    Assert.True(east.MediaMtx);
+    Assert.False(west.MediaMtx);
+    Assert.DoesNotContain(west.Ports.Keys, k => k.StartsWith("mediamtx.", StringComparison.Ordinal));
+    Assert.Contains("mediamtx.rtsp", east.Ports.Keys);
+
+    var compose = PlatformRenderers.For("compose").Render(plan, Context("compose")).ToDictionary(f => f.RelativePath);
+    var eastCompose = compose[$"instances/{east.Slot}/compose.yml"].Content;
+    var westCompose = compose[$"instances/{west.Slot}/compose.yml"].Content;
+    Assert.Contains($"mediamtx-{east.Slot}", eastCompose);
+    Assert.DoesNotContain("mediamtx", westCompose);
+    Assert.DoesNotContain(east.Ports["mediamtx.api"].ToString(), westCompose);
+
+    var systemd = PlatformRenderers.For("systemd").Render(plan, Context("systemd")).ToDictionary(f => f.RelativePath);
+    Assert.Contains($"instances/{east.Slot}/systemd/tavms-{east.Slot}-mediamtx.service", systemd.Keys);
+    Assert.DoesNotContain(systemd.Keys, k => k.StartsWith($"instances/{west.Slot}/", StringComparison.Ordinal) &&
+      k.Contains("mediamtx", StringComparison.Ordinal));
+
+    var kube = PlatformRenderers.For("kubernetes").Render(plan, Context("kubernetes")).ToDictionary(f => f.RelativePath);
+    var westKube = kube[KubernetesRenderer.InstanceManifestPath(west.Slot)].Content;
+    Assert.DoesNotContain($"mediamtx-{west.Slot}", westKube);
+    Assert.DoesNotContain(east.Ports["mediamtx.api"].ToString(), westKube);
+
+    var windows = PlatformRenderers.For("windows").Render(plan, Context("windows")).ToDictionary(f => f.RelativePath);
+    using var eastJson = JsonDocument.Parse(windows[WindowsRenderer.InstanceJsonPath(east.Slot)].Content);
+    using var westJson = JsonDocument.Parse(windows[WindowsRenderer.InstanceJsonPath(west.Slot)].Content);
+    Assert.True(eastJson.RootElement.GetProperty("mediaMtx").GetBoolean());
+    Assert.False(westJson.RootElement.GetProperty("mediaMtx").GetBoolean());
+  }
+
+  [Fact]
+  public void Compose_uses_one_project_network_and_volume_set_per_slot_and_a_separate_infrastructure_project()
+  {
+    var plan = Plan("standalone");
+    var files = PlatformRenderers.For("compose").Render(plan, Context("compose")).ToDictionary(f => f.RelativePath);
+    var infra = files[$"installations/{plan.InstallationId}/infrastructure/compose.yml"].Content;
+    Assert.Contains($"name: tavms-infra-{plan.InstallationId}", infra);
+    Assert.Contains($"name: tavms-infra-{plan.InstallationId}", infra);
+    Assert.Contains("127.0.0.1:", infra);
+
+    var infraNetwork = ComposeRenderer.InfraNetworkName(plan.InstallationId);
+    foreach (var instance in plan.Instances)
+    {
+      var slotCompose = files[$"instances/{instance.Slot}/compose.yml"].Content;
+      Assert.Contains($"name: {instance.Names["composeProject"]}", slotCompose);
+      Assert.Contains($"name: {instance.Names["composeProject"]}", slotCompose); // contour network
+      Assert.Contains($"name: {infraNetwork}", slotCompose);
+      Assert.Contains("external: true", slotCompose);
+      Assert.DoesNotContain("network_mode: \"host\"", slotCompose);
+      Assert.DoesNotContain("network_mode: host", slotCompose);
+      foreach (var other in plan.Instances.Where(i => i.Slot != instance.Slot))
+      {
+        Assert.DoesNotContain($"/instances/{other.Slot}/", slotCompose);
+        Assert.DoesNotContain(other.Names["composeProject"], slotCompose);
+      }
+      foreach (var service in instance.Services)
+      {
+        Assert.Contains($"instances/{instance.Slot}/config/{service.Key}.env", slotCompose);
+        Assert.Contains($"/instances/{instance.Slot}/config/{service.Key}.dapr.env", slotCompose);
+      }
+      Assert.Contains($"instances/{instance.Slot}/compose/dapr/components", slotCompose);
+    }
+  }
+
+  [Fact]
+  public void Systemd_runs_each_slot_under_its_own_user_and_blocks_neighbours_loopback_ports()
+  {
+    var plan = Plan("named-nodes");
+    var files = PlatformRenderers.For("systemd").Render(plan, Context("systemd")).ToDictionary(f => f.RelativePath);
+    foreach (var instance in plan.Instances)
+    {
+      var user = instance.Names["osUser"];
+      foreach (var (path, file) in files.Where(f => f.Key.StartsWith($"instances/{instance.Slot}/systemd/", StringComparison.Ordinal)))
+      {
+        if (path.EndsWith(".service", StringComparison.Ordinal) && !path.EndsWith("-firewall.service", StringComparison.Ordinal))
+          Assert.Contains($"User={user}", file.Content);
+        if (path.EndsWith(".service", StringComparison.Ordinal))
+          Assert.DoesNotContain("docker", file.Content, StringComparison.OrdinalIgnoreCase);
+        foreach (var other in plan.Instances.Where(i => i.Slot != instance.Slot))
+          Assert.DoesNotContain(other.Names["osUser"], file.Content);
+      }
+      var firewall = files[$"instances/{instance.Slot}/systemd/firewall.nft"].Content;
+      Assert.Contains($"meta skuid != \"{user}\"", firewall);
+      Assert.Contains("useradd --system", files[$"instances/{instance.Slot}/systemd/install.sh"].Content);
+    }
+    // The firewall of a slot lists its own app/dapr ports and never opens them to another user.
+    foreach (var instance in plan.Instances)
+    {
+      var firewall = files[$"instances/{instance.Slot}/systemd/firewall.nft"].Content;
+      foreach (var service in instance.Services.Where(s => s.Key != "web-vms"))
+        Assert.Contains(instance.Ports[$"{service.Key}.dapr-grpc"].ToString(), firewall);
+      var webPort = instance.Services.Any(s => s.Key == "web-vms")
+        ? instance.Ports["web-vms.app"].ToString()
+        : null;
+      if (webPort is not null)
+      {
+        Assert.DoesNotContain($" {webPort},", firewall);
+        Assert.DoesNotContain($" {webPort} }}", firewall);
+      }
+    }
+  }
+
+  [Fact]
+  public void Kubernetes_renders_namespace_scoped_resources_and_validator_rejects_broken_manifests()
+  {
+    var plan = Plan("standalone");
+    var files = PlatformRenderers.For("kubernetes").Render(plan, Context("kubernetes")).ToList();
+    var site = plan.Instances.Single(i => i.Role == "site");
+    var slotNs = KubernetesRenderer.InstanceNamespace(plan, site);
+    var manifests = files.Single(f => f.RelativePath == KubernetesRenderer.InstanceManifestPath(site.Slot)).Content;
+    foreach (var kind in new[] { "Namespace", "Secret", "PersistentVolumeClaim", "Service", "NetworkPolicy", "Deployment", "Component" })
+      Assert.Contains($"kind: {kind}", manifests);
+    Assert.Contains("kind: NetworkPolicy", manifests);
+    Assert.Contains("name: default-deny", manifests);
+    Assert.Contains("podSelector: {}", manifests);
+    Assert.Contains($"namespace: {slotNs}", manifests);
+    Assert.Contains(KubernetesRenderer.InfraNamespace(plan.InstallationId),
+      files.Single(f => f.RelativePath == KubernetesRenderer.InfraManifestPath(plan.InstallationId)).Content);
+    // Secrets are base64-encoded only.
+    var daprSecret = manifests.Split("\n---\n").Single(doc => doc.Contains("name: dapr-" + site.Slot));
+    Assert.Contains("statestore-connection-string:", daprSecret);
+    foreach (var line in daprSecret.Split('\n').Where(l => l.StartsWith("  statestore-connection-string:", StringComparison.Ordinal)))
+    {
+      var value = line[(line.IndexOf(':') + 1)..].Trim();
+      var decoded = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(value));
+      Assert.Contains($"postgres.{KubernetesRenderer.InfraNamespace(plan.InstallationId)}.svc.cluster.local", decoded);
+    }
+    Assert.DoesNotContain("golden-", manifests);
+
+    // Removing the namespace of a slot breaks its namespaced objects.
+    var withoutNamespace = files.Select(f => f.RelativePath == KubernetesRenderer.InstanceManifestPath(site.Slot)
+      ? new RenderedFile(f.RelativePath, string.Join("\n---\n",
+        manifests.Split("\n---\n").Where(doc => !doc.Contains("kind: Namespace"))))
+      : f).ToList();
+    Assert.Throws<ManifestException>(() => KubernetesRenderer.Validate(withoutNamespace, plan));
+    // Duplicating a document is rejected.
+    var duplicated = files.Select(f => f.RelativePath == KubernetesRenderer.InstanceManifestPath(site.Slot)
+      ? new RenderedFile(f.RelativePath, manifests + "\n---\n" + manifests.Split("\n---\n")[0])
+      : f).ToList();
+    Assert.Throws<ManifestException>(() => KubernetesRenderer.Validate(duplicated, plan));
+  }
+
+  [Fact]
+  public void Windows_renderer_assigns_distinct_names_pipes_directories_ports_and_rabbit_settings()
+  {
+    var plan = Plan("standalone");
+    var files = PlatformRenderers.For("windows").Render(plan, Context("windows")).ToDictionary(f => f.RelativePath);
+    var services = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    var pipes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    var ports = new HashSet<int>();
+    foreach (var instance in plan.Instances)
+    {
+      using var json = JsonDocument.Parse(files[WindowsRenderer.InstanceJsonPath(instance.Slot)].Content);
+      var root = json.RootElement;
+      Assert.Equal(instance.Role, root.GetProperty("role").GetString());
+      Assert.Equal(instance.Slot, root.GetProperty("slot").GetString());
+      var names = root.GetProperty("names");
+      var service = names.GetProperty("windowsService").GetString()!;
+      var pipe = names.GetProperty("controlPipe").GetString()!;
+      Assert.True(services.Add(service));
+      Assert.True(pipes.Add(pipe));
+      Assert.True(dirs.Add(root.GetProperty("paths").GetProperty("root").GetString()!));
+      Assert.Contains(instance.Slot, service);
+      Assert.Contains(instance.Slot, pipe);
+      Assert.StartsWith(WindowsRoot, root.GetProperty("paths").GetProperty("root").GetString());
+      Assert.DoesNotContain("golden-", root.GetRawText());
+      foreach (var port in root.GetProperty("ports").EnumerateObject())
+        Assert.True(ports.Add(port.Value.GetInt32()), $"duplicate port {port.Value.GetInt32()}");
+    }
+    var infra = files[WindowsRenderer.InfrastructureJsonPath(plan.InstallationId)].Content;
+    Assert.Contains(plan.Resources.Names["rabbitNodename"], infra);
+    Assert.Contains(plan.Resources.Names["postgresService"], infra);
+    var envConf = files[$"installations/{plan.InstallationId}/infrastructure/windows/rabbitmq-env-conf.bat"].Content;
+    Assert.Contains($"set RABBITMQ_NODENAME={plan.Resources.Names["rabbitNodename"]}", envConf);
+    Assert.Contains($"set ERL_EPMD_PORT={plan.Resources.Ports["epmd"]}", envConf);
+    Assert.Contains($"inet_dist_listen_min {plan.Resources.Ports["erlang-distribution"]}", envConf);
+    Assert.Contains("set HOME=", envConf);
+    Assert.DoesNotContain("golden-", envConf);
+    var pgConf = files[$"installations/{plan.InstallationId}/infrastructure/windows/tavms.conf"].Content;
+    Assert.Contains($"port = {plan.Resources.Ports["postgres"]}", pgConf);
+  }
+
+  [Fact]
+  public void Placement_health_and_metrics_ports_are_reserved_per_instance()
+  {
+    var plan = Plan("standalone");
+    var all = plan.Instances.SelectMany(i => i.Ports.Values).ToList();
+    Assert.Equal(all.Count, all.Distinct().Count());
+    foreach (var instance in plan.Instances)
+    {
+      Assert.True(instance.Ports.ContainsKey("placement.grpc"));
+      Assert.True(instance.Ports.ContainsKey("placement.healthz"));
+      Assert.True(instance.Ports.ContainsKey("placement.metrics"));
+    }
+  }
+}

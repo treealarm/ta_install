@@ -101,6 +101,10 @@ internal static class ResourcePlanner
   public const int MetricsOffset = 128;
   public const int InstanceInfraOffset = 160;
 
+  // Within an instance block, after the media ports.
+  public const int PlacementHealthzOffset = InstanceInfraOffset + 8;
+  public const int PlacementMetricsOffset = InstanceInfraOffset + 9;
+
   // Within the installation-wide infrastructure block.
   public const int InfrastructurePostgres = 0;
   public const int InfrastructureRabbitMq = 1;

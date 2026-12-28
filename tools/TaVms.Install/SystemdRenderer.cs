@@ -1,0 +1,603 @@
+using System.Text;
+
+namespace TaVms.Install;
+
+/// <summary>Renders native Linux systemd units from the same installation plan: one unit per
+/// process and slot, each running as the slot's own system user with only the paths it needs, plus
+/// installation-scoped PostgreSQL and RabbitMQ units, and an nftables file that keeps one slot's
+/// loopback app/Dapr ports reachable only by that slot's user. No Docker or Compose is involved.</summary>
+public sealed class SystemdRenderer : IPlatformRenderer
+{
+  public static readonly SystemdRenderer Instance = new();
+
+  private const string DaprBinary = "dapr/daprd";
+  private const string PlacementBinary = "dapr/placement";
+
+  public string Platform => "systemd";
+
+  public IReadOnlyList<RenderedFile> Render(InstallationPlan plan, RenderContext context)
+  {
+    var files = new List<RenderedFile>
+    {
+      new(InfraTargetPath(plan.InstallationId), RenderInfraTarget(plan)),
+      new(InfraPostgresUnitPath(plan.InstallationId), RenderInfraPostgres(plan, context)),
+      new(InfraRabbitMqUnitPath(plan.InstallationId), RenderInfraRabbitMq(plan, context)),
+      new(InfraPostgresInitPath(plan.InstallationId), RenderPostgresInit(plan, context)),
+      new(InfraInstallPath(plan.InstallationId), RenderInfraInstall(plan, context)),
+      new($"installations/{plan.InstallationId}/infrastructure/config/rabbitmq.conf",
+        RenderRabbitMqConfig(plan)),
+      new($"installations/{plan.InstallationId}/infrastructure/config/enabled_plugins", "[rabbitmq_management].\n"),
+    };
+
+    foreach (var instance in plan.Instances)
+    {
+      var dir = $"instances/{instance.Slot}/systemd";
+      var unitNames = new List<string>();
+      foreach (var service in instance.Services)
+      {
+        unitNames.Add(AppUnitName(instance, service));
+        files.Add(new($"{dir}/{AppUnitName(instance, service)}.service",
+          RenderAppUnit(plan, instance, service, context)));
+        unitNames.Add(SidecarUnitName(instance, service));
+        files.Add(new($"{dir}/{SidecarUnitName(instance, service)}.service",
+          RenderSidecarUnit(instance, service, context)));
+      }
+      if (instance.Services.Any(s => s.Placement) && instance.Ports.ContainsKey("placement.grpc"))
+      {
+        unitNames.Add(PlacementUnitName(instance));
+        files.Add(new($"{dir}/{PlacementUnitName(instance)}.service", RenderPlacementUnit(instance, context)));
+      }
+      if (instance.Role == "node" && instance.MediaMtx)
+      {
+        unitNames.Add(MediaMtxUnitName(instance));
+        files.Add(new($"{dir}/{MediaMtxUnitName(instance)}.service", RenderMediaMtxUnit(instance, context)));
+        files.Add(new($"instances/{instance.Slot}/config/mediamtx.yml", context.ReadAsset("config/mediamtx.yml")));
+      }
+      if (instance.Role == "site" && instance.Databases.ContainsKey("keycloak"))
+      {
+        unitNames.Add(KeycloakUnitName(instance));
+        files.Add(new($"{dir}/{KeycloakUnitName(instance)}.service", RenderKeycloakUnit(instance, context)));
+        files.Add(new($"instances/{instance.Slot}/config/keycloak-realm.json",
+          PlatformRenderers.RenderRealm(instance, context)));
+      }
+
+      files.Add(new($"{dir}/{FirewallUnitName(instance)}.service", RenderFirewallUnit(instance, context)));
+      files.Add(new($"{dir}/firewall.nft", RenderFirewallRules(instance)));
+      files.Add(new(InstanceTargetPath(instance.Slot), RenderInstanceTarget(plan, instance, unitNames)));
+      files.Add(new($"{dir}/install.sh",
+        RenderInstanceInstall(instance, context, unitNames)));
+    }
+    return files;
+  }
+
+  public static string InfraTargetPath(string installationId) =>
+    $"installations/{installationId}/infrastructure/systemd/tavms-infra-{installationId}.target";
+  public static string InfraPostgresUnitPath(string installationId) =>
+    $"installations/{installationId}/infrastructure/systemd/tavms-infra-{installationId}-postgres.service";
+  public static string InfraRabbitMqUnitPath(string installationId) =>
+    $"installations/{installationId}/infrastructure/systemd/tavms-infra-{installationId}-rabbitmq.service";
+  public static string InfraPostgresInitPath(string installationId) =>
+    $"installations/{installationId}/infrastructure/systemd/postgres-init.sh";
+  public static string InfraInstallPath(string installationId) =>
+    $"installations/{installationId}/infrastructure/systemd/install.sh";
+  public static string InfraRabbitMqEnvPath(string installationId) =>
+    $"installations/{installationId}/infrastructure/config/systemd-rabbitmq.env";
+  public static string InstanceTargetPath(string slot) => $"instances/{slot}/systemd/tavms-{slot}.target";
+
+  private static string AppUnitName(InstanceStatePlan instance, PlannedService service) =>
+    $"tavms-{instance.Slot}-{service.Key}";
+  private static string SidecarUnitName(InstanceStatePlan instance, PlannedService service) =>
+    $"tavms-{instance.Slot}-{service.Key}-dapr";
+  private static string PlacementUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-placement";
+  private static string MediaMtxUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-mediamtx";
+  private static string KeycloakUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-keycloak";
+  private static string FirewallUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-firewall";
+
+  private static string RenderInfraTarget(InstallationPlan plan)
+  {
+    var id = plan.InstallationId;
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS infrastructure for installation {id}",
+      $"Wants=tavms-infra-{id}-postgres.service tavms-infra-{id}-rabbitmq.service",
+      "After=network.target",
+      "",
+      "[Install]",
+      "WantedBy=multi-user.target",
+    ]);
+  }
+
+  private static string RenderInfraPostgres(InstallationPlan plan, RenderContext context)
+  {
+    var id = plan.InstallationId;
+    var names = plan.Resources.Names;
+    var paths = plan.Resources.Paths;
+    var port = plan.Resources.Ports["postgres"];
+    var data = context.Absolute(paths["postgres"]);
+    var bin = context.InstallPrefix.TrimEnd('/') + "/pgsql/bin";
+    var initScript = context.Absolute(InfraPostgresInitPath(id));
+    var runtime = $"tavms-pg-{id}";
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS PostgreSQL for installation {id}",
+      "After=network.target",
+      "PartOf=" + $"tavms-infra-{id}.target",
+      "",
+      "[Service]",
+      "Type=simple",
+      $"User={names["postgresOsUser"]}",
+      $"Group={names["postgresOsUser"]}",
+      $"ExecStartPre=/bin/sh {SystemdArg(initScript)}",
+      $"ExecStart={SystemdArg(bin + "/postgres")} -D {SystemdArg(data)} -p {port} " +
+        "-c listen_addresses=127.0.0.1 -c unix_socket_directories=/run/" + runtime,
+      $"RuntimeDirectory={runtime}",
+      "RuntimeDirectoryMode=0700",
+      "Restart=on-failure",
+      "NoNewPrivileges=true",
+      "PrivateTmp=true",
+      "ProtectSystem=strict",
+      "ProtectHome=yes",
+      $"ReadWritePaths={SystemdArg(data)} /run/{runtime}",
+    ]);
+  }
+
+  private static string RenderInfraRabbitMq(InstallationPlan plan, RenderContext context)
+  {
+    var id = plan.InstallationId;
+    var names = plan.Resources.Names;
+    var paths = plan.Resources.Paths;
+    var data = context.Absolute(paths["rabbitmq"]);
+    var logs = context.Absolute(paths["logs"]);
+    var envFile = context.Absolute(InfraRabbitMqEnvPath(id));
+    var prefix = context.InstallPrefix.TrimEnd('/');
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS RabbitMQ for installation {id}",
+      "After=network.target",
+      "PartOf=" + $"tavms-infra-{id}.target",
+      "",
+      "[Service]",
+      "Type=simple",
+      $"User={names["rabbitmqOsUser"]}",
+      $"Group={names["rabbitmqOsUser"]}",
+      $"WorkingDirectory={SystemdArg(data)}",
+      $"EnvironmentFile={SystemdArg(envFile)}",
+      $"ExecStart={SystemdArg(prefix + "/rabbitmq/sbin/rabbitmq-server")}",
+      "Restart=on-failure",
+      "NoNewPrivileges=true",
+      "PrivateTmp=true",
+      "ProtectSystem=strict",
+      "ProtectHome=yes",
+      $"ReadWritePaths={SystemdArg(data)} {SystemdArg(logs)}",
+    ]);
+  }
+
+  private static string RenderPostgresInit(InstallationPlan plan, RenderContext context)
+  {
+    var id = plan.InstallationId;
+    var paths = plan.Resources.Paths;
+    var data = context.Absolute(paths["postgres"]);
+    var secret = context.Absolute(paths["secrets"] + "/postgres-admin.password");
+    var bin = context.InstallPrefix.TrimEnd('/') + "/pgsql/bin";
+    return RenderText.Join([
+      "#!/bin/sh",
+      $"# Initialises the PostgreSQL cluster of installation {id} on its first start.",
+      "set -eu",
+      $"DATA={ShellQuote(data)}",
+      $"SECRET={ShellQuote(secret)}",
+      $"BIN={ShellQuote(bin)}",
+      "if [ ! -f \"$DATA/PG_VERSION\" ]; then",
+      "  PW=$(mktemp)",
+      "  trap 'rm -f \"$PW\"' EXIT",
+      "  cat \"$SECRET\" > \"$PW\"",
+      "  \"$BIN/initdb\" -D \"$DATA\" -U postgres --pwfile=\"$PW\" -E UTF8 --locale=C -A scram-sha-256",
+      "  rm -f \"$PW\"",
+      "fi",
+    ]);
+  }
+
+  private static string RenderRabbitMqConfig(InstallationPlan plan)
+  {
+    var ports = plan.Resources.Ports;
+    return RenderText.Join([
+      "# Generated by ta-install from the installation manifest.",
+      $"listeners.tcp.1 = 127.0.0.1:{ports["rabbitmq"]}",
+      "management.tcp.ip = 127.0.0.1",
+      $"management.tcp.port = {ports["rabbitmq-management"]}",
+    ]);
+  }
+
+  private static string RenderInfraInstall(InstallationPlan plan, RenderContext context)
+  {
+    var id = plan.InstallationId;
+    var names = plan.Resources.Names;
+    var paths = plan.Resources.Paths;
+    var unitDir = context.Absolute($"installations/{id}/infrastructure/systemd");
+    var pgData = context.Absolute(paths["postgres"]);
+    var rmqData = context.Absolute(paths["rabbitmq"]);
+    var logs = context.Absolute(paths["logs"]);
+    var secrets = context.Absolute(paths["secrets"]);
+    var config = context.Absolute($"installations/{id}/infrastructure/config");
+    return RenderText.Join([
+      "#!/bin/sh",
+      $"# Installs the shared infrastructure units of installation {id}. Run as root.",
+      "set -eu",
+      $"PGRUN={ShellQuote(names["postgresOsUser"])}",
+      $"RMQUSER={ShellQuote(names["rabbitmqOsUser"])}",
+      "for u in \"$PGRUN\" \"$RMQUSER\"; do",
+      "  id -u \"$u\" >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin \"$u\"",
+      "done",
+      $"chown -R \"$PGRUN:$PGRUN\" {ShellQuote(pgData)}",
+      $"chmod 0700 {ShellQuote(pgData)} {ShellQuote(secrets)}",
+      $"chown \"root:$PGRUN\" {ShellQuote(secrets + "/postgres-admin.password")}",
+      $"chmod 0640 {ShellQuote(secrets + "/postgres-admin.password")}",
+      $"chown -R \"$RMQUSER:$RMQUSER\" {ShellQuote(rmqData)} {ShellQuote(logs)} {ShellQuote(config)}",
+      $"chown root:\"$RMQUSER\" {ShellQuote(secrets + "/rabbitmq-admin.password")}",
+      $"chmod 0640 {ShellQuote(secrets + "/rabbitmq-admin.password")}",
+      $"install -m 0644 {ShellQuote(unitDir)}/*.service {ShellQuote(unitDir)}/*.target /etc/systemd/system/",
+      $"install -m 0755 {ShellQuote(unitDir + "/postgres-init.sh")} " +
+        "/etc/treealarm/postgres-init-" + id + ".sh 2>/dev/null || install -D -m 0755 " +
+        $"{ShellQuote(unitDir + "/postgres-init.sh")} /etc/treealarm/postgres-init-{id}.sh",
+      "systemctl daemon-reload",
+      $"systemctl enable tavms-infra-{id}.target",
+    ]);
+  }
+
+  private static string RenderAppUnit(
+    InstallationPlan plan, InstanceStatePlan instance, PlannedService service, RenderContext context)
+  {
+    var platform = PlatformCatalog.For(service.Key);
+    var prefix = context.InstallPrefix.TrimEnd('/');
+    var envFile = context.Absolute(instance.Paths["config"] + $"/{service.Key}.env");
+    var mounts = instance.Mounts.Where(m => m.Service == service.Key && m.Mode == "rw" &&
+      m.Target != "/run/secrets/env").Select(m => context.Absolute(m.Source)).Distinct().ToList();
+    var lines = new List<string>
+    {
+      "[Unit]",
+      $"Description=TreeAlarm VMS {instance.Slot} {service.Key} ({service.AppId})",
+      "After=network.target tavms-infra-" + plan.InstallationId + ".target",
+      "PartOf=" + $"tavms-{instance.Slot}.target",
+      "",
+      "[Service]",
+      "Type=simple",
+      $"User={instance.Names["osUser"]}",
+      $"Group={instance.Names["osUser"]}",
+      $"WorkingDirectory={SystemdArg(context.Absolute(instance.Paths["root"]))}",
+      $"EnvironmentFile={SystemdArg(envFile)}",
+      $"ExecStart={SystemdArg(prefix + "/" + platform.LinuxExecutable)}",
+      "Restart=on-failure",
+      "RestartSec=2s",
+      "NoNewPrivileges=true",
+      "PrivateTmp=true",
+      "ProtectSystem=strict",
+      "ProtectHome=yes",
+      "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+    };
+    if (mounts.Count > 0)
+      lines.Add("ReadWritePaths=" + string.Join(' ', mounts.Select(SystemdArg)));
+    lines.Add("[Install]");
+    lines.Add($"WantedBy=tavms-{instance.Slot}.target");
+    return RenderText.Join(lines);
+  }
+
+  private static string RenderSidecarUnit(
+    InstanceStatePlan instance, PlannedService service, RenderContext context)
+  {
+    var prefix = context.InstallPrefix.TrimEnd('/');
+    var root = context.Absolute($"instances/{instance.Slot}");
+    var envFile = context.Absolute(instance.Paths["config"] + $"/{service.Key}.dapr.env");
+    var components = context.Absolute(instance.Paths["components"]);
+    var config = context.Absolute(Path.GetDirectoryName(instance.Paths["components"])!.Replace('\\', '/') + "/config.yaml");
+    var appPort = instance.Ports[$"{service.Key}.app"];
+    var args = new List<string>
+    {
+      SystemdArg(prefix + "/" + DaprBinary),
+      "--app-id", service.AppId,
+      "--app-port", appPort.ToString(),
+      "--app-protocol", service.Protocol,
+      "--dapr-http-port", instance.Ports[$"{service.Key}.dapr-http"].ToString(),
+      "--dapr-grpc-port", instance.Ports[$"{service.Key}.dapr-grpc"].ToString(),
+      "--dapr-internal-grpc-port", instance.Ports[$"{service.Key}.dapr-internal"].ToString(),
+      "--dapr-listen-addresses", "127.0.0.1",
+      "--dapr-internal-grpc-listen-address", "127.0.0.1",
+      "--metrics-port", instance.Ports[$"{service.Key}.metrics"].ToString(),
+      "--metrics-listen-address", "127.0.0.1",
+      "--resources-path", SystemdArg(components),
+      "--config", SystemdArg(config),
+      "--log-level", "info",
+    };
+    if (service.Placement && instance.Ports.TryGetValue("placement.grpc", out var placementPort))
+    {
+      args.Add("--placement-host-address");
+      args.Add($"127.0.0.1:{placementPort}");
+    }
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS {instance.Slot} {service.AppId} Dapr sidecar",
+      $"After=tavms-{instance.Slot}-{service.Key}.service",
+      "PartOf=" + $"tavms-{instance.Slot}.target",
+      "",
+      "[Service]",
+      "Type=simple",
+      $"User={instance.Names["osUser"]}",
+      $"Group={instance.Names["osUser"]}",
+      $"WorkingDirectory={SystemdArg(root)}",
+      $"EnvironmentFile={SystemdArg(envFile)}",
+      "ExecStart=" + string.Join(' ', args),
+      "Restart=on-failure",
+      "RestartSec=2s",
+      "NoNewPrivileges=true",
+      "PrivateTmp=true",
+      "ProtectSystem=strict",
+      "ProtectHome=yes",
+      "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+      $"ReadWritePaths={SystemdArg(context.Absolute($"instances/{instance.Slot}/dapr"))}",
+      "[Install]",
+      $"WantedBy=tavms-{instance.Slot}.target",
+    ]);
+  }
+
+  private static string RenderPlacementUnit(InstanceStatePlan instance, RenderContext context)
+  {
+    var prefix = context.InstallPrefix.TrimEnd('/');
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS {instance.Slot} Dapr placement",
+      "After=network.target",
+      "PartOf=" + $"tavms-{instance.Slot}.target",
+      "",
+      "[Service]",
+      "Type=simple",
+      $"User={instance.Names["osUser"]}",
+      $"Group={instance.Names["osUser"]}",
+      $"ExecStart={SystemdArg(prefix + "/" + PlacementBinary)} --port {instance.Ports["placement.grpc"]} " +
+        "--listen-address 127.0.0.1 --healthz-port " + instance.Ports["placement.healthz"] +
+        " --healthz-listen-address 127.0.0.1 --metrics-port " + instance.Ports["placement.metrics"] +
+        " --metrics-listen-address 127.0.0.1",
+      "Restart=on-failure",
+      "RestartSec=2s",
+      "NoNewPrivileges=true",
+      "PrivateTmp=true",
+      "ProtectSystem=strict",
+      "ProtectHome=yes",
+      "[Install]",
+      $"WantedBy=tavms-{instance.Slot}.target",
+    ]);
+  }
+
+  private static string RenderMediaMtxUnit(InstanceStatePlan instance, RenderContext context)
+  {
+    var prefix = context.InstallPrefix.TrimEnd('/');
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS {instance.Slot} MediaMTX",
+      "After=network.target",
+      "PartOf=" + $"tavms-{instance.Slot}.target",
+      "",
+      "[Service]",
+      "Type=simple",
+      $"User={instance.Names["osUser"]}",
+      $"Group={instance.Names["osUser"]}",
+      $"EnvironmentFile={SystemdArg(context.Absolute(instance.Paths["config"] + "/mediamtx.env"))}",
+      $"ExecStart={SystemdArg(prefix + "/mediamtx/mediamtx")} " +
+        SystemdArg(context.Absolute($"instances/{instance.Slot}/config/mediamtx.yml")),
+      "Restart=on-failure",
+      "RestartSec=2s",
+      "NoNewPrivileges=true",
+      "PrivateTmp=true",
+      "ProtectSystem=strict",
+      "ProtectHome=yes",
+      $"ReadWritePaths={SystemdArg(context.Absolute(instance.Paths["logs"]))}",
+      "[Install]",
+      $"WantedBy=tavms-{instance.Slot}.target",
+    ]);
+  }
+
+  private static string RenderKeycloakUnit(InstanceStatePlan instance, RenderContext context)
+  {
+    var prefix = context.InstallPrefix.TrimEnd('/');
+    var root = context.Absolute($"instances/{instance.Slot}");
+    var realm = context.Absolute($"instances/{instance.Slot}/config/keycloak-realm.json");
+    var markerDir = root + "/keycloak";
+    var marker = markerDir + "/imported";
+    var kc = SystemdArg(prefix + "/keycloak/bin/kc.sh");
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS {instance.Slot} Keycloak ({instance.Keycloak["realm"]})",
+      "After=network.target tavms-infra-" + instance.InstallationId + ".target",
+      "PartOf=" + $"tavms-{instance.Slot}.target",
+      "",
+      "[Service]",
+      "Type=simple",
+      $"User={instance.Names["osUser"]}",
+      $"Group={instance.Names["osUser"]}",
+      $"WorkingDirectory={SystemdArg(markerDir)}",
+      $"EnvironmentFile={SystemdArg(context.Absolute(instance.Paths["config"] + "/keycloak.env"))}",
+      $"Environment=JAVA_HOME={context.InstallPrefix.TrimEnd('/')}/jre",
+      $"ExecStartPre=/bin/sh -c 'if [ ! -f \"{marker}\" ]; then {kc} import --file \"{realm}\" && mkdir -p \"{markerDir}\" && touch \"{marker}\"; fi'",
+      $"ExecStart={kc} start --optimized",
+      "Restart=on-failure",
+      "RestartSec=5s",
+      "NoNewPrivileges=true",
+      "PrivateTmp=true",
+      "ProtectSystem=strict",
+      "ProtectHome=yes",
+      $"ReadWritePaths={SystemdArg(markerDir)}",
+      "[Install]",
+      $"WantedBy=tavms-{instance.Slot}.target",
+    ]);
+  }
+
+  private static string RenderFirewallRules(InstanceStatePlan instance)
+  {
+    var tcp = new SortedSet<int>();
+    var udp = new SortedSet<int>();
+    foreach (var service in instance.Services)
+    {
+      if (service.Key == "web-vms") continue; // the web UI is reached by the operator under its own auth
+      tcp.Add(instance.Ports[$"{service.Key}.app"]);
+      tcp.Add(instance.Ports[$"{service.Key}.dapr-http"]);
+      tcp.Add(instance.Ports[$"{service.Key}.dapr-grpc"]);
+      tcp.Add(instance.Ports[$"{service.Key}.dapr-internal"]);
+      tcp.Add(instance.Ports[$"{service.Key}.metrics"]);
+    }
+    if (instance.Ports.TryGetValue("placement.grpc", out var placement))
+    {
+      tcp.Add(placement);
+      tcp.Add(instance.Ports["placement.healthz"]);
+      tcp.Add(instance.Ports["placement.metrics"]);
+    }
+    if (instance.Role == "site" && instance.Ports.TryGetValue("keycloak.http", out var kc))
+      tcp.Add(kc);
+    if (instance.MediaMtx)
+    {
+      tcp.Add(instance.Ports["mediamtx.rtsp"]);
+      tcp.Add(instance.Ports["mediamtx.webrtc"]);
+      tcp.Add(instance.Ports["mediamtx.api"]);
+      udp.Add(instance.Ports["mediamtx.rtp-udp"]);
+      udp.Add(instance.Ports["mediamtx.rtcp-udp"]);
+      udp.Add(instance.Ports["mediamtx.ice-udp"]);
+    }
+    var user = instance.Names["osUser"];
+    var lines = new List<string>
+    {
+      "# Generated by ta-install. Only this slot's system user (and root) may connect to its",
+      "# internal loopback ports; another local account is refused by the kernel.",
+      $"table inet {FirewallTable(instance)} {{",
+      "  chain output {",
+      "    type filter hook output priority filter; policy accept;",
+    };
+    if (tcp.Count > 0)
+      lines.Add($"    oifname \"lo\" meta skuid != {PlatformRenderers.Quote(user)} meta skuid != 0 tcp dport {{ {string.Join(", ", tcp)} }} drop");
+    if (udp.Count > 0)
+      lines.Add($"    oifname \"lo\" meta skuid != {PlatformRenderers.Quote(user)} meta skuid != 0 udp dport {{ {string.Join(", ", udp)} }} drop");
+    lines.Add("  }");
+    lines.Add("}");
+    return RenderText.Join(lines);
+  }
+
+  private static string FirewallTable(InstanceStatePlan instance) =>
+    "tavms_" + instance.Slot.Replace('-', '_');
+
+  private static string RenderFirewallUnit(InstanceStatePlan instance, RenderContext context)
+  {
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS {instance.Slot} loopback firewall rules",
+      "After=network.target",
+      "",
+      "[Service]",
+      "Type=oneshot",
+      "RemainAfterExit=yes",
+      "ExecStart=/usr/sbin/nft -f " +
+        SystemdArg(context.Absolute($"instances/{instance.Slot}/systemd/firewall.nft")),
+      $"ExecStop=-/usr/sbin/nft delete table inet {FirewallTable(instance)}",
+      "[Install]",
+      "WantedBy=multi-user.target",
+    ]);
+  }
+
+  private static string RenderInstanceTarget(
+    InstallationPlan plan, InstanceStatePlan instance, IReadOnlyList<string> unitNames)
+  {
+    var id = plan.InstallationId;
+    var all = unitNames.Append(FirewallUnitName(instance)).Select(n => n + ".service").ToList();
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS slot {instance.Slot} ({instance.Key})",
+      $"Wants=tavms-infra-{id}.target {string.Join(' ', all)}",
+      $"After=tavms-infra-{id}.target network.target",
+      "",
+      "[Install]",
+      "WantedBy=multi-user.target",
+    ]);
+  }
+
+  private static string RenderInstanceInstall(
+    InstanceStatePlan instance, RenderContext context, IReadOnlyList<string> unitNames)
+  {
+    var dir = context.Absolute($"instances/{instance.Slot}/systemd");
+    var root = context.Absolute($"instances/{instance.Slot}");
+    var user = instance.Names["osUser"];
+    var all = unitNames.Append(FirewallUnitName(instance))
+      .Concat([$"tavms-{instance.Slot}.target"]).ToList();
+    var enable = string.Join(' ', all);
+    return RenderText.Join([
+      "#!/bin/sh",
+      $"# Installs slot {instance.Slot} ({instance.Key}) as systemd units. Run as root.",
+      "set -eu",
+      $"USER={ShellQuote(user)}",
+      "id -u \"$USER\" >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin \"$USER\"",
+      $"chown -R \"$USER:$USER\" {ShellQuote(root)}",
+      $"chmod 0700 {ShellQuote(root)}",
+      $"install -m 0644 {ShellQuote(dir)}/*.service {ShellQuote(dir)}/*.target /etc/systemd/system/",
+      "systemctl daemon-reload",
+      $"systemctl enable {enable}",
+      $"systemctl start tavms-{instance.Slot}.target",
+    ]);
+  }
+
+  private static string SystemdArg(string value) =>
+    value.Any(c => char.IsWhiteSpace(c) || c == '"') ? PlatformRenderers.Quote(value) : value;
+
+  private static string ShellQuote(string value) => "'" + value.Replace("'", "'\"'\"'") + "'";
+
+  /// <summary>Writes the secret-bearing files systemd units need: infrastructure passwords and the
+  /// per-installation RabbitMQ cookie. The unit files themselves stay secret-free.</summary>
+  public static class SystemdMaterializer
+  {
+    public static void Materialize(InstallationPlan plan, RenderContext context, SecretStore store)
+    {
+      var id = plan.InstallationId;
+      var paths = plan.Resources.Paths;
+      var ports = plan.Resources.Ports;
+      var names = plan.Resources.Names;
+      var infraSecrets = paths["secrets"];
+      var postgresPassword = store.EnsureSecret($"{infraSecrets}/postgres-admin.password");
+      var rabbitPassword = store.EnsureSecret($"{infraSecrets}/rabbitmq-admin.password");
+      var cookiePath = $"{paths["rabbitmq"]}/.erlang.cookie";
+      var cookie = store.TryReadSecret(cookiePath);
+      if (cookie is null)
+      {
+        cookie = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToUpperInvariant();
+        store.WriteFile(cookiePath, cookie + "\n", secret: true);
+      }
+
+      var env = new SortedDictionary<string, string>(StringComparer.Ordinal)
+      {
+        ["HOME"] = context.Absolute(paths["rabbitmq"]),
+        ["RABBITMQ_NODENAME"] = names["rabbitNodename"],
+        ["RABBITMQ_NODE_PORT"] = ports["rabbitmq"].ToString(),
+        ["RABBITMQ_CONFIG_FILE"] = context.Absolute($"installations/{id}/infrastructure/config/rabbitmq.conf"),
+        ["RABBITMQ_ENABLED_PLUGINS_FILE"] = context.Absolute($"installations/{id}/infrastructure/config/enabled_plugins"),
+        ["RABBITMQ_MNESIA_BASE"] = context.Absolute(paths["rabbitmq"] + "/mnesia"),
+        ["RABBITMQ_LOG_BASE"] = context.Absolute(paths["logs"]),
+        ["RABBITMQ_LOGS"] = context.Absolute(paths["logs"] + "/rabbitmq.log"),
+        ["RABBITMQ_SASL_LOGS"] = context.Absolute(paths["logs"] + "/rabbitmq-sasl.log"),
+        ["ERLANG_HOME"] = context.InstallPrefix.TrimEnd('/') + "/erlang",
+        ["PATH"] = context.InstallPrefix.TrimEnd('/') + "/erlang/bin:/usr/local/bin:/usr/bin:/bin",
+        ["ERL_EPMD_ADDRESS"] = "127.0.0.1",
+        ["ERL_EPMD_PORT"] = ports["epmd"].ToString(),
+        ["SERVER_ADDITIONAL_ERL_ARGS"] =
+          $"-kernel inet_dist_use_interface {{127,0,0,1}} -kernel inet_dist_listen_min {ports["erlang-distribution"]} " +
+          $"-kernel inet_dist_listen_max {ports["erlang-distribution"]}",
+      };
+      store.WriteFile(SystemdRenderer.InfraRabbitMqEnvPath(id), ServiceMaterializer.FormatEnv(env), secret: true);
+
+      // The admin credentials the installer/provisioner needs, kept outside the app env files.
+      store.WriteFile($"{infraSecrets}/postgres-admin.env",
+        ServiceMaterializer.FormatEnv(new SortedDictionary<string, string>(StringComparer.Ordinal)
+        {
+          ["POSTGRES_USER"] = ComposeMaterializer.PostgresAdminUser,
+          ["POSTGRES_PASSWORD"] = postgresPassword,
+        }), secret: true);
+      store.WriteFile($"{infraSecrets}/rabbitmq-admin.env",
+        ServiceMaterializer.FormatEnv(new SortedDictionary<string, string>(StringComparer.Ordinal)
+        {
+          ["RABBITMQ_DEFAULT_USER"] = ComposeMaterializer.RabbitMqAdminUser(id),
+          ["RABBITMQ_DEFAULT_PASS"] = rabbitPassword,
+        }), secret: true);
+      _ = cookie;
+    }
+  }
+}
