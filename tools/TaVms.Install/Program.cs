@@ -61,8 +61,77 @@ try
       var hostName = options.GetValueOrDefault("host") ?? Environment.MachineName;
       var legacy = options.ContainsKey("import-legacy") || manifest.Instances?.Any(i => i.Legacy == true) == true;
       var result = InstallationPlanner.Plan(manifest, registry, new PlannerOptions(
-        hostName, LegacyImport: legacy, AllowExistingInstallation: options.ContainsKey("allow-existing")));
+        hostName, LegacyImport: legacy, AllowExistingInstallation: options.ContainsKey("allow-existing"),
+        PortPolicy: PortPolicy.FromHost(), CheckHostPorts: options.ContainsKey("check-host-ports")));
       Console.Write(PlanJson.Write(result.Plan));
+      return 0;
+    }
+
+    case "apply":
+    {
+      if (positional.Count != 2)
+        throw new ManifestException(
+          "usage: ta-install apply <manifest.json> --registry <dir> --root <dir> [--host <name>] " +
+          "[--import-legacy] [--provision] [--no-check-host-ports] [--output <manifest.json>]");
+      var manifest = ManifestReader.ParseFile(positional[1]);
+      var registryDir = RegistryDir(options);
+      var root = options.TryGetValue("root", out var rootValue)
+        ? Path.GetFullPath(rootValue)
+        : throw new ManifestException("--root is required for apply");
+      var hostName = options.GetValueOrDefault("host") ?? Environment.MachineName;
+      var legacy = options.ContainsKey("import-legacy");
+      var provision = options.ContainsKey("provision");
+      var checkHostPorts = !options.ContainsKey("no-check-host-ports");
+      var failStep = Environment.GetEnvironmentVariable("TAVMS_INSTALL_TEST_FAIL_STEP");
+      var result = InstallationApplier.Apply(manifest, new ApplyOptions(
+        registryDir, root, hostName, legacy, provision, checkHostPorts,
+        StepHook: step =>
+        {
+          if (!string.IsNullOrEmpty(failStep) && step == failStep)
+            throw new InvalidOperationException($"test hook: simulated failure after '{step}'");
+        }));
+      if (options.TryGetValue("output", out var outputPath))
+      {
+        var dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllText(outputPath, ManifestWriter.Write(result.Manifest));
+      }
+      Console.WriteLine(JsonSerializer.Serialize(new
+      {
+        operationId = result.OperationId,
+        installationId = result.Plan.InstallationId,
+        profile = result.Plan.Profile,
+        reusedExisting = result.ReusedExisting,
+        instances = result.Plan.Instances.Select(i => new { role = i.Role, localName = i.LocalName, slot = i.Slot }),
+      }, new JsonSerializerOptions { WriteIndented = true }));
+      return 0;
+    }
+
+    case "recover":
+    {
+      if (positional.Count != 1)
+        throw new ManifestException("usage: ta-install recover --registry <dir> --root <dir>");
+      var registryDir = RegistryDir(options);
+      var root = options.TryGetValue("root", out var rootValue)
+        ? Path.GetFullPath(rootValue)
+        : throw new ManifestException("--root is required for recover");
+      var result = InstallationApplier.Recover(registryDir, root);
+      foreach (var id in result.Completed) Console.WriteLine($"completed {id}");
+      foreach (var id in result.Aborted) Console.WriteLine($"aborted {id}");
+      if (result.Completed.Count == 0 && result.Aborted.Count == 0)
+        Console.WriteLine("nothing to recover");
+      return 0;
+    }
+
+    case "status":
+    {
+      var registryDir = RegistryDir(options);
+      var registry = HostRegistry.Load(registryDir);
+      Console.Write(JsonSerializer.Serialize(registry, new JsonSerializerOptions
+      {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+      }) + "\n");
       return 0;
     }
 

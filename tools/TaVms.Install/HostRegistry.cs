@@ -48,6 +48,8 @@ public sealed class HostRegistryDocument
       Kind = o.Kind,
       InstallationId = o.InstallationId,
       State = o.State,
+      StagingDir = o.StagingDir,
+      CreatedInstallation = o.CreatedInstallation,
     }).ToList(),
   };
 
@@ -174,6 +176,8 @@ public sealed class RegistryOperation
   public string Kind { get; set; } = "";
   public string InstallationId { get; set; } = "";
   public string State { get; set; } = Preparing;
+  public string? StagingDir { get; set; }
+  public bool CreatedInstallation { get; set; }
 }
 
 public static class ReservationKinds

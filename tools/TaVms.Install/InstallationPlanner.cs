@@ -3,7 +3,9 @@ namespace TaVms.Install;
 public sealed record PlannerOptions(
   string HostName,
   bool LegacyImport = false,
-  bool AllowExistingInstallation = false);
+  bool AllowExistingInstallation = false,
+  PortPolicy? PortPolicy = null,
+  bool CheckHostPorts = false);
 
 public sealed record InstallationPlanResult(
   InstallationPlan Plan,
@@ -23,6 +25,7 @@ public static class InstallationPlanner
     ArgumentNullException.ThrowIfNull(options);
 
     var overlay = registry.Clone();
+    var portPolicy = options.PortPolicy ?? PortPolicy.FromHost();
     var isExisting = input.Instances?.Any(i => !string.IsNullOrEmpty(i.Slot) || i.Resources is not null) == true;
     if (input.Profile is { Length: > 0 } && input.Instances is { Count: > 0 } &&
         input.Instances.Any(i => string.IsNullOrEmpty(i.Slot) && i.Resources is null))
@@ -129,7 +132,7 @@ public static class InstallationPlanner
       else
       {
         var (instancePlan, newManifest) = AllocateInstance(
-          draft, installationId, overlay);
+          draft, installationId, overlay, portPolicy, options.CheckHostPorts);
         planInstances.Add(instancePlan);
         normalizedInstances.Add(newManifest);
       }
@@ -140,7 +143,7 @@ public static class InstallationPlanner
 
     if (newInfrastructure)
     {
-      AllocateInstallationResources(plan, installationId, overlay, options);
+      AllocateInstallationResources(plan, installationId, overlay, options, portPolicy);
     }
     else if (storedInstallationResources is not null)
     {
@@ -194,7 +197,7 @@ public static class InstallationPlanner
   private static List<Draft> ExpandDrafts(ManifestDocument input, PlannerOptions options)
   {
     var result = new List<Draft>();
-    if (input.Profile is { Length: > 0 } profile)
+    if (input.Profile is { Length: > 0 } profile && input.Instances is not { Count: > 0 })
     {
       if (profile == "core")
         throw new ManifestException(
@@ -401,7 +404,8 @@ public static class InstallationPlanner
   }
 
   private static (InstanceStatePlan Plan, ManifestInstance Manifest) AllocateInstance(
-    Draft draft, string installationId, HostRegistryDocument overlay)
+    Draft draft, string installationId, HostRegistryDocument overlay,
+    PortPolicy portPolicy, bool checkHostPorts)
   {
     var role = draft.Role;
     var localName = draft.LocalName!;
@@ -462,23 +466,28 @@ public static class InstallationPlanner
     }
 
     var hasPlacement = services.Any(s => s.Placement);
-    var requiredOffsets = new List<int>();
+    var requiredOffsets = new List<(int Offset, bool Udp)>();
     for (var i = 0; i < services.Count; i++)
     {
-      requiredOffsets.Add(ResourcePlanner.AppOffset + i);
-      requiredOffsets.Add(ResourcePlanner.DaprHttpOffset + i);
-      requiredOffsets.Add(ResourcePlanner.DaprGrpcOffset + i);
-      requiredOffsets.Add(ResourcePlanner.DaprInternalOffset + i);
-      requiredOffsets.Add(ResourcePlanner.MetricsOffset + i);
+      requiredOffsets.Add((ResourcePlanner.AppOffset + i, false));
+      requiredOffsets.Add((ResourcePlanner.DaprHttpOffset + i, false));
+      requiredOffsets.Add((ResourcePlanner.DaprGrpcOffset + i, false));
+      requiredOffsets.Add((ResourcePlanner.DaprInternalOffset + i, false));
+      requiredOffsets.Add((ResourcePlanner.MetricsOffset + i, false));
     }
-    var infraOffsets = new List<int>();
-    if (role == "site") infraOffsets.Add(ResourcePlanner.InstanceInfraOffset); // keycloak
-    if (hasPlacement) infraOffsets.Add(ResourcePlanner.InstanceInfraOffset + 1); // placement
-    if (role == "node" && mediaMtx) infraOffsets.AddRange(Enumerable.Range(
-      ResourcePlanner.InstanceInfraOffset + 2, 6)); // mediamtx rtsp/webrtc/api/rtp/rtcp/ice
-    requiredOffsets.AddRange(infraOffsets);
+    if (role == "site") requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset, false)); // keycloak
+    if (hasPlacement) requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 1, false)); // placement
+    if (role == "node" && mediaMtx)
+    {
+      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 2, false)); // rtsp
+      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 3, false)); // webrtc
+      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 4, false)); // api
+      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 5, true)); // rtp udp
+      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 6, true)); // rtcp udp
+      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 7, true)); // ice udp
+    }
 
-    var blockBase = FindFreeBlock(overlay, requiredOffsets, key);
+    var blockBase = FindFreeBlock(overlay, requiredOffsets, key, portPolicy, checkHostPorts);
 
     var ports = new SortedDictionary<string, int>(StringComparer.Ordinal);
     for (var i = 0; i < services.Count; i++)
@@ -638,24 +647,25 @@ public static class InstallationPlanner
       ServerId = serverId,
       RoiId = roiId,
       Pair = pair,
-      Legacy = false,
+      Legacy = null,
       Resources = ToResources(plan),
       SecretRefs = new Dictionary<string, string>(secretRefs, StringComparer.Ordinal),
     };
     return (plan, manifest);
   }
 
-  private static int FindFreeBlock(HostRegistryDocument overlay, IReadOnlyList<int> offsets, string owner)
+  private static int FindFreeBlock(
+    HostRegistryDocument overlay, IReadOnlyList<(int Offset, bool Udp)> offsets, string owner,
+    PortPolicy portPolicy, bool checkHostPorts)
   {
-    for (var basePort = ResourcePlanner.PortRangeStart;
-         basePort + ResourcePlanner.PortBlockSize <= ResourcePlanner.PortRangeEndExclusive;
-         basePort += ResourcePlanner.PortBlockSize)
+    foreach (var (basePort, _) in PortBlocks())
     {
       var conflict = false;
-      foreach (var offset in offsets)
+      foreach (var (offset, udp) in offsets)
       {
         var port = basePort + offset;
-        if (overlay.PortTaken(port))
+        if (overlay.PortTaken(port) || portPolicy.IsExcluded(port, udp) ||
+            (checkHostPorts && !PortPolicy.IsBindFree(port, udp)))
         {
           conflict = true;
           break;
@@ -666,7 +676,15 @@ public static class InstallationPlanner
     throw new ManifestException(
       $"{owner}: no free port block of {ResourcePlanner.PortBlockSize} in " +
       $"{ResourcePlanner.PortRangeStart}..{ResourcePlanner.PortRangeEndExclusive - 1} " +
-      "outside the dynamic ranges");
+      "outside the dynamic and reserved ranges");
+  }
+
+  private static IEnumerable<(int BasePort, int End)> PortBlocks()
+  {
+    for (var basePort = ResourcePlanner.PortRangeStart;
+         basePort + ResourcePlanner.PortBlockSize <= ResourcePlanner.PortRangeEndExclusive;
+         basePort += ResourcePlanner.PortBlockSize)
+      yield return (basePort, basePort + ResourcePlanner.PortBlockSize);
   }
 
   private static void ReserveNames(
@@ -996,17 +1014,19 @@ public static class InstallationPlanner
   }
 
   private static void AllocateInstallationResources(
-    InstallationPlan plan, string installationId, HostRegistryDocument overlay, PlannerOptions options)
+    InstallationPlan plan, string installationId, HostRegistryDocument overlay,
+    PlannerOptions options, PortPolicy portPolicy)
   {
     var offsets = new[]
     {
-      ResourcePlanner.InfrastructurePostgres,
-      ResourcePlanner.InfrastructureRabbitMq,
-      ResourcePlanner.InfrastructureRabbitMqManagement,
-      ResourcePlanner.InfrastructureErlangDistribution,
-      ResourcePlanner.InfrastructureEpmd,
+      (ResourcePlanner.InfrastructurePostgres, false),
+      (ResourcePlanner.InfrastructureRabbitMq, false),
+      (ResourcePlanner.InfrastructureRabbitMqManagement, false),
+      (ResourcePlanner.InfrastructureErlangDistribution, false),
+      (ResourcePlanner.InfrastructureEpmd, false),
     };
-    var basePort = FindFreeBlock(overlay, offsets, $"installation '{installationId}' infrastructure");
+    var basePort = FindFreeBlock(overlay, offsets, $"installation '{installationId}' infrastructure",
+      portPolicy, options.CheckHostPorts);
     var ports = new SortedDictionary<string, int>(StringComparer.Ordinal)
     {
       ["postgres"] = basePort + ResourcePlanner.InfrastructurePostgres,
@@ -1023,13 +1043,14 @@ public static class InstallationPlanner
         Value = port.ToString(),
       }, $"installation '{installationId}' port {key}");
 
+    var infraRoot = $"installations/{installationId}/infrastructure";
     var paths = new SortedDictionary<string, string>(StringComparer.Ordinal)
     {
-      ["root"] = "infrastructure",
-      ["postgres"] = "infrastructure/postgres",
-      ["rabbitmq"] = "infrastructure/rabbitmq",
-      ["secrets"] = "infrastructure/secrets",
-      ["logs"] = "infrastructure/logs",
+      ["root"] = infraRoot,
+      ["postgres"] = $"{infraRoot}/postgres",
+      ["rabbitmq"] = $"{infraRoot}/rabbitmq",
+      ["secrets"] = $"{infraRoot}/secrets",
+      ["logs"] = $"{infraRoot}/logs",
     };
     foreach (var path in paths.Values)
       EnsureReservation(overlay, new RegistryReservation

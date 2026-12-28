@@ -12,11 +12,11 @@
       "rabbitmq-management": 21770
     },
     "paths": {
-      "logs": "infrastructure/logs",
-      "postgres": "infrastructure/postgres",
-      "rabbitmq": "infrastructure/rabbitmq",
-      "root": "infrastructure",
-      "secrets": "infrastructure/secrets"
+      "logs": "installations/pc-1/infrastructure/logs",
+      "postgres": "installations/pc-1/infrastructure/postgres",
+      "rabbitmq": "installations/pc-1/infrastructure/rabbitmq",
+      "root": "installations/pc-1/infrastructure",
+      "secrets": "installations/pc-1/infrastructure/secrets"
     },
     "names": {
       "postgresOsUser": "tavms-pg-pc-1",
