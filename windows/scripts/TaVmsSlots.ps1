@@ -257,27 +257,31 @@ function Install-TaVmsSlot([string] $installDir, [string] $slot, [string] $insta
   $logDir = Join-Path $slotRoot 'install-logs'
   New-Item -ItemType Directory -Force $logDir | Out-Null
   Start-Transcript -Path (Join-Path $logDir ('install-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))) | Out-Null
+  $serviceExisted = $null -ne (Get-Service $svc -ErrorAction SilentlyContinue)
+  $oldBinPath = Get-SlotServiceBinPath $svc
+  $newServiceCreated = $false
   try {
     Write-Host "Installing TreeAlarm VMS slot $slot (installation $installationId, version $version)"
+    # Stop this slot only, before staging: a repair over the same version replaces files the
+    # service holds open; other slots and the shared infrastructure are untouched.
+    if ($serviceExisted -and (Get-Service $svc).Status -ne 'Stopped') {
+      Stop-Service $svc -Force
+      (Get-Service $svc).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(90))
+    }
     New-Item -ItemType Directory -Force $stage | Out-Null
     $copy = Start-Process -FilePath 'robocopy.exe' -ArgumentList @(
       $installDir, $stage, '/MIR', '/XD', 'redist', '/NFL', '/NDL', '/NJH', '/NJS', '/NP') -Wait -PassThru
     if ($copy.ExitCode -ge 8) { throw "copying the stage to $stage failed with robocopy exit $($copy.ExitCode)" }
 
-    $oldBinPath = Get-SlotServiceBinPath $svc
     $exe = Join-Path $stage 'host\TaVmsHost.exe'
     $binPath = '"' + $exe + '" --root "' + $ctx.Root + '" --installation "' + $installationId + '" --slot "' + $slot + '"'
-    $serviceExisted = $null -ne (Get-Service $svc -ErrorAction SilentlyContinue)
     if ($serviceExisted) {
-      if ((Get-Service $svc).Status -eq 'Running') {
-        Stop-Service $svc -Force
-        (Get-Service $svc).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(90))
-      }
       Set-SlotServiceBinPath $svc $binPath
     } else {
       New-Service -Name $svc -DisplayName ("TreeAlarm VMS " + $slot) -StartupType Automatic `
         -BinaryPathName $binPath -Description ("TreeAlarm VMS slot " + $slot + " of installation " + $installationId) | Out-Null
       Set-ServiceSidAndAccount $svc
+      $newServiceCreated = $true
     }
 
     $paths = $instance.paths
@@ -348,6 +352,17 @@ function Install-TaVmsSlot([string] $installDir, [string] $slot, [string] $insta
   } catch {
     Write-Host "SLOT INSTALL FAILED: $_"
     Write-Host $_.ScriptStackTrace
+    if ($serviceExisted -and $oldBinPath) {
+      try {
+        Stop-Service $svc -Force -ErrorAction SilentlyContinue
+        Set-SlotServiceBinPath $svc $oldBinPath
+        Start-Service $svc -ErrorAction SilentlyContinue
+      } catch { Write-Host "Could not restart the previous slot version: $_" }
+    } elseif ($newServiceCreated) {
+      Stop-Service $svc -Force -ErrorAction SilentlyContinue
+      sc.exe delete $svc | Out-Null
+      Get-NetFirewallRule -Group $instance.names.firewallGroup -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    }
     try { Stop-Transcript | Out-Null } catch { }
     exit 1
   }
