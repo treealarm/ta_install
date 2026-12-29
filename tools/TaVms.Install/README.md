@@ -18,6 +18,7 @@ ta-install backup --root <dir> --installation <id> --target <dir> --period <key>
                   --attempt <id> --barrier-version <n>
 ta-install verify-target --root <dir> --installation <id> --target <dir>
 ta-install restore --root <dir> --installation <id> --bundle <file> --recovery-key-file <file>
+                   [TAVMS_KEYCLOAK_BIN=<kc.sh>]
 ta-install dispatch --spool <dir> -- backup|verify-target --root <dir> --installation <id> --target <dir> [--period <key> --attempt <id> --barrier-version <n>]
 ta-install task-runner --root <dir> --installation <id> --spool <dir>
 ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
@@ -224,7 +225,30 @@ memory), and `restore` verifies the whole bundle before touching the target. `ve
 checks the task's rights, the recovery key and database secret references, writability, and free
 space for the estimated export before the maintenance pause starts. A failed, cancelled or
 out-of-space export removes only its own temporary work directory and `.tmp` bundle and leaves
-previous periods untouched.
+previous periods untouched. Dumps omit comments and extension-owned configuration tables (PostGIS
+`spatial_ref_sys`), and the Keycloak dump must carry its migration model version, so the restored
+databases can be loaded by the unprivileged target owner over extensions the provisioner created.
+
+`restore` journals every attempt in `installations/<id>/restore-journal.json` (attempt id, owner,
+site/period, phase, per-database and per-file status) before any check runs, including wrong key,
+truncated bundle, non-empty target and layout refusals; secrets are never written to the journal.
+Before the first load it verifies the whole bundle, the target's 47a placement manifest, that the
+bundle's Site identity, slot, database names, realm, client and administrator layout match the
+target, and that the recorded schema versions and Keycloak migration model version are present.
+It refuses a target database that contains user objects (extension-owned tables such as
+`spatial_ref_sys` are ignored via `pg_depend`). The clean target layout is a separate root; the
+marker `installations/<id>/restore.pending` is written before the first load and removed only
+after verification, and systemd slot units and `TaVmsHost` refuse to start while it exists. The
+restored map is checked for its digest (including `objects.owner_id`), broken `owner_id`,
+`parent_id` and `rights` references, the Keycloak migration model version and the realm summary.
+An unfinished attempt may be retried with the same Site/period bundle: only the databases its own
+journal entry marked as loading/loaded/verified and its own marker are cleaned and reloaded;
+another bundle or a foreign marker is refused. After verification the target's fresh Keycloak
+administrator secrets are reconciled with the restored realm through an isolated loopback
+Keycloak (offline `bootstrap-admin user`, Admin REST `reset-password`, temporary administrator
+removed; `TAVMS_KEYCLOAK_BIN` names `kc.sh`/`kc.bat` or a launcher), and the Keycloak realm import
+marker `instances/<slot>/keycloak/imported` is written so a first working start does not import
+the fresh template over the restored realm.
 
 ## SiteLink/NodeLink test fixture (plan 47c)
 
