@@ -19,6 +19,21 @@ public static class SiteBackupTask
 {
   public const string RecoveryKeySecret = "BACKUP_RECOVERY_KEY";
   public const string RecoveryKeyFileName = "backup-recovery.key";
+  /// <summary>Set by the systemd task unit: its /tmp, /var/tmp and /dev/shm are private to the
+  /// unit and disappear with it, so they are never accepted as a persistent backup destination.</summary>
+  public const string PrivateTmpVariable = "TAVMS_BACKUP_PRIVATE_TMP";
+  private static readonly string[] UnixTemporaryRoots = ["/tmp", "/var/tmp", "/dev/shm", "/run"];
+  // Realm keys Keycloak created for a realm: each provider stores its private material in
+  // component_config rows of the realm's component; a key counts as usable only when every
+  // required setting is present and non-empty.
+  private static readonly Dictionary<string, string[]> RequiredRealmKeySettings = new(StringComparer.Ordinal)
+  {
+    ["rsa-generated"] = ["privateKey", "certificate"],
+    ["rsa-enc-generated"] = ["privateKey", "certificate"],
+    ["ecdsa-generated"] = ["privateKey", "certificate"],
+    ["hmac-generated"] = ["secret"],
+    ["aes-generated"] = ["secret"],
+  };
   private static readonly JsonSerializerOptions Json = new()
   {
     PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -111,7 +126,9 @@ public static class SiteBackupTask
       var resources = site.Resources ?? throw new ManifestException("site instance has no resources");
       var refs = resources.SecretRefs ?? site.SecretRefs ?? [];
       var store = new SecretStore(fullRoot);
-      var recoveryKey = ReadRecoveryKey(fullRoot, refs, store, environment);
+      var recoveryKey = ReadRecoveryKey(fullRoot, refs, store, env);
+      if (TargetPathProblem(target, env) is { } targetProblem)
+        return new BackupCommandResult(false, "", targetProblem);
       var targetDir = Path.GetFullPath(target);
       Directory.CreateDirectory(targetDir);
 
@@ -366,14 +383,10 @@ public static class SiteBackupTask
       var resources = site.Resources ?? throw new ManifestException("site instance has no resources");
       var refs = resources.SecretRefs ?? site.SecretRefs ?? [];
       var store = new SecretStore(fullRoot);
-      _ = ReadRecoveryKey(fullRoot, refs, store, environment);
+      _ = ReadRecoveryKey(fullRoot, refs, store, env);
       _ = ResolveDatabases(resources, refs, store);
-      if (string.IsNullOrWhiteSpace(target))
-        return new VerifyTargetCommandResult(false, "target path is empty");
-      if (!Path.IsPathFullyQualified(target))
-        return new VerifyTargetCommandResult(false, $"target '{target}' is not an absolute path");
-      if (File.Exists(target))
-        return new VerifyTargetCommandResult(false, $"target '{target}' names a file, not a directory");
+      if (TargetPathProblem(target, env) is { } targetProblem)
+        return new VerifyTargetCommandResult(false, targetProblem);
       try
       {
         Directory.CreateDirectory(target);
@@ -619,15 +632,21 @@ public static class SiteBackupTask
 
   private static RealmSummary ReadRealmSummary(NpgsqlConnection connection, string expectedRealm)
   {
-    var summary = new RealmSummary { Realm = expectedRealm };
-    if (!TableExists(connection, "realm")) return summary;
-    string? realmId = null;
+    if (string.IsNullOrWhiteSpace(expectedRealm))
+      throw new ManifestException("Site manifest has no Keycloak realm name");
+    if (!TableExists(connection, "realm"))
+      throw new ManifestException($"Keycloak database has no realm table; expected realm '{expectedRealm}' is missing");
+    string? realmId;
     using (var cmd = new NpgsqlCommand("SELECT id FROM realm WHERE name = @name LIMIT 1;", connection))
     {
       cmd.Parameters.AddWithValue("name", expectedRealm);
       realmId = cmd.ExecuteScalar()?.ToString();
     }
-    if (string.IsNullOrEmpty(realmId)) return summary;
+    if (string.IsNullOrEmpty(realmId))
+      throw new ManifestException($"Keycloak realm '{expectedRealm}' is missing from the database");
+    if (!TableExists(connection, "component") || !TableExists(connection, "component_config"))
+      throw new ManifestException("Keycloak database has no component tables; the realm schema is not supported");
+    var summary = new RealmSummary { Realm = expectedRealm };
     long Count(string sql)
     {
       using var cmd = new NpgsqlCommand(sql, connection);
@@ -639,16 +658,61 @@ public static class SiteBackupTask
       "SELECT count(*) FROM credential c JOIN user_entity u ON u.id = c.user_id WHERE u.realm_id = @rid;");
     summary.Roles = Count("SELECT count(*) FROM keycloak_role WHERE realm_id = @rid;");
     summary.Clients = Count("SELECT count(*) FROM client WHERE realm_id = @rid;");
-    summary.RealmKeys = Count("""
-      SELECT count(*) FROM component WHERE parent_id = @rid
-      AND provider_id IN ('rsa-generated','rsa-enc-generated','ecdsa-generated','hmac-generated','aes-generated');
-      """);
-    summary.RealmKeysWithMaterial = Count("""
-      SELECT count(*) FROM component WHERE parent_id = @rid
-      AND provider_id IN ('rsa-generated','rsa-enc-generated','ecdsa-generated','hmac-generated','aes-generated')
-      AND (config::text LIKE '%privateKey%' OR config::text LIKE '%secret%');
-      """);
+    foreach (var (provider, required) in RequiredRealmKeySettings)
+    {
+      var componentIds = new List<string>();
+      using (var components = new NpgsqlCommand("""
+        SELECT id FROM component
+        WHERE parent_id = @rid AND realm_id = @rid AND provider_id = @provider;
+        """, connection))
+      {
+        components.Parameters.AddWithValue("rid", realmId);
+        components.Parameters.AddWithValue("provider", provider);
+        using var reader = components.ExecuteReader();
+        while (reader.Read()) componentIds.Add(reader.GetString(0));
+      }
+      foreach (var componentId in componentIds)
+      {
+        summary.RealmKeys++;
+        long present;
+        using (var config = new NpgsqlCommand("""
+          SELECT count(DISTINCT name) FROM component_config
+          WHERE component_id = @id AND name = ANY(@names)
+            AND value IS NOT NULL AND value <> '';
+          """, connection))
+        {
+          config.Parameters.AddWithValue("id", componentId);
+          config.Parameters.AddWithValue("names", required);
+          present = Convert.ToInt64(config.ExecuteScalar() ?? 0L);
+        }
+        if (present == required.Length) summary.RealmKeysWithMaterial++;
+      }
+    }
     return summary;
+  }
+
+  private static string? TargetPathProblem(string target, Func<string, string?> env)
+  {
+    if (string.IsNullOrWhiteSpace(target))
+      return "target path is empty";
+    if (!Path.IsPathFullyQualified(target))
+      return $"target '{target}' is not an absolute path";
+    if (File.Exists(target))
+      return $"target '{target}' names a file, not a directory";
+    var full = Path.GetFullPath(target);
+    if (env(PrivateTmpVariable) == "1" && IsTemporaryPath(full))
+      return $"target '{target}' is under a temporary directory, which the backup task isolates and does not keep as a persistent destination";
+    return null;
+  }
+
+  private static bool IsTemporaryPath(string fullPath)
+  {
+    if (OperatingSystem.IsWindows()) return false;
+    foreach (var root in UnixTemporaryRoots)
+    {
+      if (fullPath == root || fullPath.StartsWith(root + "/", StringComparison.Ordinal)) return true;
+    }
+    return false;
   }
 
   private static bool TableExists(NpgsqlConnection connection, string table)

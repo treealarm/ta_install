@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -135,6 +136,46 @@ public sealed class SiteBackupTaskTests : IDisposable
 
   private static long QueryLong(string dsn, string sql) => long.Parse(QueryString(dsn, sql));
 
+  private sealed record CliRun(int ExitCode, string Stdout, string Stderr);
+
+  private static CliRun RunCli(params string[] arguments)
+  {
+    var dll = Path.Combine(AppContext.BaseDirectory, "ta-install.dll");
+    Assert.True(File.Exists(dll), $"ta-install.dll is missing next to the tests: {dll}");
+    var psi = new ProcessStartInfo
+    {
+      FileName = "dotnet",
+      RedirectStandardOutput = true,
+      RedirectStandardError = true,
+      UseShellExecute = false,
+    };
+    psi.ArgumentList.Add(dll);
+    foreach (var arg in arguments) psi.ArgumentList.Add(arg);
+    psi.Environment.Remove("TAVMS_BACKUP_RECOVERY_KEY_FILE");
+    psi.Environment.Remove("TAVMS_BACKUP_PRIVATE_TMP");
+    psi.Environment.Remove("TAVMS_BACKUP_POSTGRES_HOST");
+    psi.Environment.Remove("TAVMS_BACKUP_POSTGRES_PORT");
+    foreach (var (key, value) in ExtraCliEnv)
+      psi.Environment[key] = value;
+    using var process = Process.Start(psi) ?? throw new InvalidOperationException("could not start the ta-install CLI");
+    var stdout = process.StandardOutput.ReadToEnd();
+    var stderr = process.StandardError.ReadToEnd();
+    process.WaitForExit();
+    return new CliRun(process.ExitCode, stdout, stderr);
+  }
+
+  private static readonly Dictionary<string, string> ExtraCliEnv = new(StringComparer.Ordinal);
+
+  private static JsonElement ReadSingleJsonLine(CliRun run)
+  {
+    var lines = run.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    Assert.True(lines.Length == 1, $"expected one JSON line, got {lines.Length}: {run.Stdout}");
+    Assert.DoesNotContain("Unhandled exception", run.Stderr);
+    Assert.DoesNotContain("NullReferenceException", run.Stderr);
+    using var document = JsonDocument.Parse(lines[0]);
+    return document.RootElement.Clone();
+  }
+
   [Fact]
   public void Verify_target_checks_the_manifest_recovery_key_and_target_with_the_tasks_own_paths()
   {
@@ -159,6 +200,66 @@ public sealed class SiteBackupTaskTests : IDisposable
     var missing = SiteBackupTask.VerifyTarget(root, "missing-site", target, _ => null);
     Assert.False(missing.Ok);
     Assert.Contains("manifest", missing.Error);
+  }
+
+  [Fact]
+  public void Cli_verify_target_and_backup_return_one_json_line_with_clear_errors_without_an_env_delegate()
+  {
+    var root = Path.Combine(_work, "cli-root");
+    var registry = Path.Combine(_work, "cli-registry");
+    var applied = InstallationApplier.Apply(
+      ManifestReader.Parse("""{ "formatVersion": 1, "installationId": "cli-site", "profile": "site" }"""),
+      new ApplyOptions(registry, root, "host-cli", CheckHostPorts: false, Environment: _ => null));
+    var site = applied.Plan.Instances.Single();
+    var target = Path.Combine(_work, "cli-target");
+
+    // A normal verify-target run resolves the recovery key from the manifest without any
+    // injected environment reader and answers with exactly one JSON line.
+    var okRun = RunCli("verify-target", "--root", root, "--installation", "cli-site", "--target", target);
+    Assert.Equal(0, okRun.ExitCode);
+    var ok = ReadSingleJsonLine(okRun);
+    Assert.True(ok.GetProperty("ok").GetBoolean(), ok.ToString());
+
+    // The task's private /tmp is never a persistent backup destination.
+    ExtraCliEnv["TAVMS_BACKUP_PRIVATE_TMP"] = "1";
+    try
+    {
+      var tmpTarget = Path.Combine(Path.GetTempPath(), $"tavms-private-tmp-{Guid.NewGuid():N}");
+      var rejected = RunCli("verify-target", "--root", root, "--installation", "cli-site", "--target", tmpTarget);
+      Assert.Equal(1, rejected.ExitCode);
+      var rejectedJson = ReadSingleJsonLine(rejected);
+      Assert.False(rejectedJson.GetProperty("ok").GetBoolean());
+      Assert.Contains("temporary directory", rejectedJson.GetProperty("error").GetString());
+      Assert.False(Directory.Exists(tmpTarget));
+    }
+    finally
+    {
+      ExtraCliEnv.Remove("TAVMS_BACKUP_PRIVATE_TMP");
+    }
+
+    // A missing recovery key is a clear JSON error from both commands, never an exception.
+    var keyPath = new SecretStore(root).Resolve(site.SecretRefs[SiteBackupTask.RecoveryKeySecret]);
+    var keyBackup = keyPath + ".bak";
+    File.Move(keyPath, keyBackup);
+    try
+    {
+      foreach (var command in new[]
+      {
+        new[] { "verify-target", "--root", root, "--installation", "cli-site", "--target", target },
+        new[] { "backup", "--root", root, "--installation", "cli-site", "--target", target, "--period", "cli-1" },
+      })
+      {
+        var missing = RunCli(command);
+        Assert.Equal(1, missing.ExitCode);
+        var json = ReadSingleJsonLine(missing);
+        Assert.False(json.GetProperty("ok").GetBoolean());
+        Assert.Contains("recovery key", json.GetProperty("error").GetString());
+      }
+    }
+    finally
+    {
+      File.Move(keyBackup, keyPath);
+    }
   }
 
   [Fact]
@@ -225,20 +326,29 @@ public sealed class SiteBackupTaskTests : IDisposable
       "CREATE TABLE marker (id int PRIMARY KEY); INSERT INTO marker VALUES (7);");
     Execute(ConnectionString(srcRoot, srcSite, "state", port),
       "CREATE TABLE marker (id int PRIMARY KEY); INSERT INTO marker VALUES (8);");
+    // The Keycloak 26.8.1 schema: realm key providers are components of the realm and their
+    // material lives in component_config rows joined to the component.
     Execute(ConnectionString(srcRoot, srcSite, "keycloak", port), $$"""
       CREATE TABLE realm (id text PRIMARY KEY, name text NOT NULL);
       CREATE TABLE user_entity (id text PRIMARY KEY, realm_id text NOT NULL, username text NOT NULL);
       CREATE TABLE credential (id text PRIMARY KEY, user_id text NOT NULL);
       CREATE TABLE keycloak_role (id text PRIMARY KEY, realm_id text NOT NULL, name text NOT NULL);
       CREATE TABLE client (id text PRIMARY KEY, realm_id text NOT NULL, client_id text NOT NULL);
-      CREATE TABLE component (id text PRIMARY KEY, parent_id text NOT NULL, provider_id text NOT NULL, config text NOT NULL);
+      CREATE TABLE component (id text PRIMARY KEY, name text, parent_id text, provider_id text, provider_type text, realm_id text);
+      CREATE TABLE component_config (id text PRIMARY KEY, component_id text NOT NULL, name text NOT NULL, value text);
       INSERT INTO realm VALUES ('realm-1', '{{RealmName}}');
       INSERT INTO user_entity VALUES ('u1', 'realm-1', 'admin');
       INSERT INTO credential VALUES ('c1', 'u1');
       INSERT INTO keycloak_role VALUES ('r1', 'realm-1', 'admin'), ('r2', 'realm-1', 'user');
       INSERT INTO client VALUES ('cl1', 'realm-1', 'web-ta1');
-      INSERT INTO component VALUES ('k1', 'realm-1', 'rsa-generated', '{"privateKey":"abc"}'),
-                                   ('k2', 'realm-1', 'aes-generated', '{"secret":"xyz"}');
+      INSERT INTO component VALUES
+        ('k1', 'rsa-generated', 'realm-1', 'rsa-generated', 'org.keycloak.keys.KeyProvider', 'realm-1'),
+        ('k2', 'aes-generated', 'realm-1', 'aes-generated', 'org.keycloak.keys.KeyProvider', 'realm-1'),
+        ('k3', 'hmac-generated-hs512', 'realm-1', 'hmac-generated', 'org.keycloak.keys.KeyProvider', 'realm-1');
+      INSERT INTO component_config VALUES
+        ('cc1', 'k1', 'privateKey', 'generated-private'), ('cc2', 'k1', 'certificate', 'generated-cert'),
+        ('cc3', 'k1', 'priority', '100'), ('cc4', 'k2', 'secret', 'generated-secret'),
+        ('cc5', 'k3', 'secret', 'generated-secret');
       """);
 
     var targetDir = Path.Combine(_work, "backups");
@@ -267,6 +377,42 @@ public sealed class SiteBackupTaskTests : IDisposable
     Assert.Contains(content.Manifest.Parts, p => p.Kind == "secret" && p.Name.Contains("db-cfg.password"));
     Assert.DoesNotContain(content.Manifest.Parts, p => p.Name.EndsWith("backup-recovery.key", StringComparison.Ordinal));
     Assert.Contains(content.Manifest.RecoveryJournal, e => e.Action == "bundle-created" && e.Success);
+
+    // The real CLI process (no injected environment delegate) produces the same JSON contract
+    // and its bundle can be read back; a second period leaves the first bundle untouched.
+    ExtraCliEnv["TAVMS_BACKUP_POSTGRES_HOST"] = "127.0.0.1";
+    ExtraCliEnv["TAVMS_BACKUP_POSTGRES_PORT"] = port.ToString();
+    try
+    {
+      var cliRun = RunCli("backup", "--root", srcRoot, "--installation", "src-site",
+        "--target", targetDir, "--period", "p7-43");
+      Assert.Equal(0, cliRun.ExitCode);
+      var cliJson = ReadSingleJsonLine(cliRun);
+      Assert.True(cliJson.GetProperty("ok").GetBoolean(), cliJson.ToString());
+      var cliBundlePath = cliJson.GetProperty("bundlePath").GetString() ?? "";
+      Assert.True(File.Exists(cliBundlePath));
+      Assert.NotEqual(backup.BundlePath, cliBundlePath);
+      var cliContent = BackupBundle.Read(cliBundlePath, key);
+      Assert.Equal(SiteId, cliContent.Manifest.SiteId);
+      Assert.Contains("db/cfg.sql", cliContent.Parts.Keys);
+      Assert.Equal(2, Directory.GetFiles(targetDir, "*.tvmb").Length);
+      File.Delete(cliBundlePath);
+    }
+    finally
+    {
+      ExtraCliEnv.Remove("TAVMS_BACKUP_POSTGRES_HOST");
+      ExtraCliEnv.Remove("TAVMS_BACKUP_POSTGRES_PORT");
+    }
+
+    // A Keycloak database without the expected realm is an error, never a valid zero summary.
+    var srcKeycloak = ConnectionString(srcRoot, srcSite, "keycloak", port);
+    Execute(srcKeycloak, "UPDATE realm SET name = 'another-realm';");
+    var missingRealm = SiteBackupTask.Backup(srcRoot, "src-site", targetDir, "p7-44", Env);
+    Assert.False(missingRealm.Ok);
+    Assert.Contains("realm", missingRealm.Error);
+    Assert.Contains(RealmName, missingRealm.Error);
+    Assert.Single(Directory.GetFiles(targetDir, "*.tvmb"));
+    Execute(srcKeycloak, $"UPDATE realm SET name = '{RealmName}';");
 
     // The clean stand is prepared after the source export: same database names and realm, but its
     // own newly generated credentials.
@@ -314,8 +460,21 @@ public sealed class SiteBackupTaskTests : IDisposable
     Assert.Equal(1L, QueryLong(dstKc, "SELECT count(*) FROM user_entity;"));
     Assert.Equal(1L, QueryLong(dstKc, "SELECT count(*) FROM credential;"));
     Assert.Equal(2L, QueryLong(dstKc, "SELECT count(*) FROM keycloak_role;"));
-    Assert.Equal(2L, QueryLong(dstKc,
-      "SELECT count(*) FROM component WHERE config LIKE '%privateKey%' OR config LIKE '%secret%';"));
+    Assert.Equal(3L, QueryLong(dstKc, """
+      SELECT count(*) FROM component c
+      JOIN realm r ON r.id = c.parent_id
+      WHERE r.name = 'tavms-ta1' AND c.provider_id IN ('rsa-generated', 'aes-generated', 'hmac-generated');
+      """));
+    Assert.Equal(3L, QueryLong(dstKc, """
+      SELECT count(*) FROM component c
+      JOIN realm r ON r.id = c.parent_id
+      WHERE r.name = 'tavms-ta1' AND (
+        (c.provider_id IN ('rsa-generated', 'rsa-enc-generated', 'ecdsa-generated')
+          AND EXISTS (SELECT 1 FROM component_config cc WHERE cc.component_id = c.id AND cc.name = 'privateKey' AND cc.value <> '')
+          AND EXISTS (SELECT 1 FROM component_config cc WHERE cc.component_id = c.id AND cc.name = 'certificate' AND cc.value <> ''))
+        OR (c.provider_id IN ('hmac-generated', 'aes-generated')
+          AND EXISTS (SELECT 1 FROM component_config cc WHERE cc.component_id = c.id AND cc.name = 'secret' AND cc.value <> '')));
+      """));
     Assert.Equal(7L, QueryLong(ConnectionString(dstRoot, dstSite, "analytics", port), "SELECT id FROM marker;"));
 
     // Restoring did not activate the source's old credentials or recovery key.
