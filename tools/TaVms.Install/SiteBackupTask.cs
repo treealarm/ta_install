@@ -28,6 +28,9 @@ public static class SiteBackupTask
   /// <summary>Set by the systemd task unit: its /tmp, /var/tmp and /dev/shm are private to the
   /// unit and disappear with it, so they are never accepted as a persistent backup destination.</summary>
   public const string PrivateTmpVariable = "TAVMS_BACKUP_PRIVATE_TMP";
+  /// <summary>Marker in the installation directory while a restore attempt is not verified;
+  /// systemd units and TaVmsHost refuse to start a slot while it exists.</summary>
+  public const string RestoreGateFileName = "restore.pending";
   private static readonly string[] UnixTemporaryRoots = ["/tmp", "/var/tmp", "/dev/shm", "/run"];
   // Realm keys Keycloak created for a realm: each provider stores its private material in
   // component_config rows of the realm's component; a key counts as usable only when every
@@ -121,13 +124,21 @@ public static class SiteBackupTask
 
   private sealed class RestoreJournalEntry
   {
+    public string AttemptId { get; set; } = "";
+    public DateTime StartedAtUtc { get; set; }
+    public DateTime? FinishedAtUtc { get; set; }
     public DateTime AtUtc { get; set; }
     public string OwnerId { get; set; } = "";
     public string SiteId { get; set; } = "";
     public string PeriodKey { get; set; } = "";
     public string TargetInstallationId { get; set; } = "";
     public bool Success { get; set; }
+    public string Phase { get; set; } = "";
     public string Detail { get; set; } = "";
+    /// <summary>Per-database phase: pending, loading, loaded, verified, cleaned or failed.</summary>
+    public Dictionary<string, string> Databases { get; set; } = new(StringComparer.Ordinal);
+    /// <summary>Per-file phase: restore-gate, realm-import-marker, keycloak-admin.</summary>
+    public Dictionary<string, string> Files { get; set; } = new(StringComparer.Ordinal);
   }
 
   public static BackupCommandResult Backup(
@@ -205,7 +216,12 @@ public static class SiteBackupTask
             throw new ManifestException($"database '{db.Key}' did not export a PostgreSQL snapshot");
           // The dump and every summary query read the same exported snapshot: a write made while
           // this database is being exported is either wholly present or wholly absent.
-          RunPgDump(pgDump, host, port, db, snapshotId, dumpPath, cancellationToken);
+          // Extension configuration tables (PostGIS spatial_ref_sys) belong to the provisioner's
+          // CREATE EXTENSION on the target; the unprivileged target owner cannot write them. The
+          // dump also omits comments so restoring as that owner with the extensions already present
+          // does not hit "must be owner of extension".
+          var excludedTables = ReadExtensionConfigTables(connection, tx);
+          RunPgDump(pgDump, host, port, db, snapshotId, dumpPath, excludedTables, cancellationToken);
           OnAfterDatabaseDump?.Invoke(db.Key);
           cancellationToken.ThrowIfCancellationRequested();
           schemaVersions[db.Key] = ReadSchemaVersions(connection, tx);
@@ -214,7 +230,10 @@ public static class SiteBackupTask
             realmSummary = ReadRealmSummary(connection, tx, expectedRealm);
             verification.Realm = realmSummary;
             var kcVersion = ReadKeycloakVersion(connection, tx);
-            if (kcVersion.Count > 0) schemaVersions["keycloak_version"] = kcVersion;
+            if (kcVersion.Count == 0)
+              throw new ManifestException(
+                $"database '{db.Database}' has no Keycloak migration model version; the restored realm schema cannot be verified");
+            schemaVersions["keycloak_version"] = kcVersion;
           }
           if (db.Key == "cfg")
           {
@@ -448,87 +467,265 @@ public static class SiteBackupTask
     CancellationToken cancellationToken = default)
   {
     var env = environment ?? Environment.GetEnvironmentVariable;
+    var fullRoot = Path.GetFullPath(root);
     var journalPath = "";
+    FileStream? attemptLock = null;
+    RestoreJournal? journal = null;
+    RestoreJournalEntry? entry = null;
+    var attemptId = Guid.NewGuid().ToString();
+    var gatePath = "";
+
+    RestoreCommandResult PersistFailure(string error)
+    {
+      if (entry is not null)
+      {
+        var phase = entry.Phase;
+        entry.Success = false;
+        entry.Phase = "failed";
+        entry.FinishedAtUtc = DateTime.UtcNow;
+        entry.AtUtc = DateTime.UtcNow;
+        entry.Detail = $"{phase}: {error}";
+        TrySaveJournal(journalPath, journal!);
+      }
+      return new RestoreCommandResult(false, false, error, entry?.SiteId ?? "", journalPath);
+    }
+
     try
     {
       cancellationToken.ThrowIfCancellationRequested();
-      var fullRoot = Path.GetFullPath(root);
+      if (!IsSafeInstallationId(targetInstallationId))
+        return new RestoreCommandResult(false, false, "installation id is invalid", "", "");
+      var installDir = Path.Combine(fullRoot, "installations", targetInstallationId);
+      if (!Directory.Exists(installDir))
+        return new RestoreCommandResult(false, false,
+          $"installation '{targetInstallationId}' has no active manifest under {fullRoot}", "", "");
+      journalPath = Path.Combine(installDir, "restore-journal.json");
+      gatePath = RestoreGatePath(fullRoot, targetInstallationId);
+      try
+      {
+        attemptLock = new FileStream(Path.Combine(installDir, "restore.lock"),
+          FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+      }
+      catch (IOException)
+      {
+        return new RestoreCommandResult(false, false,
+          $"another restore is already in progress for installation '{targetInstallationId}'", "", journalPath);
+      }
+      journal = LoadJournal(journalPath);
+      var now = DateTime.UtcNow;
+      entry = new RestoreJournalEntry
+      {
+        AttemptId = attemptId,
+        StartedAtUtc = now,
+        AtUtc = now,
+        TargetInstallationId = targetInstallationId,
+        Success = false,
+        Phase = "started",
+        Detail = "restore attempt started",
+      };
+      journal.Entries.Add(entry);
+      SaveJournal(journalPath, journal);
+
+      // The target is a freshly applied Site manifest; its own layout must be valid for 47a and
+      // the bundle must describe the same Site identity and layout before anything is loaded.
+      var (manifestDoc, siteInstance) = LoadSite(fullRoot, targetInstallationId);
+      if (siteInstance.Legacy == true)
+        throw new ManifestException("restore target must be a new Site profile layout");
+      if (!string.Equals(manifestDoc.InstallationId, targetInstallationId, StringComparison.Ordinal))
+        throw new ManifestException(
+          $"target manifest belongs to installation '{manifestDoc.InstallationId}', not '{targetInstallationId}'");
+      var targetPlan = PlanRestoreLayout(manifestDoc, fullRoot, "target");
+      var targetSite = targetPlan.Instances.SingleOrDefault(i => i.Role == "site")
+        ?? throw new ManifestException("target installation has no Site instance");
+      var resources = siteInstance.Resources ?? throw new ManifestException("target site instance has no resources");
+      var refs = resources.SecretRefs ?? siteInstance.SecretRefs ?? [];
+      var store = new SecretStore(fullRoot);
+      var host = env("TAVMS_BACKUP_POSTGRES_HOST") ?? "127.0.0.1";
+      var port = PostgresPort(manifestDoc, resources, env);
+      var targetDbs = ResolveDatabases(resources, refs, store);
+      var targetRealm = resources.Keycloak?.GetValueOrDefault("realm") ?? "";
+      if (string.IsNullOrWhiteSpace(targetRealm))
+        throw new ManifestException("target Site manifest has no Keycloak realm name");
+      var keycloakDb = targetDbs.SingleOrDefault(d => d.Key == "keycloak");
+      var slot = targetSite.Slot ?? throw new ManifestException("target Site instance has no slot");
+
       var key = ReadRecoveryKeyFile(recoveryKeyFile);
       var fullBundlePath = Path.GetFullPath(bundlePath);
-      var host = "";
-      var port = 0;
-      List<DatabaseTarget> targetDbs;
+
+      // Pass 1: decrypt the manifest and verify every part (size and SHA-256) with bounded
+      // memory before touching the target at all; metadata parts are kept for compatibility checks.
       BackupManifest bundle;
-      // Pass 1: open the manifest and verify every part (decrypt, size, SHA-256) with bounded
-      // memory before touching the target at all.
-      using (var validator = BackupBundleReader.Open(fullBundlePath, key))
+      byte[] expectedVerificationBytes;
+      byte[] expectedSchemasBytes;
+      byte[] sourceManifestBytes;
+      using (var reader = BackupBundleReader.Open(fullBundlePath, key))
       {
-        bundle = validator.Manifest;
+        bundle = reader.Manifest;
+        entry.OwnerId = bundle.OwnerId;
+        entry.SiteId = bundle.SiteId;
+        entry.PeriodKey = bundle.PeriodKey;
+        entry.Phase = "validating";
+        SaveJournal(journalPath, journal);
         if (string.IsNullOrWhiteSpace(bundle.SiteId) || bundle.OwnerId != bundle.SiteId)
-          return new RestoreCommandResult(false, false, "bundle owner/site identity is missing or inconsistent", "", "");
-        var (manifestDoc, siteInstance) = LoadSite(fullRoot, targetInstallationId);
-        if (siteInstance.Legacy == true)
-          return new RestoreCommandResult(false, false, "restore target must be a new Site profile layout", "", "");
-        var resources = siteInstance.Resources ?? throw new ManifestException("target site instance has no resources");
-        var refs = resources.SecretRefs ?? siteInstance.SecretRefs ?? [];
-        var store = new SecretStore(fullRoot);
-        host = env("TAVMS_BACKUP_POSTGRES_HOST") ?? "127.0.0.1";
-        port = PostgresPort(manifestDoc, resources, env);
-        targetDbs = ResolveDatabases(resources, refs, store);
+          throw new ManifestException("bundle owner/site identity is missing or inconsistent");
+        if (!string.Equals(bundle.InstallationId, targetInstallationId, StringComparison.Ordinal))
+          throw new ManifestException(
+            $"bundle belongs to installation '{bundle.InstallationId}', not '{targetInstallationId}'");
         EnsureRequiredParts(bundle, targetDbs);
-        validator.ValidateAll(cancellationToken);
+        var captured = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        foreach (var part in bundle.Parts)
+        {
+          cancellationToken.ThrowIfCancellationRequested();
+          if (part.Name is "metadata/verification.json" or "metadata/schema-versions.json" or
+              "metadata/manifest.json")
+          {
+            using var output = new MemoryStream();
+            reader.CopyNextPart(output, MaxMetadataPartBytes, cancellationToken);
+            captured[part.Name] = output.ToArray();
+          }
+          else
+          {
+            reader.CopyNextPart(Stream.Null, null, cancellationToken);
+          }
+        }
+        reader.EnsureEnd();
+        expectedVerificationBytes = captured["metadata/verification.json"];
+        expectedSchemasBytes = captured["metadata/schema-versions.json"];
+        sourceManifestBytes = captured["metadata/manifest.json"];
       }
 
-      // Isolation: only restore into databases that have no user tables yet, so an operator's
-      // running installation is never overwritten and the target keeps its own fresh credentials.
+      var expectedVerification = JsonSerializer.Deserialize<VerificationSummary>(
+        expectedVerificationBytes, Json)
+        ?? throw new InvalidDataException("bundle verification summary is empty");
+      var expectedSchemas = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(
+        expectedSchemasBytes, Json)
+        ?? throw new InvalidDataException("bundle schema versions are missing");
+      var sourceManifestDoc = ManifestReader.Parse(sourceManifestBytes);
+      if (!string.Equals(sourceManifestDoc.InstallationId, bundle.InstallationId, StringComparison.Ordinal))
+        throw new ManifestException("bundle metadata manifest names another installation than the bundle");
+      if (!string.Equals(expectedVerification.SiteId, bundle.SiteId, StringComparison.Ordinal))
+        throw new ManifestException("bundle verification summary site_id disagrees with the bundle owner");
+      if (!string.Equals(expectedVerification.Realm.Realm, targetRealm, StringComparison.Ordinal))
+        throw new ManifestException(
+          $"bundle realm '{expectedVerification.Realm.Realm}' differs from target realm '{targetRealm}'");
+      var sourcePlan = PlanRestoreLayout(sourceManifestDoc, fullRoot, "bundle");
+      CompareRestoreLayout(sourcePlan, targetPlan);
+      foreach (var db in targetDbs)
+      {
+        if (!expectedSchemas.TryGetValue(db.Key, out var versions) || versions is null)
+          throw new ManifestException($"bundle schema versions are missing database '{db.Key}'");
+      }
+      if (keycloakDb is not null)
+      {
+        if (!expectedSchemas.TryGetValue("keycloak_version", out var kcVersions) ||
+            kcVersions is not { Count: > 0 } || string.IsNullOrWhiteSpace(kcVersions[0]))
+          throw new ManifestException("bundle has no Keycloak migration model version");
+      }
+      entry.Phase = "validated";
+      SaveJournal(journalPath, journal);
+
+      // Safe retry: an unfinished attempt of this same bundle may have loaded databases before it
+      // failed or was interrupted. Only databases recorded in that attempt's own journal entry and
+      // marked by its own restore marker are cleaned; any other non-empty target is refused.
+      var previous = journal.Entries.LastOrDefault(e =>
+        !ReferenceEquals(e, entry) && !e.Success &&
+        (e.Databases.Values.Any(IsUnfinishedDatabaseStatus) ||
+         e.Files.GetValueOrDefault("restore-gate") == "active"));
+      if (previous is not null)
+      {
+        if (!string.Equals(previous.OwnerId, bundle.OwnerId, StringComparison.Ordinal) ||
+            !string.Equals(previous.SiteId, bundle.SiteId, StringComparison.Ordinal) ||
+            !string.Equals(previous.PeriodKey, bundle.PeriodKey, StringComparison.Ordinal) ||
+            !string.Equals(previous.TargetInstallationId, targetInstallationId, StringComparison.Ordinal))
+          throw new ManifestException(
+            $"unfinished restore attempt of site '{previous.SiteId}' period '{previous.PeriodKey}' exists for this installation; rerun that restore before another bundle");
+        if (File.Exists(gatePath))
+        {
+          var markerAttempt = File.ReadAllText(gatePath).Trim();
+          if (markerAttempt.Length > 0 &&
+              !string.Equals(markerAttempt, previous.AttemptId, StringComparison.Ordinal))
+            throw new ManifestException(
+              "the restore marker names another attempt; refusing to clean objects that are not this restore's own");
+        }
+        foreach (var db in targetDbs)
+        {
+          if (!previous.Databases.TryGetValue(db.Key, out var status) ||
+              !IsUnfinishedDatabaseStatus(status)) continue;
+          using var connection = new NpgsqlConnection(db.ConnectionString(host, port).ConnectionString);
+          connection.Open();
+          CleanupOwnRestoreObjects(connection);
+          previous.Databases[db.Key] = "cleaned";
+        }
+        previous.Detail = $"{previous.Detail} (own unfinished objects cleaned by retry {attemptId})";
+        entry.Detail = $"retry after attempt {previous.AttemptId}";
+        SaveJournal(journalPath, journal);
+      }
+      else if (File.Exists(gatePath))
+      {
+        var markerAttempt = File.ReadAllText(gatePath).Trim();
+        var known = journal.Entries.Any(e =>
+          !e.Success && string.Equals(e.AttemptId, markerAttempt, StringComparison.Ordinal));
+        if (!known)
+          throw new ManifestException(
+            "an unfinished restore marker exists for this installation without an attempt record; refusing to overwrite it");
+      }
+
+      // Isolation: only restore into databases that have no user objects yet. Extension-owned
+      // objects (PostGIS spatial_ref_sys, installed by the provisioner) are not user tables.
       foreach (var db in targetDbs)
       {
         using var connection = new NpgsqlConnection(db.ConnectionString(host, port).ConnectionString);
         connection.Open();
-        using var count = new NpgsqlCommand(
-          "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public';", connection);
-        var tables = Convert.ToInt64(count.ExecuteScalar());
-        if (tables != 0)
-          return new RestoreCommandResult(false, false,
-            $"target database '{db.Database}' is not empty ({tables} tables): restore only into a clean Site", "", "");
+        var objects = CountUserObjects(connection);
+        if (objects != 0)
+          throw new ManifestException(
+            $"target database '{db.Database}' is not empty ({objects} objects): restore only into a clean Site");
       }
 
-      // Pass 2: stream the bundle parts in manifest order into psql; only the small metadata
-      // parts are held in memory.
+      entry.Files["restore-gate"] = "active";
+      entry.Files["realm-import-marker"] = "pending";
+      foreach (var db in targetDbs) entry.Databases[db.Key] = "pending";
+      entry.Phase = "loading";
+      SaveJournal(journalPath, journal);
+      Directory.CreateDirectory(Path.GetDirectoryName(gatePath)!);
+      File.WriteAllText(gatePath, attemptId + "\n");
+
+      // Pass 2: stream the database parts in manifest order into psql (single transaction per
+      // database); metadata parts were already verified and captured in pass 1.
       var psql = env("TAVMS_PSQL") ?? "psql";
-      byte[]? expectedVerificationBytes = null;
-      byte[]? expectedSchemasBytes = null;
       var restoredDbKeys = new HashSet<string>(StringComparer.Ordinal);
       using (var reader = BackupBundleReader.Open(fullBundlePath, key))
       {
         foreach (var part in reader.Manifest.Parts)
         {
           cancellationToken.ThrowIfCancellationRequested();
-          if (part.Name == "metadata/verification.json")
-          {
-            using var output = new MemoryStream();
-            reader.CopyNextPart(output, MaxMetadataPartBytes, cancellationToken);
-            expectedVerificationBytes = output.ToArray();
-          }
-          else if (part.Name == "metadata/schema-versions.json")
-          {
-            using var output = new MemoryStream();
-            reader.CopyNextPart(output, MaxMetadataPartBytes, cancellationToken);
-            expectedSchemasBytes = output.ToArray();
-          }
-          else if (part.Name.StartsWith("db/", StringComparison.Ordinal) &&
-                   part.Name.EndsWith(".sql", StringComparison.Ordinal))
+          if (part.Name.StartsWith("db/", StringComparison.Ordinal) &&
+              part.Name.EndsWith(".sql", StringComparison.Ordinal))
           {
             var keyName = part.Name[3..^4];
-            var db = targetDbs.SingleOrDefault(d => string.Equals(d.Key, keyName, StringComparison.Ordinal));
+            var db = targetDbs.SingleOrDefault(d =>
+              string.Equals(d.Key, keyName, StringComparison.Ordinal));
             if (db is null)
             {
               reader.CopyNextPart(Stream.Null, null, cancellationToken);
             }
             else
             {
-              RunPsqlPart(psql, host, port, db, reader, cancellationToken);
+              entry.Databases[db.Key] = "loading";
+              SaveJournal(journalPath, journal);
+              try
+              {
+                RunPsqlPart(psql, host, port, db, reader, cancellationToken);
+              }
+              catch
+              {
+                entry.Databases[db.Key] = "failed";
+                SaveJournal(journalPath, journal);
+                throw;
+              }
               restoredDbKeys.Add(db.Key);
+              entry.Databases[db.Key] = "loaded";
+              SaveJournal(journalPath, journal);
             }
           }
           else
@@ -538,23 +735,14 @@ public static class SiteBackupTask
         }
         reader.EnsureEnd();
       }
-      if (expectedVerificationBytes is null)
-        throw new InvalidDataException("bundle is missing required part 'metadata/verification.json'");
-      if (expectedSchemasBytes is null)
-        throw new InvalidDataException("bundle is missing required part 'metadata/schema-versions.json'");
       foreach (var db in targetDbs)
       {
         if (!restoredDbKeys.Contains(db.Key))
           throw new InvalidDataException($"bundle has no database part 'db/{db.Key}.sql' for the target Site");
       }
 
-      var expectedVerification = JsonSerializer.Deserialize<VerificationSummary>(
-        expectedVerificationBytes, Json)
-        ?? throw new InvalidDataException("bundle verification summary is empty");
-      var expectedSchemas = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(
-        expectedSchemasBytes, Json)
-        ?? throw new InvalidDataException("bundle schema versions are missing");
-
+      entry.Phase = "verifying";
+      SaveJournal(journalPath, journal);
       // Close legacy enrollment as part of the restored data; old service secrets from the bundle
       // are never copied into the target layout, and its fresh credentials stay in place.
       var cfg = targetDbs.SingleOrDefault(d => d.Key == "cfg")
@@ -567,27 +755,16 @@ public static class SiteBackupTask
         connection.Close();
       }
 
-      var (manifestForVerification, siteForVerification) = LoadSite(fullRoot, targetInstallationId);
-      var resourcesForVerification = siteForVerification.Resources
-        ?? throw new ManifestException("target site instance has no resources");
-      var refsForVerification = resourcesForVerification.SecretRefs ?? siteForVerification.SecretRefs ?? [];
-      var storeForVerification = new SecretStore(fullRoot);
-      var verification = ComputeVerification(fullRoot, manifestForVerification, resourcesForVerification,
-        refsForVerification, storeForVerification, host, port, targetDbs);
+      var verification = ComputeVerification(fullRoot, manifestDoc, resources, refs, store,
+        host, port, targetDbs);
       var actualJson = JsonSerializer.Serialize(verification, Json);
       var expectedJson = JsonSerializer.Serialize(expectedVerification, Json);
       if (!string.Equals(actualJson, expectedJson, StringComparison.Ordinal))
-      {
-        WriteJournal(fullRoot, targetInstallationId, bundle, false, "restored data did not match bundle summary", out journalPath);
-        return new RestoreCommandResult(false, false,
-          "restored data did not match the bundle verification summary (tree, rights, realm or site_id)", bundle.SiteId, journalPath);
-      }
+        throw new ManifestException(
+          "restored data did not match the bundle verification summary (tree, rights, realm or site_id)");
       if (verification.SiteId != bundle.SiteId)
-      {
-        WriteJournal(fullRoot, targetInstallationId, bundle, false, "site_id mismatch", out journalPath);
-        return new RestoreCommandResult(false, false,
-          $"restored site_id '{verification.SiteId}' differs from bundle owner '{bundle.SiteId}'", verification.SiteId, journalPath);
-      }
+        throw new ManifestException(
+          $"restored site_id '{verification.SiteId}' differs from bundle owner '{bundle.SiteId}'");
       foreach (var db in targetDbs.OrderBy(d => d.Key, StringComparer.Ordinal))
       {
         using var connection = new NpgsqlConnection(db.ConnectionString(host, port).ConnectionString);
@@ -595,39 +772,237 @@ public static class SiteBackupTask
         var actual = ReadSchemaVersions(connection, null);
         var expected = expectedSchemas.GetValueOrDefault(db.Key) ?? [];
         if (!actual.SequenceEqual(expected, StringComparer.Ordinal))
+          throw new ManifestException(
+            $"restored schema versions of '{db.Key}' do not match the bundle");
+        if (db.Key == "keycloak")
         {
-          WriteJournal(fullRoot, targetInstallationId, bundle, false, "schema version mismatch", out journalPath);
-          return new RestoreCommandResult(false, false,
-            $"restored schema versions of '{db.Key}' do not match the bundle", verification.SiteId, journalPath);
+          var actualKc = ReadKeycloakVersion(connection, null);
+          var expectedKc = expectedSchemas.GetValueOrDefault("keycloak_version") ?? [];
+          if (!actualKc.SequenceEqual(expectedKc, StringComparer.Ordinal))
+            throw new ManifestException(
+              $"restored Keycloak migration model version [{string.Join(",", actualKc)}] does not match the bundle [{string.Join(",", expectedKc)}]");
+        }
+        if (db.Key == "map")
+        {
+          var broken = CountBrokenMapReferences(connection);
+          if (broken != 0)
+            throw new ManifestException(
+              $"restored map data has {broken} broken references (owner_id, parent_id or rights)");
         }
         connection.Close();
       }
-      // The realm was verified from the restored Keycloak database, not from the rendered
-      // realm.json: users, credentials, roles, clients and realm keys must all be present as
-      // they were in the source database.
       if (verification.Realm.Users != expectedVerification.Realm.Users ||
           verification.Realm.Credentials != expectedVerification.Realm.Credentials ||
           verification.Realm.Roles != expectedVerification.Realm.Roles ||
           verification.Realm.RealmKeysWithMaterial != expectedVerification.Realm.RealmKeysWithMaterial)
       {
-        WriteJournal(fullRoot, targetInstallationId, bundle, false, "realm verification failed", out journalPath);
-        return new RestoreCommandResult(false, false,
-          "restored Keycloak realm does not match the database summary (users, credentials, roles or keys)", verification.SiteId, journalPath);
+        throw new ManifestException(
+          "restored Keycloak realm does not match the database summary (users, credentials, roles or keys)");
+      }
+      foreach (var db in targetDbs) entry.Databases[db.Key] = "verified";
+      SaveJournal(journalPath, journal);
+
+      // R9: a full Keycloak dump brings the source's administrator credentials; the target's web
+      // uses the freshly generated target secrets, and bootstrap never changes an existing user.
+      if (keycloakDb is not null)
+      {
+        entry.Phase = "reconciling-keycloak";
+        entry.Files["keycloak-admin"] = "pending";
+        SaveJournal(journalPath, journal);
+        if (!refs.TryGetValue("KEYCLOAK_ADMIN_PASSWORD", out var masterRef) ||
+            !refs.TryGetValue("KEYCLOAK_REALM_ADMIN_PASSWORD", out var realmAdminRef))
+          throw new ManifestException("Site manifest has no Keycloak administrator password secret references");
+        var adminUsername = resources.Keycloak?.GetValueOrDefault("adminUsername") ?? "";
+        var clientId = resources.Keycloak?.GetValueOrDefault("client") ?? "";
+        var configPath = resources.Paths?.GetValueOrDefault("config");
+        var envFile = string.IsNullOrWhiteSpace(configPath)
+          ? null
+          : Path.Combine(fullRoot, configPath.Replace('/', Path.DirectorySeparatorChar), "keycloak.env");
+        KeycloakAdminReconciler.Reconcile(new KeycloakAdminReconciler.Request(
+          env(KeycloakAdminReconciler.KeycloakBinVariable) ?? "",
+          host, port, keycloakDb.Database, keycloakDb.Role, keycloakDb.Password,
+          targetRealm, clientId, adminUsername,
+          store.ReadSecret(masterRef), store.ReadSecret(realmAdminRef),
+          envFile, env), cancellationToken);
+        entry.Files["keycloak-admin"] = "reconciled";
+        SaveJournal(journalPath, journal);
       }
 
-      WriteJournal(fullRoot, targetInstallationId, bundle, true,
-        $"restored and verified; parts={bundle.Parts.Count}; schemaVersions={expectedSchemas.Count}; realm={verification.Realm.Realm}",
-        out journalPath);
+      entry.Phase = "finalizing";
+      SaveJournal(journalPath, journal);
+      // The restored realm comes from the database; the first working start must not import the
+      // freshly rendered realm template over it (systemd and TaVmsHost skip import on the marker).
+      var realmMarkerDir = Path.Combine(fullRoot, "instances", slot, "keycloak");
+      Directory.CreateDirectory(realmMarkerDir);
+      File.WriteAllText(Path.Combine(realmMarkerDir, "imported"),
+        DateTime.UtcNow.ToString("O") + "\n");
+      entry.Files["realm-import-marker"] = "written";
+      if (File.Exists(gatePath)) File.Delete(gatePath);
+      entry.Files["restore-gate"] = "released";
+      entry.Success = true;
+      entry.Phase = "verified";
+      entry.FinishedAtUtc = DateTime.UtcNow;
+      entry.AtUtc = DateTime.UtcNow;
+      entry.Detail =
+        $"restored and verified; parts={bundle.Parts.Count}; schemaVersions={expectedSchemas.Count}; realm={verification.Realm.Realm}";
+      SaveJournal(journalPath, journal);
       return new RestoreCommandResult(true, true, "", bundle.SiteId, journalPath);
     }
     catch (OperationCanceledException)
     {
-      return new RestoreCommandResult(false, false, "restore cancelled", "", journalPath);
+      return PersistFailure("restore cancelled");
     }
-    catch (Exception ex) when (ex is ManifestException or IOException or UnauthorizedAccessException or NpgsqlException or InvalidDataException)
+    catch (Exception ex)
     {
-      return new RestoreCommandResult(false, false, ex.Message, "", journalPath);
+      return PersistFailure(ex.Message);
     }
+    finally
+    {
+      attemptLock?.Dispose();
+    }
+  }
+
+  public static string RestoreGatePath(string root, string installationId) =>
+    Path.Combine(Path.GetFullPath(root), "installations", installationId, RestoreGateFileName);
+
+  private static bool IsSafeInstallationId(string installationId) =>
+    !string.IsNullOrWhiteSpace(installationId) &&
+    installationId is not "." and not ".." &&
+    installationId.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
+    installationId.IndexOfAny(['/', '\\']) < 0;
+
+  private static InstallationPlan PlanRestoreLayout(ManifestDocument doc, string root, string what)
+  {
+    try
+    {
+      ManifestValidation.ValidateDeclaration(doc);
+      return InstallationPlanner.Plan(doc, new HostRegistryDocument(),
+        new PlannerOptions("restore", Root: root)).Plan;
+    }
+    catch (ManifestException ex)
+    {
+      throw new ManifestException($"{what} installation layout is invalid: {ex.Message}");
+    }
+  }
+
+  private static void CompareRestoreLayout(InstallationPlan source, InstallationPlan target)
+  {
+    if (!string.Equals(source.InstallationId, target.InstallationId, StringComparison.Ordinal))
+      throw new ManifestException(
+        $"bundle installation '{source.InstallationId}' differs from target installation '{target.InstallationId}'");
+    if (!string.Equals(source.Profile, target.Profile, StringComparison.Ordinal))
+      throw new ManifestException(
+        $"bundle profile '{source.Profile}' differs from target profile '{target.Profile}'");
+    var sourceSite = source.Instances.SingleOrDefault(i => i.Role == "site")
+      ?? throw new ManifestException("bundle has no Site instance");
+    var targetSite = target.Instances.SingleOrDefault(i => i.Role == "site")
+      ?? throw new ManifestException("target installation has no Site instance");
+    if (!string.Equals(sourceSite.Slot, targetSite.Slot, StringComparison.Ordinal))
+      throw new ManifestException(
+        $"bundle Site slot '{sourceSite.Slot}' differs from target slot '{targetSite.Slot}'");
+    if (sourceSite.Databases.Count != targetSite.Databases.Count ||
+        sourceSite.Databases.Any(kv =>
+          !targetSite.Databases.TryGetValue(kv.Key, out var name) ||
+          !string.Equals(name, kv.Value, StringComparison.Ordinal)))
+      throw new ManifestException("bundle Site database names differ from the target Site layout");
+    foreach (var key in new[] { "realm", "client", "adminUsername" })
+    {
+      var sourceValue = sourceSite.Keycloak.GetValueOrDefault(key) ?? "";
+      var targetValue = targetSite.Keycloak.GetValueOrDefault(key) ?? "";
+      if (!string.Equals(sourceValue, targetValue, StringComparison.Ordinal))
+        throw new ManifestException(
+          $"bundle Site keycloak {key} '{sourceValue}' differs from target '{targetValue}'");
+    }
+  }
+
+  private static bool IsUnfinishedDatabaseStatus(string status) =>
+    status is "loading" or "loaded" or "verified";
+
+  private static long CountUserObjects(NpgsqlConnection connection)
+  {
+    return ScalarLong(connection, null, """
+      SELECT count(*) FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public'
+        AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_depend d
+          WHERE d.classid = 'pg_class'::regclass
+            AND d.objid = c.oid
+            AND d.deptype = 'e');
+      """);
+  }
+
+  private static void CleanupOwnRestoreObjects(NpgsqlConnection connection)
+  {
+    using var command = new NpgsqlCommand("""
+      DO $cleanup$
+      DECLARE item record;
+      BEGIN
+        FOR item IN
+          SELECT c.relname, c.relkind
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public'
+            AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+            AND NOT EXISTS (
+              SELECT 1 FROM pg_depend d
+              WHERE d.classid = 'pg_class'::regclass
+                AND d.objid = c.oid
+                AND d.deptype = 'e')
+          ORDER BY CASE c.relkind
+            WHEN 'v' THEN 0 WHEN 'm' THEN 1 WHEN 'r' THEN 2 WHEN 'p' THEN 3
+            WHEN 'f' THEN 4 ELSE 5 END
+        LOOP
+          EXECUTE format('DROP %s IF EXISTS public.%I CASCADE',
+            CASE item.relkind
+              WHEN 'v' THEN 'VIEW'
+              WHEN 'm' THEN 'MATERIALIZED VIEW'
+              WHEN 'S' THEN 'SEQUENCE'
+              WHEN 'f' THEN 'FOREIGN TABLE'
+              ELSE 'TABLE'
+            END, item.relname);
+        END LOOP;
+      END
+      $cleanup$;
+      """, connection);
+    command.ExecuteNonQuery();
+  }
+
+  private static RestoreJournal LoadJournal(string path)
+  {
+    try
+    {
+      if (!File.Exists(path)) return new RestoreJournal();
+      return JsonSerializer.Deserialize<RestoreJournal>(File.ReadAllText(path), Json) ?? new RestoreJournal();
+    }
+    catch (JsonException)
+    {
+      return new RestoreJournal();
+    }
+  }
+
+  private static void SaveJournal(string path, RestoreJournal journal)
+  {
+    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+    var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+    try
+    {
+      File.WriteAllText(temp, JsonSerializer.Serialize(journal, Json) + "\n");
+      File.Move(temp, path, overwrite: true);
+    }
+    finally
+    {
+      TryDeleteFile(temp);
+    }
+  }
+
+  private static void TrySaveJournal(string path, RestoreJournal journal)
+  {
+    if (string.IsNullOrEmpty(path)) return;
+    try { SaveJournal(path, journal); }
+    catch (IOException) { }
+    catch (UnauthorizedAccessException) { }
   }
 
   /// <summary>
@@ -894,7 +1269,7 @@ public static class SiteBackupTask
 
   private static void RunPgDump(
     string pgDump, string host, int port, DatabaseTarget db, string snapshotId, string dumpPath,
-    CancellationToken ct)
+    IReadOnlyList<string> excludedTables, CancellationToken ct)
   {
     var psi = new ProcessStartInfo
     {
@@ -905,11 +1280,16 @@ public static class SiteBackupTask
     };
     foreach (var arg in new[]
              {
-               "--format=plain", "--no-owner", "--no-privileges", "--encoding=UTF8",
+               "--format=plain", "--no-owner", "--no-privileges", "--no-comments", "--encoding=UTF8",
                "--snapshot", snapshotId,
                "--host", host, "--port", port.ToString(), "--username", db.Role, "--dbname", db.Database,
              })
       psi.ArgumentList.Add(arg);
+    foreach (var table in excludedTables)
+    {
+      psi.ArgumentList.Add("--exclude-table");
+      psi.ArgumentList.Add(table);
+    }
     psi.Environment["PGPASSWORD"] = db.Password;
     using var process = Process.Start(psi)
       ?? throw new ManifestException($"could not start {pgDump}");
@@ -1040,6 +1420,24 @@ public static class SiteBackupTask
     using var reader = command.ExecuteReader();
     while (reader.Read()) versions.Add(reader.GetString(0));
     return versions;
+  }
+
+  private static List<string> ReadExtensionConfigTables(
+    NpgsqlConnection connection, NpgsqlTransaction? tx)
+  {
+    var tables = new List<string>();
+    using var cmd = Command(connection, tx, """
+      SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname)
+      FROM pg_extension e
+      JOIN LATERAL unnest(e.extconfig) AS cfg(oid) ON true
+      JOIN pg_class c ON c.oid = cfg.oid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE e.extconfig IS NOT NULL
+      ORDER BY 1;
+      """);
+    using var reader = cmd.ExecuteReader();
+    while (reader.Read()) tables.Add(reader.GetString(0));
+    return tables;
   }
 
   private static List<string> ReadKeycloakVersion(NpgsqlConnection connection, NpgsqlTransaction? tx)
@@ -1224,10 +1622,29 @@ public static class SiteBackupTask
     result.Map.Spaces = ScalarLong(conn, tx, "SELECT count(*) FROM spaces;");
     result.Map.DeviceNodes = ScalarLong(conn, tx, "SELECT count(*) FROM device_node;");
     result.Map.ObjectsDigest = ScalarString(conn, tx, """
-      SELECT coalesce(md5(string_agg(id::text || ':' || coalesce(parent_id::text, '') || ':' || name, '|' ORDER BY id)), '') FROM objects;
+      SELECT coalesce(md5(string_agg(id::text || ':' || coalesce(parent_id::text, '') || ':' || coalesce(owner_id::text, '') || ':' || name, '|' ORDER BY id)), '') FROM objects;
       """);
     result.Map.RightsDigest = ScalarString(conn, tx, """
       SELECT coalesce(md5(string_agg(object_id::text || ':' || subject || ':' || action, '|' ORDER BY object_id, subject, action)), '') FROM rights;
+      """);
+  }
+
+  /// <summary>
+  /// Checks the restored map's references independently of the bundle summary: a replica's
+  /// owner_id must name an original (an object with no owner) and a parent_id must name an
+  /// object, so a tampered or inconsistent tree is refused even when its row counts agree.
+  /// </summary>
+  private static long CountBrokenMapReferences(NpgsqlConnection conn)
+  {
+    return ScalarLong(conn, null, """
+      SELECT
+        (SELECT count(*) FROM objects o
+          WHERE (o.parent_id IS NOT NULL AND NOT EXISTS (
+                   SELECT 1 FROM objects p WHERE p.id = o.parent_id))
+             OR (o.owner_id IS NOT NULL AND NOT EXISTS (
+                   SELECT 1 FROM objects x WHERE x.id = o.owner_id AND x.owner_id IS NULL)))
+        + (SELECT count(*) FROM rights r
+          WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.id = r.object_id));
       """);
   }
 
@@ -1296,35 +1713,5 @@ public static class SiteBackupTask
     try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); }
     catch (IOException) { }
     catch (UnauthorizedAccessException) { }
-  }
-
-  private static void WriteJournal(
-    string root, string installationId, BackupManifest bundle, bool success, string detail,
-    out string journalPath)
-  {
-    journalPath = Path.Combine(root, "installations", installationId, "restore-journal.json");
-    RestoreJournal journal;
-    try
-    {
-      journal = File.Exists(journalPath)
-        ? JsonSerializer.Deserialize<RestoreJournal>(File.ReadAllText(journalPath), Json) ?? new RestoreJournal()
-        : new RestoreJournal();
-    }
-    catch (JsonException)
-    {
-      journal = new RestoreJournal();
-    }
-    journal.Entries.Add(new RestoreJournalEntry
-    {
-      AtUtc = DateTime.UtcNow,
-      OwnerId = bundle.OwnerId,
-      SiteId = bundle.SiteId,
-      PeriodKey = bundle.PeriodKey,
-      TargetInstallationId = installationId,
-      Success = success,
-      Detail = detail,
-    });
-    Directory.CreateDirectory(Path.GetDirectoryName(journalPath)!);
-    File.WriteAllText(journalPath, JsonSerializer.Serialize(journal, Json) + "\n");
   }
 }

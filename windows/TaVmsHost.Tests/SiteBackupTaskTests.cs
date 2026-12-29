@@ -70,35 +70,37 @@ public sealed class SiteBackupTaskTests : IDisposable
     }.ConnectionString;
   }
 
-  private void ProvisionFreshDatabases(string root, InstanceStatePlan site, int port)
+  // The standard administrative provisioner prepares both the source and the clean target:
+  // unprivileged roles, their databases and the extensions their migrations expect (PostGIS in
+  // the map database, pgcrypto/pg_trgm in cfg, pgvector in analytics).
+  private void ProvisionWithProvisioner(ApplyResult applied, string root, int port)
   {
-    _ = port;
-    using var admin = AdminConnection();
-    foreach (var (key, name) in site.Databases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+    var (host, _, user, password) = Admin();
+    var site = applied.Plan.Instances.Single(i => i.Role == "site");
+    using (var admin = AdminConnection())
     {
-      var role = site.DatabaseRoles[key];
-      var password = SecretAt(root, site, $"POSTGRES_{key.ToUpperInvariant()}_PASSWORD");
-      using (var roleExists = new NpgsqlCommand("SELECT 1 FROM pg_roles WHERE rolname = @role;", admin))
+      foreach (var name in site.Databases.Values)
       {
-        roleExists.Parameters.AddWithValue("role", role);
-        if (roleExists.ExecuteScalar() is null)
-        {
-          using var createRole = new NpgsqlCommand(
-            $"CREATE ROLE \"{role.Replace("\"", "\"\"")}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;", admin);
-          createRole.ExecuteNonQuery();
-        }
+        using var dropDb = new NpgsqlCommand($"DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE);", admin);
+        dropDb.ExecuteNonQuery();
       }
-      using (var pw = new NpgsqlCommand(
-        $"ALTER ROLE \"{role.Replace("\"", "\"\"")}\" LOGIN PASSWORD '{password.Replace("'", "''")}';", admin))
-        pw.ExecuteNonQuery();
-      using (var drop = new NpgsqlCommand($"DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE);", admin))
-        drop.ExecuteNonQuery();
-      using (var create = new NpgsqlCommand(
-        $"CREATE DATABASE \"{name}\" OWNER \"{role.Replace("\"", "\"\"")}\";", admin))
-        create.ExecuteNonQuery();
-      if (!_databases.Contains(name)) _databases.Add(name);
-      if (!_roles.Contains(role)) _roles.Add(role);
+      foreach (var role in site.DatabaseRoles.Values)
+      {
+        using var dropRole = new NpgsqlCommand($"DROP ROLE IF EXISTS \"{role.Replace("\"", "\"\"")}\";", admin);
+        dropRole.ExecuteNonQuery();
+      }
     }
+    var env = new Dictionary<string, string?>
+    {
+      ["TAVMS_PROVISION_POSTGRES_HOST"] = host,
+      ["TAVMS_PROVISION_POSTGRES_PORT"] = port.ToString(),
+      ["TAVMS_PROVISION_POSTGRES_USER"] = user,
+      ["TAVMS_PROVISION_POSTGRES_PASSWORD"] = password,
+    };
+    InfrastructureProvisioner.ProvisionPostgres(applied.Plan, new SecretStore(root),
+      name => env.GetValueOrDefault(name));
+    foreach (var name in site.Databases.Values) if (!_databases.Contains(name)) _databases.Add(name);
+    foreach (var role in site.DatabaseRoles.Values) if (!_roles.Contains(role)) _roles.Add(role);
   }
 
   private void DropDatabases()
@@ -315,7 +317,7 @@ public sealed class SiteBackupTaskTests : IDisposable
       ManifestReader.Parse("""{ "formatVersion": 1, "installationId": "src-site", "profile": "site" }"""),
       new ApplyOptions(srcRegistry, srcRoot, "host-a", CheckHostPorts: false, Environment: _ => null));
     var srcSite = srcApply.Plan.Instances.Single();
-    ProvisionFreshDatabases(srcRoot, srcSite, port);
+    ProvisionWithProvisioner(srcApply, srcRoot, port);
 
     // A clean stand restores the same Site identity: same installation/slot names and realm,
     // with its own freshly generated credentials under a separate root.
@@ -345,8 +347,8 @@ public sealed class SiteBackupTaskTests : IDisposable
       """);
     Execute(ConnectionString(srcRoot, srcSite, "map", port), $"""
       CREATE TABLE schema_migrations (name text PRIMARY KEY);
-      CREATE TABLE objects (id uuid PRIMARY KEY, parent_id uuid, name text NOT NULL);
-      INSERT INTO objects VALUES ('{ObjectRoot}', NULL, 'Building'), ('{ObjectChild}', '{ObjectRoot}', 'Hall');
+      CREATE TABLE objects (id uuid PRIMARY KEY, parent_id uuid, owner_id uuid, name text NOT NULL);
+      INSERT INTO objects VALUES ('{ObjectRoot}', NULL, NULL, 'Building'), ('{ObjectChild}', '{ObjectRoot}', '{ObjectRoot}', 'Hall');
       CREATE TABLE rights (object_id uuid NOT NULL, subject text NOT NULL, action text NOT NULL, PRIMARY KEY (object_id, subject, action));
       INSERT INTO rights VALUES ('{ObjectRoot}', 'alice', 'view_archive'), ('{ObjectChild}', 'bob', 'view_live');
       CREATE TABLE spaces (object_id uuid PRIMARY KEY);
@@ -366,6 +368,8 @@ public sealed class SiteBackupTaskTests : IDisposable
       CREATE TABLE credential (id text PRIMARY KEY, user_id text NOT NULL);
       CREATE TABLE keycloak_role (id text PRIMARY KEY, realm_id text NOT NULL, name text NOT NULL);
       CREATE TABLE client (id text PRIMARY KEY, realm_id text NOT NULL, client_id text NOT NULL);
+      CREATE TABLE "MIGRATION_MODEL" (id text PRIMARY KEY, version text NOT NULL);
+      INSERT INTO "MIGRATION_MODEL" VALUES ('1', '26.8.1');
       CREATE TABLE component (id text PRIMARY KEY, name text, parent_id text, provider_id text, provider_type text, realm_id text);
       CREATE TABLE component_config (id text PRIMARY KEY, component_id text NOT NULL, name text NOT NULL, value text);
       INSERT INTO realm VALUES ('realm-1', '{{RealmName}}');
@@ -554,31 +558,101 @@ public sealed class SiteBackupTaskTests : IDisposable
     // own newly generated credentials.
     var srcMapDsn = ConnectionString(srcRoot, srcSite, "map", port);
     var expectedObjectsDigest = QueryString(srcMapDsn,
-      "SELECT md5(string_agg(id::text || ':' || coalesce(parent_id::text, '') || ':' || name, '|' ORDER BY id)) FROM objects;");
+      "SELECT md5(string_agg(id::text || ':' || coalesce(parent_id::text, '') || ':' || coalesce(owner_id::text, '') || ':' || name, '|' ORDER BY id)) FROM objects;");
     var expectedRightsDigest = QueryString(srcMapDsn,
       "SELECT md5(string_agg(object_id::text || ':' || subject || ':' || action, '|' ORDER BY object_id, subject, action)) FROM rights;");
     DropDatabases();
-    ProvisionFreshDatabases(dstRoot, dstSite, port);
+    ProvisionWithProvisioner(dstApply, dstRoot, port);
 
     // Restoring with the wrong key fails before touching the clean target.
+    // The target map database was prepared with PostGIS by the standard provisioner: its
+    // spatial_ref_sys table is extension-owned and must not make the clean target look non-empty.
+    Assert.True(QueryLong(ConnectionString(dstRoot, dstSite, "map", port),
+      "SELECT count(*) FROM pg_class WHERE relname = 'spatial_ref_sys';") > 0);
+
+    // A wrong key, a truncated bundle and a non-empty target are all refused and journaled; the
+    // journal never contains the key or another secret.
     var wrongKeyFile = Path.Combine(_work, "wrong.key");
-    File.WriteAllText(wrongKeyFile, Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)) + "\n");
+    var wrongKeyText = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+    File.WriteAllText(wrongKeyFile, wrongKeyText + "\n");
     var wrong = SiteBackupTask.Restore(dstRoot, backup.BundlePath, wrongKeyFile, "src-site", Env);
     Assert.False(wrong.Ok);
     Assert.False(wrong.Verified);
     Assert.Contains("recovery key or corrupted", wrong.Error);
+    Assert.True(File.Exists(wrong.JournalPath));
+    Assert.Contains("\"success\": false", File.ReadAllText(wrong.JournalPath));
 
     var srcKeyFile = Path.Combine(_work, "src-recovery.key");
     File.WriteAllText(srcKeyFile, srcRecoveryKey + "\n");
+    var truncatedPath = Path.Combine(_work, "truncated.tvmb");
+    File.WriteAllBytes(truncatedPath, File.ReadAllBytes(backup.BundlePath)[..16]);
+    var truncated = SiteBackupTask.Restore(dstRoot, truncatedPath, srcKeyFile, "src-site", Env);
+    Assert.False(truncated.Ok);
+    Assert.Contains("truncated", truncated.Error);
+    Assert.True(File.Exists(truncated.JournalPath));
+
+    var dstState = ConnectionString(dstRoot, dstSite, "state", port);
+    Execute(dstState, "CREATE TABLE leftover (id int);");
+    var nonEmpty = SiteBackupTask.Restore(dstRoot, backup.BundlePath, srcKeyFile, "src-site", Env);
+    Assert.False(nonEmpty.Ok);
+    Assert.Contains("not empty", nonEmpty.Error);
+    Assert.True(File.Exists(nonEmpty.JournalPath));
+    Assert.Equal(1L, QueryLong(dstState,
+      "SELECT count(*) FROM pg_class WHERE relname = 'leftover';"));
+    Execute(dstState, "DROP TABLE leftover;");
+
     var dstKeyBefore = SecretAt(dstRoot, dstSite, SiteBackupTask.RecoveryKeySecret);
     var dstCfgSecretPath = Path.Combine(dstRoot, dstSite.SecretRefs["POSTGRES_CFG_PASSWORD"]);
     var dstCfgSecretBefore = File.ReadAllText(dstCfgSecretPath);
+    var journalText = File.ReadAllText(wrong.JournalPath);
+    Assert.DoesNotContain(wrongKeyText, journalText);
+    Assert.DoesNotContain(srcRecoveryKey, journalText);
+    Assert.DoesNotContain(SecretAt(srcRoot, srcSite, "POSTGRES_CFG_PASSWORD"), journalText);
 
-    var restore = SiteBackupTask.Restore(dstRoot, backup.BundlePath, srcKeyFile, "src-site", Env);
+    KeycloakAdminReconciler.Request? reconcileRequest = null;
+    KeycloakAdminReconciler.ReconcileOverride = request => reconcileRequest = request;
+    RestoreCommandResult restore;
+    try
+    {
+      restore = SiteBackupTask.Restore(dstRoot, backup.BundlePath, srcKeyFile, "src-site", Env);
+    }
+    finally
+    {
+      KeycloakAdminReconciler.ReconcileOverride = null;
+    }
     Assert.True(restore.Ok, restore.Error);
     Assert.True(restore.Verified);
     Assert.Equal(SiteId, restore.SiteId);
     Assert.True(File.Exists(restore.JournalPath));
+    var dstAdminPassword = SecretAt(dstRoot, dstSite, "KEYCLOAK_ADMIN_PASSWORD");
+    var dstRealmAdminPassword = SecretAt(dstRoot, dstSite, "KEYCLOAK_REALM_ADMIN_PASSWORD");
+    var srcAdminPassword = SecretAt(srcRoot, srcSite, "KEYCLOAK_ADMIN_PASSWORD");
+    var srcRealmAdminPassword = SecretAt(srcRoot, srcSite, "KEYCLOAK_REALM_ADMIN_PASSWORD");
+    Assert.NotEqual(srcAdminPassword, dstAdminPassword);
+    Assert.NotEqual(srcRealmAdminPassword, dstRealmAdminPassword);
+    Assert.NotNull(reconcileRequest);
+    Assert.Equal(dstAdminPassword, reconcileRequest!.MasterAdminPassword);
+    Assert.NotEqual(srcAdminPassword, reconcileRequest.MasterAdminPassword);
+    Assert.Equal(dstRealmAdminPassword, reconcileRequest.RealmAdminPassword);
+    Assert.NotEqual(srcRealmAdminPassword, reconcileRequest.RealmAdminPassword);
+    Assert.Equal(dstSite.Databases["keycloak"], reconcileRequest.Database);
+    Assert.Equal(dstSite.DatabaseRoles["keycloak"], reconcileRequest.Role);
+    Assert.Equal(RealmName, reconcileRequest.Realm);
+    Assert.Equal(dstSite.Keycloak["client"], reconcileRequest.ClientId);
+    Assert.Equal("admin", reconcileRequest.MasterAdminUsername);
+    Assert.Equal(port, reconcileRequest.PostgresPort);
+
+    // The attempt is journaled with its phase, per-database statuses and file markers; the
+    // restore gate is released only after verification and the realm import marker is written.
+    var restoredJournal = File.ReadAllText(restore.JournalPath);
+    Assert.Contains("\"success\": true", restoredJournal);
+    Assert.Contains("\"phase\": \"verified\"", restoredJournal);
+    Assert.Contains("\"restore-gate\": \"released\"", restoredJournal);
+    Assert.Contains("\"realm-import-marker\": \"written\"", restoredJournal);
+    Assert.DoesNotContain(srcAdminPassword, restoredJournal);
+    Assert.DoesNotContain(dstAdminPassword, restoredJournal);
+    Assert.False(File.Exists(Path.Combine(dstRoot, "installations", "src-site", "restore.pending")));
+    Assert.True(File.Exists(Path.Combine(dstRoot, "instances", dstSite.Slot!, "keycloak", "imported")));
 
     var dstCfg = ConnectionString(dstRoot, dstSite, "cfg", port);
     Assert.Equal(SiteId, QueryString(dstCfg, "SELECT site_id::text FROM deployment WHERE id = 1;"));
@@ -588,7 +662,7 @@ public sealed class SiteBackupTaskTests : IDisposable
     Assert.Equal(2L, QueryLong(dstMap, "SELECT count(*) FROM objects;"));
     Assert.Equal(2L, QueryLong(dstMap, "SELECT count(*) FROM rights;"));
     Assert.Equal(expectedObjectsDigest, QueryString(dstMap,
-      "SELECT md5(string_agg(id::text || ':' || coalesce(parent_id::text, '') || ':' || name, '|' ORDER BY id)) FROM objects;"));
+      "SELECT md5(string_agg(id::text || ':' || coalesce(parent_id::text, '') || ':' || coalesce(owner_id::text, '') || ':' || name, '|' ORDER BY id)) FROM objects;"));
     Assert.Equal(expectedRightsDigest, QueryString(dstMap,
       "SELECT md5(string_agg(object_id::text || ':' || subject || ':' || action, '|' ORDER BY object_id, subject, action)) FROM rights;"));
     var dstKc = ConnectionString(dstRoot, dstSite, "keycloak", port);
@@ -626,7 +700,7 @@ public sealed class SiteBackupTaskTests : IDisposable
     // A bundle whose recorded verification summary disagrees with its database payload is
     // rejected, including a Keycloak user/role/key mismatch, and the failed attempt is journaled.
     DropDatabases();
-    ProvisionFreshDatabases(dstRoot, dstSite, port);
+    ProvisionWithProvisioner(dstApply, dstRoot, port);
     var parts = new List<BackupInputPart>();
     foreach (var part in content.Manifest.Parts)
     {
@@ -653,6 +727,264 @@ public sealed class SiteBackupTaskTests : IDisposable
     Assert.True(File.Exists(mismatch.JournalPath));
     var journal = File.ReadAllText(mismatch.JournalPath);
     Assert.Contains("\"success\": false", journal);
+  }
+
+  [Fact]
+  public void Restore_journals_incompatible_and_failed_attempts_and_retries_only_its_own_unfinished_objects()
+  {
+    if (string.IsNullOrWhiteSpace(AdminDsn))
+      return;
+    const string InstallationId = "r10-site";
+    const string SiteId = "44444444-4444-4444-4444-444444444444";
+    const string ObjectRoot = "bbbbbbbb-0000-0000-0000-000000000001";
+    const string ObjectChild = "bbbbbbbb-0000-0000-0000-000000000002";
+    const string RealmName = "tavms-ta1";
+    const string AdminUsername = "admin";
+    const string PeriodMain = "r10-1";
+    const string PeriodBroken = "r10-broken";
+    const string PeriodOther = "r10-other";
+    const string OtherInstallation = "other-site";
+    var (_, port, _, _) = Admin();
+    var env = new Dictionary<string, string?>
+    {
+      ["TAVMS_BACKUP_POSTGRES_HOST"] = "127.0.0.1",
+      ["TAVMS_BACKUP_POSTGRES_PORT"] = port.ToString(),
+    };
+    string? Env(string name) => env.GetValueOrDefault(name);
+
+    var siteManifest = $$"""{ "formatVersion": 1, "installationId": "{{InstallationId}}", "profile": "site" }""";
+    var srcRoot = Path.Combine(_work, "r10-src-root");
+    var srcApply = InstallationApplier.Apply(ManifestReader.Parse(siteManifest),
+      new ApplyOptions(Path.Combine(_work, "r10-src-registry"), srcRoot, "host-a",
+        CheckHostPorts: false, Environment: _ => null));
+    var srcSite = srcApply.Plan.Instances.Single();
+    ProvisionWithProvisioner(srcApply, srcRoot, port);
+
+    Execute(ConnectionString(srcRoot, srcSite, "cfg", port), $"""
+      CREATE TABLE schema_migrations (name text PRIMARY KEY);
+      INSERT INTO schema_migrations VALUES ('0000_init.sql'), ('0014_site_backup_and_maintenance.sql');
+      CREATE TABLE deployment (id int PRIMARY KEY, enrollment_open boolean NOT NULL DEFAULT true, site_id uuid NOT NULL, pairs_imported boolean NOT NULL DEFAULT false);
+      INSERT INTO deployment VALUES (1, true, '{SiteId}', false);
+      CREATE TABLE media_server_node (server_id text PRIMARY KEY, active boolean NOT NULL DEFAULT true);
+      CREATE TABLE device (id uuid PRIMARY KEY);
+      CREATE TABLE camera_setup (camera_id uuid PRIMARY KEY);
+      CREATE TABLE media_mtx_server (id uuid PRIMARY KEY);
+      """);
+    Execute(ConnectionString(srcRoot, srcSite, "map", port), $"""
+      CREATE TABLE schema_migrations (name text PRIMARY KEY);
+      INSERT INTO schema_migrations VALUES ('0000_init.sql'), ('0007_maintenance_barrier.sql');
+      CREATE TABLE objects (id uuid PRIMARY KEY, parent_id uuid, owner_id uuid, name text NOT NULL);
+      INSERT INTO objects VALUES ('{ObjectRoot}', NULL, NULL, 'Building'), ('{ObjectChild}', '{ObjectRoot}', '{ObjectRoot}', 'Hall');
+      CREATE TABLE rights (object_id uuid NOT NULL, subject text NOT NULL, action text NOT NULL, PRIMARY KEY (object_id, subject, action));
+      INSERT INTO rights VALUES ('{ObjectRoot}', 'alice', 'view_archive');
+      CREATE TABLE spaces (object_id uuid PRIMARY KEY);
+      CREATE TABLE device_node (object_id uuid PRIMARY KEY);
+      """);
+    Execute(ConnectionString(srcRoot, srcSite, "analytics", port),
+      "CREATE TABLE schema_migrations (name text PRIMARY KEY); INSERT INTO schema_migrations VALUES ('0000_init.sql'); CREATE TABLE marker (id int PRIMARY KEY); INSERT INTO marker VALUES (7);");
+    Execute(ConnectionString(srcRoot, srcSite, "state", port),
+      "CREATE TABLE schema_migrations (name text PRIMARY KEY); INSERT INTO schema_migrations VALUES ('0000_init.sql'); CREATE TABLE marker (id int PRIMARY KEY); INSERT INTO marker VALUES (8);");
+    Execute(ConnectionString(srcRoot, srcSite, "keycloak", port), $$"""
+      CREATE TABLE schema_migrations (name text PRIMARY KEY);
+      CREATE TABLE realm (id text PRIMARY KEY, name text NOT NULL);
+      CREATE TABLE user_entity (id text PRIMARY KEY, realm_id text NOT NULL, username text NOT NULL);
+      CREATE TABLE credential (id text PRIMARY KEY, user_id text NOT NULL);
+      CREATE TABLE keycloak_role (id text PRIMARY KEY, realm_id text NOT NULL, name text NOT NULL);
+      CREATE TABLE client (id text PRIMARY KEY, realm_id text NOT NULL, client_id text NOT NULL);
+      CREATE TABLE "MIGRATION_MODEL" (id text PRIMARY KEY, version text NOT NULL);
+      INSERT INTO "MIGRATION_MODEL" VALUES ('1', '26.8.1');
+      CREATE TABLE component (id text PRIMARY KEY, name text, parent_id text, provider_id text, provider_type text, realm_id text);
+      CREATE TABLE component_config (id text PRIMARY KEY, component_id text NOT NULL, name text NOT NULL, value text);
+      INSERT INTO realm VALUES ('realm-1', '{{RealmName}}');
+      INSERT INTO user_entity VALUES ('u1', 'realm-1', '{{AdminUsername}}');
+      INSERT INTO credential VALUES ('c1', 'u1');
+      INSERT INTO keycloak_role VALUES ('r1', 'realm-1', 'admin'), ('r2', 'realm-1', 'user');
+      INSERT INTO client VALUES ('cl1', 'realm-1', 'web-ta1');
+      INSERT INTO component VALUES
+        ('k1', 'rsa-generated', 'realm-1', 'rsa-generated', 'org.keycloak.keys.KeyProvider', 'realm-1'),
+        ('k2', 'aes-generated', 'realm-1', 'aes-generated', 'org.keycloak.keys.KeyProvider', 'realm-1');
+      INSERT INTO component_config VALUES
+        ('cc1', 'k1', 'privateKey', 'generated-private'), ('cc2', 'k1', 'certificate', 'generated-cert'),
+        ('cc3', 'k2', 'secret', 'generated-secret');
+      """);
+
+    var backups = Path.Combine(_work, "r10-backups");
+    var backup = SiteBackupTask.Backup(srcRoot, InstallationId, backups, PeriodMain, Env, Barrier());
+    Assert.True(backup.Ok, backup.Error);
+    var srcRecoveryKey = SecretAt(srcRoot, srcSite, SiteBackupTask.RecoveryKeySecret);
+    var key = Convert.FromBase64String(srcRecoveryKey);
+    var content = BackupBundle.Read(backup.BundlePath, key);
+    var srcKeyFile = Path.Combine(_work, "r10-recovery.key");
+    File.WriteAllText(srcKeyFile, srcRecoveryKey + "\n");
+
+    // A bundle of the same Site whose own summary matches a map with a broken owner_id link:
+    // row counts and digests agree, so only the explicit reference check can refuse it.
+    var srcMap = ConnectionString(srcRoot, srcSite, "map", port);
+    Execute(srcMap,
+      $"UPDATE objects SET owner_id = 'bbbbbbbb-0000-0000-0000-000000000099' WHERE id = '{ObjectChild}';");
+    var brokenBackup = SiteBackupTask.Backup(srcRoot, InstallationId, backups, PeriodBroken, Env, Barrier());
+    Assert.True(brokenBackup.Ok, brokenBackup.Error);
+
+    var dstRoot = Path.Combine(_work, "r10-dst-root");
+    var dstApply = InstallationApplier.Apply(ManifestReader.Parse(siteManifest),
+      new ApplyOptions(Path.Combine(_work, "r10-dst-registry"), dstRoot, "host-b",
+        CheckHostPorts: false, Environment: _ => null));
+    var dstSite = dstApply.Plan.Instances.Single();
+    ProvisionWithProvisioner(dstApply, dstRoot, port);
+
+    BackupManifest FreshManifest() => new()
+    {
+      OwnerId = content.Manifest.OwnerId,
+      SiteId = content.Manifest.SiteId,
+      InstallationId = content.Manifest.InstallationId,
+      PeriodKey = content.Manifest.PeriodKey,
+      CreatedAtUtc = content.Manifest.CreatedAtUtc,
+      SchemaVersions = content.Manifest.SchemaVersions,
+      Consistency = content.Manifest.Consistency,
+      RecoveryJournal = content.Manifest.RecoveryJournal,
+    };
+
+    string WriteTampered(
+      string fileName, Func<string, byte[], byte[]> transform, Action<BackupManifest>? change = null)
+    {
+      var manifest = FreshManifest();
+      change?.Invoke(manifest);
+      var parts = new List<BackupInputPart>();
+      foreach (var part in content.Manifest.Parts)
+      {
+        var data = content.Parts[part.Name];
+        parts.Add(new BackupInputPart(part.Name, part.Kind, part.DbKey, transform(part.Name, data)));
+      }
+      var path = Path.Combine(_work, fileName);
+      BackupBundle.Write(path, key, manifest, parts);
+      return path;
+    }
+
+    RestoreCommandResult DoRestore(string root, string bundlePath)
+    {
+      KeycloakAdminReconciler.ReconcileOverride = _ => { };
+      try
+      {
+        return SiteBackupTask.Restore(root, bundlePath, srcKeyFile, InstallationId, Env);
+      }
+      finally
+      {
+        KeycloakAdminReconciler.ReconcileOverride = null;
+      }
+    }
+
+    var failing = WriteTampered("failing-keycloak.tvmb",
+      (name, data) => name == "db/keycloak.sql" ? Encoding.UTF8.GetBytes("THIS IS NOT SQL;\n") : data);
+    var failedAttempt = DoRestore(dstRoot, failing);
+    Assert.False(failedAttempt.Ok);
+    Assert.Contains("psql restore of database 'keycloak'", failedAttempt.Error);
+    var gatePath = Path.Combine(dstRoot, "installations", InstallationId, "restore.pending");
+    Assert.True(File.Exists(gatePath));
+    using (var journalDoc = JsonDocument.Parse(File.ReadAllText(failedAttempt.JournalPath)))
+    {
+      var entry = journalDoc.RootElement.GetProperty("entries").EnumerateArray().Last();
+      Assert.False(entry.GetProperty("success").GetBoolean());
+      Assert.Equal("failed", entry.GetProperty("phase").GetString());
+      Assert.Equal("loaded", entry.GetProperty("databases").GetProperty("cfg").GetString());
+      Assert.Equal("failed", entry.GetProperty("databases").GetProperty("keycloak").GetString());
+      Assert.Equal("pending", entry.GetProperty("databases").GetProperty("map").GetString());
+      Assert.Equal("active", entry.GetProperty("files").GetProperty("restore-gate").GetString());
+    }
+
+    // A different bundle cannot clean the unfinished attempt's own objects.
+    var otherPeriod = WriteTampered("other-period.tvmb", (_, data) => data,
+      manifest => manifest.PeriodKey = PeriodOther);
+    var foreignAttempt = DoRestore(dstRoot, otherPeriod);
+    Assert.False(foreignAttempt.Ok);
+    Assert.Contains("unfinished restore attempt", foreignAttempt.Error);
+
+    // Retry of the same bundle cleans only its own unfinished databases and succeeds without
+    // any manual database cleanup.
+    var retried = DoRestore(dstRoot, backup.BundlePath);
+    Assert.True(retried.Ok, retried.Error);
+    Assert.True(retried.Verified);
+    Assert.False(File.Exists(gatePath));
+    Assert.Equal(2L, QueryLong(ConnectionString(dstRoot, dstSite, "map", port),
+      "SELECT count(*) FROM objects;"));
+
+    // A restored map whose link changed without changing the row count is refused by digest.
+    ProvisionWithProvisioner(dstApply, dstRoot, port);
+    var linkTampered = WriteTampered("link-tampered.tvmb", (name, data) =>
+    {
+      if (name != "db/map.sql") return data;
+      var text = Encoding.UTF8.GetString(data);
+      var original = $"{ObjectChild}\t{ObjectRoot}\t{ObjectRoot}\tHall";
+      Assert.Contains(original, text);
+      return Encoding.UTF8.GetBytes(text.Replace(original, $"{ObjectChild}\t{ObjectRoot}\t\\N\tHall"));
+    });
+    var linkAttempt = DoRestore(dstRoot, linkTampered);
+    Assert.False(linkAttempt.Ok);
+    Assert.Contains("verification summary", linkAttempt.Error);
+
+    // An incompatible Keycloak migration model version is refused and journaled.
+    ProvisionWithProvisioner(dstApply, dstRoot, port);
+    var modelTampered = WriteTampered("model-tampered.tvmb", (name, data) =>
+    {
+      if (name != "db/keycloak.sql") return data;
+      var text = Encoding.UTF8.GetString(data);
+      Assert.Contains("26.8.1", text);
+      return Encoding.UTF8.GetBytes(text.Replace("26.8.1", "99.0.0"));
+    });
+    var modelAttempt = DoRestore(dstRoot, modelTampered);
+    Assert.False(modelAttempt.Ok);
+    Assert.Contains("migration model version", modelAttempt.Error);
+
+    // A bundle naming another installation is refused by identity before any load.
+    var wrongInstallation = WriteTampered("wrong-installation.tvmb", (_, data) => data,
+      manifest => manifest.InstallationId = OtherInstallation);
+    var wrongInstallationAttempt = DoRestore(dstRoot, wrongInstallation);
+    Assert.False(wrongInstallationAttempt.Ok);
+    Assert.Contains("installation", wrongInstallationAttempt.Error);
+
+    // The target layout (bundle layout is compared before connecting) must match the bundle.
+    var layoutRoot = Path.Combine(_work, "r10-layout-root");
+    InstallationApplier.Apply(ManifestReader.Parse(siteManifest),
+      new ApplyOptions(Path.Combine(_work, "r10-layout-registry"), layoutRoot, "host-c",
+        CheckHostPorts: false, Environment: _ => null));
+    var layoutManifestPath = Path.Combine(layoutRoot, "installations", InstallationId, "manifest.json");
+    var layoutJson = File.ReadAllText(layoutManifestPath);
+    var mapDatabase = dstSite.Databases["map"];
+    Assert.Contains(mapDatabase, layoutJson);
+    File.WriteAllText(layoutManifestPath, layoutJson.Replace(mapDatabase, mapDatabase + "_other"));
+    var layoutAttempt = DoRestore(layoutRoot, backup.BundlePath);
+    Assert.False(layoutAttempt.Ok);
+    Assert.Contains("database names differ", layoutAttempt.Error);
+    Assert.True(File.Exists(layoutAttempt.JournalPath));
+    Assert.False(File.Exists(Path.Combine(layoutRoot, "installations", InstallationId, "restore.pending")));
+
+    // A broken owner_id reference is refused even though the bundle's own summary matches it.
+    var brokenRoot = Path.Combine(_work, "r10-broken-root");
+    var brokenApply = InstallationApplier.Apply(ManifestReader.Parse(siteManifest),
+      new ApplyOptions(Path.Combine(_work, "r10-broken-registry"), brokenRoot, "host-d",
+        CheckHostPorts: false, Environment: _ => null));
+    ProvisionWithProvisioner(brokenApply, brokenRoot, port);
+    var brokenAttempt = DoRestore(brokenRoot, brokenBackup.BundlePath);
+    Assert.False(brokenAttempt.Ok);
+    Assert.Contains("broken references", brokenAttempt.Error);
+    Assert.Contains("owner_id", brokenAttempt.Error);
+    Assert.True(File.Exists(Path.Combine(brokenRoot, "installations", InstallationId, "restore.pending")));
+    Assert.Contains("\"success\": false", File.ReadAllText(brokenAttempt.JournalPath));
+
+    // Every attempt on the target root is in the journal, with phases and no secrets.
+    var dstJournalText = File.ReadAllText(retried.JournalPath);
+    using (var journalDoc = JsonDocument.Parse(dstJournalText))
+    {
+      var entries = journalDoc.RootElement.GetProperty("entries").EnumerateArray().ToList();
+      Assert.Equal(6, entries.Count);
+      Assert.Contains(entries, e => e.GetProperty("success").GetBoolean());
+      Assert.Contains(entries, e => e.GetProperty("databases").TryGetProperty("cfg", out var s) && s.GetString() == "cleaned");
+      Assert.Contains(entries, e =>
+        e.GetProperty("phase").GetString() == "failed" &&
+        e.GetProperty("databases").TryGetProperty("keycloak", out var k) && k.GetString() == "failed");
+    }
+    Assert.DoesNotContain(srcRecoveryKey, dstJournalText);
+    Assert.DoesNotContain(SecretAt(dstRoot, dstSite, "KEYCLOAK_ADMIN_PASSWORD"), dstJournalText);
+    Assert.DoesNotContain(SecretAt(dstRoot, dstSite, "POSTGRES_CFG_PASSWORD"), dstJournalText);
   }
 
   private sealed class FailingWriteStream(Stream inner, long failAfter) : Stream

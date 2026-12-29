@@ -1,6 +1,7 @@
 using System.Net.Sockets;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using TaVms.Install;
 
 namespace TaVmsHost;
 
@@ -45,6 +46,10 @@ internal sealed class Supervisor(StackConfig config, ILogger<Supervisor> log) : 
       if (config.Slot is not null)
       {
         SlotIsolation.EnsureProof(config, log);
+        if (IsRestorePending(config.Slot.InstallationRoot, config.Slot.InstallationId))
+          throw new InvalidOperationException(
+            $"installation '{config.Slot.InstallationId}' has an unfinished restore; " +
+            "the slot stays stopped until the restore is verified");
         await Infrastructure.WaitForSlotInfrastructureAsync(config, log, stoppingToken);
         await EnsureKeycloakRealmAsync(config, stoppingToken);
         await StartInfrastructureAsync(stoppingToken);
@@ -93,6 +98,9 @@ internal sealed class Supervisor(StackConfig config, ILogger<Supervisor> log) : 
       throw;
     }
   }
+
+  internal static bool IsRestorePending(string root, string installationId) =>
+    File.Exists(SiteBackupTask.RestoreGatePath(root, installationId));
 
   public override async Task StopAsync(CancellationToken cancellationToken)
   {

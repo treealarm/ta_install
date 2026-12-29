@@ -19,7 +19,10 @@ public static class InfrastructureProvisioner
     ProvisionRabbitMq(plan, store, environment);
   }
 
-  private static void ProvisionPostgres(InstallationPlan plan, SecretStore store, Func<string, string?> environment)
+  /// <summary>Provisions the installation's PostgreSQL roles, databases and the extensions the
+  /// service migrations expect (PostGIS, pgcrypto, pg_trgm, pgvector). Public so the restore and
+  /// backup checks exercise the same administrative step a real installation runs.</summary>
+  public static void ProvisionPostgres(InstallationPlan plan, SecretStore store, Func<string, string?> environment)
   {
     var host = Require(environment, "TAVMS_PROVISION_POSTGRES_HOST");
     var port = RequirePort(environment, "TAVMS_PROVISION_POSTGRES_PORT");

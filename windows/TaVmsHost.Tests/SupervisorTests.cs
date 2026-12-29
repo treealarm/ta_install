@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using TaVms.Install;
 
 namespace TaVmsHost.Tests;
 
@@ -56,6 +57,28 @@ public sealed class SupervisorTests
     await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
       Supervisor.WaitForCoreInfrastructureAsync(
         config, NullLogger<Supervisor>.Instance, TimeSpan.FromSeconds(30), cts.Token));
+  }
+
+  [Fact]
+  public void An_unfinished_restore_marker_blocks_slot_startup()
+  {
+    const string InstallationId = "site-1";
+    var root = Directory.CreateTempSubdirectory("tavms-restore-gate").FullName;
+    try
+    {
+      var marker = SiteBackupTask.RestoreGatePath(root, InstallationId);
+      Assert.Equal(Path.Combine(root, "installations", InstallationId, SiteBackupTask.RestoreGateFileName), marker);
+      Directory.CreateDirectory(Path.GetDirectoryName(marker)!);
+      Assert.False(Supervisor.IsRestorePending(root, InstallationId));
+      File.WriteAllText(marker, "attempt\n");
+      Assert.True(Supervisor.IsRestorePending(root, InstallationId));
+      File.Delete(marker);
+      Assert.False(Supervisor.IsRestorePending(root, InstallationId));
+    }
+    finally
+    {
+      Directory.Delete(root, true);
+    }
   }
 
   private static DaprApp App(string appId) =>

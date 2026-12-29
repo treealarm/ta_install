@@ -22,6 +22,9 @@ SITE_ID=33333333-3333-3333-3333-333333333333
 USER_NAME=backup-user
 USER_PASSWORD=backup-user-pass-1
 ROLE_NAME=backup-tester
+ADMIN_USERNAME=admin
+NEW_USER_NAME=web-created-user
+NEW_USER_PASSWORD=web-created-pass-1
 
 cleanup() {
   docker rm -f "$KC2" "$KC1" "$PG2" "$PG1" >/dev/null 2>&1 || true
@@ -99,6 +102,13 @@ provision_databases() {
     pass=$(cat "$root/instances/$SLOT/secrets/db-$key.password")
     psql_admin "$container" postgres -c "CREATE ROLE \"$role\" LOGIN PASSWORD '$pass';" \
       -c "CREATE DATABASE \"$db\" OWNER \"$role\";" >/dev/null
+    # Like the standard provisioner, the administrative account creates the extensions the
+    # service migrations expect; the unprivileged owner receives the database, not the extension.
+    if [[ $key == map ]]; then
+      psql_admin "$container" "$db" -c "CREATE EXTENSION postgis; CREATE EXTENSION pg_trgm;" >/dev/null
+    elif [[ $key == cfg ]]; then
+      psql_admin "$container" "$db" -c "CREATE EXTENSION pgcrypto; CREATE EXTENSION pg_trgm;" >/dev/null
+    fi
     if [[ $with_schema == yes && $key == cfg ]]; then
       psql_admin "$container" "$db" -c "
         CREATE TABLE schema_migrations (name text PRIMARY KEY);
@@ -113,8 +123,8 @@ provision_databases() {
       psql_admin "$container" "$db" -c "
         CREATE TABLE schema_migrations (name text PRIMARY KEY);
         INSERT INTO schema_migrations VALUES ('0000_init.sql'), ('0007_maintenance_barrier.sql');
-        CREATE TABLE objects (id uuid PRIMARY KEY, parent_id uuid, name text NOT NULL);
-        INSERT INTO objects VALUES ('aaaaaaaa-0000-0000-0000-000000000001', NULL, 'shop');
+        CREATE TABLE objects (id uuid PRIMARY KEY, parent_id uuid, owner_id uuid, name text NOT NULL);
+        INSERT INTO objects VALUES ('aaaaaaaa-0000-0000-0000-000000000001', NULL, NULL, 'shop');
         CREATE TABLE rights (object_id uuid NOT NULL, subject text NOT NULL, action text NOT NULL, PRIMARY KEY (object_id, subject, action));
         INSERT INTO rights VALUES ('aaaaaaaa-0000-0000-0000-000000000001', 'alice', 'view_archive');
         CREATE TABLE spaces (object_id uuid PRIMARY KEY);
@@ -122,8 +132,15 @@ provision_databases() {
     fi
     psql_admin "$container" "$db" -c "
       DO \$\$ DECLARE item record; BEGIN
-        FOR item IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
-          EXECUTE format('ALTER TABLE %I OWNER TO %I', item.tablename, '$role');
+        FOR item IN
+          SELECT c.relname FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public' AND c.relkind = 'r'
+            AND NOT EXISTS (
+              SELECT 1 FROM pg_depend d
+              WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+        LOOP
+          EXECUTE format('ALTER TABLE %I OWNER TO %I', item.relname, '$role');
         END LOOP;
       END \$\$;" >/dev/null
   done
@@ -248,13 +265,49 @@ cp "$SECRETS/backup-recovery.key" "$WORK/recovery.key"
 start_pg "$PG2"
 PORT2=$(docker port "$PG2" 5432/tcp | head -1 | sed 's/.*://')
 provision_databases "$PG2" "$WORK/dst-root" no
+DST_MASTER_PASSWORD=$(cat "$WORK/dst-root/instances/$SLOT/secrets/keycloak-admin.password")
+DST_REALM_ADMIN_PASSWORD=$(cat "$WORK/dst-root/instances/$SLOT/secrets/keycloak-realm-admin.password")
+check "source and target master admin secrets differ" test "$MASTER_ADMIN_PASSWORD" != "$DST_MASTER_PASSWORD"
+check "source and target realm admin secrets differ" test "$REALM_ADMIN_PASSWORD" != "$DST_REALM_ADMIN_PASSWORD"
+
+# The restore runs an isolated Keycloak against the restored database to reconcile the
+# administrator passwords with the destination secrets; this wrapper starts the image on the
+# test network with the loopback port the installer chose.
+cat > "$WORK/kc-bin.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+DBURL="\${KC_DB_URL/127.0.0.1:$PORT2/$PG2:5432}"
+if [[ \${1:-} == bootstrap-admin ]]; then
+  docker run --rm --network "$NET" \
+    -e KC_DB=postgres -e "KC_DB_URL=\$DBURL" -e "KC_DB_USERNAME=\${KC_DB_USERNAME}" -e "KC_DB_PASSWORD=\${KC_DB_PASSWORD}" \
+    -e "TAVMS_KEYCLOAK_BOOTSTRAP_PASSWORD=\${TAVMS_KEYCLOAK_BOOTSTRAP_PASSWORD}" \
+    "$KEYCLOAK_IMAGE" "\$@"
+  exit \$?
+fi
+NAME="tavms-kc-reconcile-\$\$"
+docker run --rm --name "\$NAME" --network "$NET" -p "127.0.0.1:\${KC_HTTP_PORT}:8080" \
+  -e KC_DB=postgres -e "KC_DB_URL=\$DBURL" -e "KC_DB_USERNAME=\${KC_DB_USERNAME}" -e "KC_DB_PASSWORD=\${KC_DB_PASSWORD}" \
+  -e KC_HTTP_ENABLED=true -e KC_HTTP_HOST=0.0.0.0 -e KC_HTTP_PORT=8080 -e KC_HOSTNAME_STRICT=false -e KC_CACHE=local \
+  "$KEYCLOAK_IMAGE" start-dev &
+pid=\$!
+cleanup() { docker rm -f "\$NAME" >/dev/null 2>&1 || true; }
+trap 'cleanup; kill \$pid 2>/dev/null || true; wait \$pid 2>/dev/null || true' TERM INT EXIT
+wait \$pid
+EOF
+chmod +x "$WORK/kc-bin.sh"
 TAVMS_BACKUP_POSTGRES_HOST=127.0.0.1 TAVMS_BACKUP_POSTGRES_PORT=$PORT2 \
+  TAVMS_KEYCLOAK_BIN="$WORK/kc-bin.sh" \
   "${CLI[@]}" restore --root "$WORK/dst-root" --installation kc-site \
     --bundle "$BUNDLE" --recovery-key-file "$WORK/recovery.key" > "$WORK/restore.json" || {
       cat "$WORK/restore.json" >&2; fail "restore of the real Keycloak realm failed"; }
 [[ $(jq -r '.ok and .verified' "$WORK/restore.json") == true ]] \
   || { cat "$WORK/restore.json" >&2; fail "restore was not verified"; }
 ok "restore into the clean Site verified the real Keycloak schema and realm"
+
+RESTORED_MASTER_USERS=$(docker exec "$PG2" psql -U postgres -d "$KC_DB" -tAc "
+  SELECT string_agg(username, ',' ORDER BY username) FROM user_entity
+  WHERE realm_id = (SELECT id FROM realm WHERE name = 'master');" | tr -d '[:space:]')
+check "the temporary restore administrator was removed from the master realm" test "$RESTORED_MASTER_USERS" = "$ADMIN_USERNAME"
 
 DST_KEY_HASH=$(key_hash "$PG2" "$KC_DB")
 DST_CREDENTIAL_HASH=$(credential_hash "$PG2" "$KC_DB")
@@ -265,7 +318,7 @@ DST_KC_PASS=$(cat "$WORK/dst-root/instances/$SLOT/secrets/db-keycloak.password")
 docker run -d --name "$KC2" --network "$NET" -p 127.0.0.1::8080 \
   -e KC_DB=postgres -e "KC_DB_URL=jdbc:postgresql://$PG2:5432/$KC_DB" \
   -e "KC_DB_USERNAME=$KC_USER" -e "KC_DB_PASSWORD=$DST_KC_PASS" \
-  -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e "KC_BOOTSTRAP_ADMIN_PASSWORD=$MASTER_ADMIN_PASSWORD" \
+  -e "KC_BOOTSTRAP_ADMIN_USERNAME=$ADMIN_USERNAME" -e "KC_BOOTSTRAP_ADMIN_PASSWORD=$DST_MASTER_PASSWORD" \
   -e KC_HTTP_ENABLED=true -e KC_HOSTNAME_STRICT=false \
   "$KEYCLOAK_IMAGE" start-dev >/dev/null
 KCPORT2=$(docker port "$KC2" 8080/tcp | head -1 | sed 's/.*://')
@@ -277,4 +330,37 @@ STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
   "http://127.0.0.1:$KCPORT2/realms/$REALM/protocol/openid-connect/token" \
   -d grant_type=password -d "client_id=$CLIENT" -d "username=$USER_NAME" -d password=wrong || true)
 check "a wrong restored user password is refused" test "$STATUS" != 200
+
+# R9: the restored master administrator uses the destination secret (the web uses it for user
+# management); the source's password no longer works, and a new user can be created through the
+# ordinary Keycloak Admin REST API and log in.
+DST_MASTER_TOKEN=$(token "$KCPORT2" master admin-cli "$ADMIN_USERNAME" "$DST_MASTER_PASSWORD" | jq -r '.access_token // empty')
+check "the restored master administrator uses the destination secret" test -n "$DST_MASTER_TOKEN"
+OLD_MASTER_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  "http://127.0.0.1:$KCPORT2/realms/master/protocol/openid-connect/token" \
+  -d grant_type=password -d client_id=admin-cli -d "username=$ADMIN_USERNAME" \
+  -d "password=$MASTER_ADMIN_PASSWORD" || true)
+check "the old master administrator password is refused" test "$OLD_MASTER_STATUS" != 200
+NAUTH=(-H "Authorization: Bearer $DST_MASTER_TOKEN" -H "Content-Type: application/json")
+STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${NAUTH[@]}" \
+  "http://127.0.0.1:$KCPORT2/admin/realms/$REALM/users" \
+  -d "{\"username\":\"$NEW_USER_NAME\",\"enabled\":true,\"emailVerified\":true}")
+check "a new user is created through the admin API with the restored master administrator" test "$STATUS" = 201
+NEW_USER_ID=$(curl -sS "${NAUTH[@]}" \
+  "http://127.0.0.1:$KCPORT2/admin/realms/$REALM/users?username=$NEW_USER_NAME&exact=true" | jq -r '.[0].id')
+curl -sS -o /dev/null -X PUT "${NAUTH[@]}" \
+  "http://127.0.0.1:$KCPORT2/admin/realms/$REALM/users/$NEW_USER_ID/reset-password" \
+  -d "{\"type\":\"password\",\"value\":\"$NEW_USER_PASSWORD\",\"temporary\":false}"
+NEW_USER_LOGIN=$(token "$KCPORT2" "$REALM" "$CLIENT" "$NEW_USER_NAME" "$NEW_USER_PASSWORD" | jq -r '.access_token // empty')
+check "the newly created user logs in on the restored Keycloak" test -n "$NEW_USER_LOGIN"
+
+# R9: the application realm's initial administrator also uses the destination secret and the
+# source's password no longer works.
+DST_REALM_ADMIN_LOGIN=$(token "$KCPORT2" "$REALM" "$CLIENT" "$ADMIN_USERNAME" "$DST_REALM_ADMIN_PASSWORD" | jq -r '.access_token // empty')
+check "the restored application realm administrator uses the destination secret" test -n "$DST_REALM_ADMIN_LOGIN"
+OLD_REALM_ADMIN_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  "http://127.0.0.1:$KCPORT2/realms/$REALM/protocol/openid-connect/token" \
+  -d grant_type=password -d "client_id=$CLIENT" -d "username=$ADMIN_USERNAME" \
+  -d "password=$REALM_ADMIN_PASSWORD" || true)
+check "the old application realm administrator password is refused" test "$OLD_REALM_ADMIN_STATUS" != 200
 echo "all checks passed (Keycloak $KEYCLOAK_VERSION)"

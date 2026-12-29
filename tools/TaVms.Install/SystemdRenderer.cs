@@ -81,6 +81,21 @@ public sealed class SystemdRenderer : IPlatformRenderer
       files.Add(new($"{dir}/install.sh",
         RenderInstanceInstall(plan, instance, context, unitNames)));
     }
+    // No slot unit starts while an unfinished restore exists in the installation: the restore
+    // writes the marker before the first database load and removes it only after verification.
+    var gate = "ConditionPathExists=!" +
+      context.Absolute($"installations/{plan.InstallationId}/{SiteBackupTask.RestoreGateFileName}");
+    for (var i = 0; i < files.Count; i++)
+    {
+      var file = files[i];
+      if (file.RelativePath.StartsWith("instances/", StringComparison.Ordinal) &&
+          file.RelativePath.EndsWith(".service", StringComparison.Ordinal) &&
+          file.Content.StartsWith("[Unit]\n", StringComparison.Ordinal))
+      {
+        files[i] = new RenderedFile(file.RelativePath,
+          file.Content.Replace("[Unit]\n", "[Unit]\n" + gate + "\n"));
+      }
+    }
     return files;
   }
 
