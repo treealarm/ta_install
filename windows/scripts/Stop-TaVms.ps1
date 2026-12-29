@@ -36,10 +36,12 @@ foreach ($name in 'TaVmsHost', 'TaVms.RabbitMQ', 'TaVms.Postgres') {
 
 # Only the component directories: nothing else in the installation directory runs. mt_admin is
 # no longer shipped, but an upgrade over a version that had it still has to stop its process.
-$root = Resolve-Path $InstallDir -ErrorAction SilentlyContinue
-if ($root) {
+# Not $root: that is the typed [string] $Root parameter above, and PowerShell keeps the type
+# constraint for the scope, which would turn a PathInfo into a plain string.
+$installRoot = Resolve-Path -LiteralPath $InstallDir -ErrorAction SilentlyContinue
+if ($installRoot) {
   $prefixes = 'host', 'vms', 'dotnet', 'dapr', 'consul', 'mediamtx', 'pgsql', 'erlang', 'rabbitmq', 'keycloak', 'jre', 'mt_admin' |
-    ForEach-Object { (Join-Path $root.Path $_) + '\' }
+    ForEach-Object { (Join-Path $installRoot.Path $_) + '\' }
   Get-Process | Where-Object {
     $path = $_.Path
     $path -and ($prefixes | Where-Object { $path.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) })

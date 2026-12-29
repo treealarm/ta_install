@@ -81,6 +81,9 @@ check "separate Postgres and RabbitMQ per installation with own Erlang settings"
 check "Build-Stage publishes ta-install, TaVmsSlots and assets" bash -c \
   "grep -q 'ta-install' windows/scripts/Build-Stage.ps1 && grep -q 'TaVmsSlots.ps1' windows/scripts/Build-Stage.ps1 && grep -q 'assets\\\\keycloak' windows/scripts/Build-Stage.ps1"
 
+check "stop script does not shadow its typed Root parameter" bash -c \
+  "! grep -qE '^\s*\$root\s*=' windows/scripts/Stop-TaVms.ps1 && grep -q 'installRoot' windows/scripts/Stop-TaVms.ps1"
+
 # Renderer CLI on a manifest: per-slot names/pipes/dirs and the installation's Erlang settings.
 dotnet build tools/TaVms.Install/TaVms.Install.csproj -c Release --nologo >/dev/null
 CLI=(dotnet "$ROOT/tools/TaVms.Install/bin/Release/net10.0/ta-install.dll")
