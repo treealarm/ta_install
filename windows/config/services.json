@@ -177,7 +177,7 @@
     { "appId": "vmsfs${TAVMS_NODE_SUFFIX}", "exe": "dotnet\\VmsFs\\VmsFs.exe", "protocol": "grpc", "appPort": "${FS_VMS_PORT}",
       "daprHttpPort": 3604, "daprGrpcPort": 19035, "daprInternalGrpcPort": 19015, "metricsPort": 9194, "placement": false },
     { "appId": "vmssingleton", "roles": ["standalone", "core"], "exe": "dotnet\\VmsSingleton\\VmsSingleton.exe", "protocol": "grpc", "appPort": "${SINGLETON_VMS_PORT}",
-      "daprHttpPort": 3613, "daprGrpcPort": 19041, "daprInternalGrpcPort": 19024, "metricsPort": 9203, "placement": true },
+      "daprHttpPort": 3613, "daprGrpcPort": 19041, "daprInternalGrpcPort": 19024, "metricsPort": 9203, "placement": false },
     { "appId": "vmsonvif${TAVMS_NODE_SUFFIX}", "exe": "dotnet\\VmsOnvif\\VmsOnvif.exe", "protocol": "grpc", "appPort": "${ONVIF_SRV_PORT}",
       "daprHttpPort": 3602, "daprGrpcPort": 19033, "daprInternalGrpcPort": 19013, "metricsPort": 9192, "placement": true,
       "env": { "OWN_SERVER_ID": "vms${TAVMS_NODE_SUFFIX}" } },
@@ -188,7 +188,7 @@
       "daprHttpPort": 3610, "daprGrpcPort": 19040, "daprInternalGrpcPort": 19021, "metricsPort": 9200, "placement": false,
       "env": { "OWN_SERVER_ID": "vms${TAVMS_NODE_SUFFIX}" } },
     { "appId": "vmsptztrackingsingleton", "roles": ["standalone", "core"], "exe": "dotnet\\VmsPtzTrackingSingleton\\VmsPtzTrackingSingleton.exe", "protocol": "grpc", "appPort": "${PTZ_TRACKING_VMS_PORT}",
-      "daprHttpPort": 3616, "daprGrpcPort": 19042, "daprInternalGrpcPort": 19027, "metricsPort": 9206, "placement": true },
+      "daprHttpPort": 3616, "daprGrpcPort": 19042, "daprInternalGrpcPort": 19027, "metricsPort": 9206, "placement": false },
     { "appId": "vms${TAVMS_NODE_SUFFIX}", "exe": "vms\\vms.exe", "protocol": "grpc", "appPort": "${GRPC_VMS_PORT}",
       "daprHttpPort": 3607, "daprGrpcPort": 19038, "daprInternalGrpcPort": 19018, "metricsPort": 9197, "placement": false },
     // On every machine: an operator opens any of them and sees the whole deployment. Nothing calls

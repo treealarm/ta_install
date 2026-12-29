@@ -106,6 +106,11 @@ for slot in ta1 ta2 ta3 ta4; do
   check "slot $slot compose has its own project name" grep -q "^name: tavms-$slot$" "$file"
   check "slot $slot has no host networking" bash -c "! grep -q 'network_mode: host' '$file'"
   check "slot $slot joins the installation infrastructure network" grep -q 'external: true' "$file"
+  check "slot $slot has one shared contour network namespace" grep -q "network_mode: \"service:netns-$slot\"" "$file"
+  check "slot $slot netns owner is attached to contour and infra networks" \
+    grep -q "networks: \[contour, infra\]" "$file"
+  check "slot $slot only the netns owner publishes ports" \
+    test "$(grep -c '^    ports:$' "$file")" = 1
   ! grep -q "/instances/$([[ $slot == ta1 || $slot == ta2 ]] && echo ta3 || echo ta1)/" "$file" \
     && ok "slot $slot compose references no neighbour's directories" || fail "slot $slot references a neighbour"
 done
@@ -143,10 +148,10 @@ check "keycloak 3 issued a token for realm tavms-ta3" test -n "$T3"
 check "keycloak 1 refuses another slot's client" test \
   "$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$K1/realms/tavms-ta1/protocol/openid-connect/token" \
     -d grant_type=password -d client_id=web-ta3 -d username=admin -d password="$K1P")" = 401
-check "slot ta1 web points at its own Keycloak hostname" \
-  grep -q "http://keycloak-ta1:8080" "$WORK/root/instances/ta1/compose.yml"
-check "slot ta3 web points at its own Keycloak hostname" \
-  grep -q "http://keycloak-ta3:8080" "$WORK/root/instances/ta3/compose.yml"
+check "slot ta1 web points at its own Keycloak port inside the contour netns" \
+  grep -q "KEYCLOAK_URL=http://127.0.0.1:$K1" "$WORK/root/instances/ta1/config/web-vms.env"
+check "slot ta3 web points at its own Keycloak port inside the contour netns" \
+  grep -q "KEYCLOAK_URL=http://127.0.0.1:$K3" "$WORK/root/instances/ta3/config/web-vms.env"
 
 # Two isolated MediaMTX instances (node slots ta2 and ta4).
 for slot in ta2 ta4; do

@@ -26,8 +26,8 @@ internal static class ServiceCatalog
     new("vmscfg", "site", "fixed:vmscfg", "grpc"),
     new("vmsmap", "site", "fixed:vmsmap", "grpc", NeedsData: true),
     new("vmsutils", "site", "fixed:vmsutils", "grpc", NeedsData: false),
-    new("vmssingleton", "site", "fixed:vmssingleton", "grpc", Placement: true),
-    new("vmsptztrackingsingleton", "site", "fixed:vmsptztrackingsingleton", "grpc", Placement: true),
+    new("vmssingleton", "site", "fixed:vmssingleton", "grpc"),
+    new("vmsptztrackingsingleton", "site", "fixed:vmsptztrackingsingleton", "grpc"),
     new("vmslogger", "site", "fixed:vmslogger", "grpc"),
     new("web-vms", "site", "fixed:web-vms", "http", NeedsExports: true),
     // The pre-47a integration adapter was a fixed process of a single-machine install; a new Site

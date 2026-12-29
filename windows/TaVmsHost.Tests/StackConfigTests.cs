@@ -111,7 +111,7 @@ public sealed class StackConfigTests : IDisposable
       .Where(a => config.Sidecar(a).Args.Contains("--placement-host-address"))
       .Select(a => a.AppId)
       .ToHashSet();
-    Assert.Equal(["vmsonvif", "vmsonvif-actors", "vmsptztrackingsingleton", "vmssingleton"], withPlacement.Order(StringComparer.Ordinal));
+    Assert.Equal(["vmsonvif", "vmsonvif-actors"], withPlacement.Order(StringComparer.Ordinal));
   }
 
   [Fact]

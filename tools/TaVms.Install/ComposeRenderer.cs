@@ -15,6 +15,9 @@ public sealed class ComposeRenderer : IPlatformRenderer
   private const string RabbitMqImage = "rabbitmq:management";
   private const string KeycloakImage = "quay.io/keycloak/keycloak:latest";
   private const string MediaMtxImage = "bluenviron/mediamtx:latest";
+  // A tiny process whose only job is to hold the contour's single network namespace; every
+  // other container of the slot shares it with network_mode: service:<netns>.
+  private const string NetnsImage = "alpine:latest";
 
   public string Platform => "compose";
 
@@ -130,6 +133,8 @@ public sealed class ComposeRenderer : IPlatformRenderer
       "services:",
     };
 
+    RenderNetns(lines, instance);
+
     foreach (var service in instance.Services)
     {
       RenderApp(lines, plan, instance, service, context);
@@ -150,6 +155,48 @@ public sealed class ComposeRenderer : IPlatformRenderer
     lines.Add($"    name: {InfraNetworkName(plan.InstallationId)}");
     lines.Add("    external: true");
     return RenderText.Join(lines);
+  }
+
+  public static string NetnsName(InstanceStatePlan instance) => $"netns-{instance.Slot}";
+
+  // One isolated network namespace for the whole contour. Every app, sidecar, placement, Keycloak
+  // and MediaMTX runs in it, so loopback reaches every process of the slot and the SQLite name
+  // resolver works; the namespace itself is held by this stable container for the group's lifetime.
+  // If it is lost the group is recreated (docker compose up -d --force-recreate), never the data:
+  // all state lives in bind mounts outside the containers. Only the operator-facing ports are
+  // published, and only on the host loopback; internal Dapr and app ports stay unpublished.
+  private static void RenderNetns(List<string> lines, InstanceStatePlan instance)
+  {
+    var ports = new List<string>();
+    foreach (var service in instance.Services)
+    {
+      if (service.Key == "web-vms")
+        ports.Add($"127.0.0.1:{instance.Ports[$"{service.Key}.app"]}:{instance.Ports[$"{service.Key}.app"]}");
+    }
+    if (instance.Role == "site" && instance.Ports.TryGetValue("keycloak.http", out var keycloakPort))
+      ports.Add($"127.0.0.1:{keycloakPort}:{keycloakPort}");
+    if (instance.Role == "node" && instance.MediaMtx)
+    {
+      ports.Add($"127.0.0.1:{instance.Ports["mediamtx.rtsp"]}:8554");
+      ports.Add($"127.0.0.1:{instance.Ports["mediamtx.webrtc"]}:8889");
+      ports.Add($"127.0.0.1:{instance.Ports["mediamtx.api"]}:9997");
+      ports.Add($"127.0.0.1:{instance.Ports["mediamtx.rtp-udp"]}:8000/udp");
+      ports.Add($"127.0.0.1:{instance.Ports["mediamtx.rtcp-udp"]}:8001/udp");
+      ports.Add($"127.0.0.1:{instance.Ports["mediamtx.ice-udp"]}:8189/udp");
+    }
+    var name = NetnsName(instance);
+    lines.Add($"  {name}:");
+    lines.Add($"    image: {NetnsImage}");
+    lines.Add("    command: [\"sleep\", \"infinity\"]");
+    lines.Add("    restart: unless-stopped");
+    lines.Add("    logging: *logging");
+    lines.Add("    networks: [contour, infra]");
+    if (ports.Count > 0)
+    {
+      lines.Add("    ports:");
+      foreach (var port in ports)
+        lines.Add($"      - {PlatformRenderers.Quote(port)}");
+    }
   }
 
   private static void RenderApp(
@@ -181,12 +228,9 @@ public sealed class ComposeRenderer : IPlatformRenderer
       }
     }
 
-    if (service.Key == "web-vms")
-    {
-      lines.Add("    ports:");
-      lines.Add($"      - \"127.0.0.1:{appPort}:{appPort}\"");
-    }
-    lines.Add("    networks: [contour, infra]");
+    lines.Add($"    network_mode: \"service:{NetnsName(instance)}\"");
+    lines.Add("    depends_on:");
+    lines.Add($"      - {NetnsName(instance)}");
   }
 
   private static SortedDictionary<string, string> AppEnvironmentOverrides(
@@ -221,10 +265,6 @@ public sealed class ComposeRenderer : IPlatformRenderer
         env[$"POSTGRES_{upper}_PORT"] = "5432";
       }
     }
-    if (service.Key == "web-vms" && instance.Role == "site")
-      env["KEYCLOAK_URL"] = $"http://keycloak-{instance.Slot}:8080";
-    if (service.Key == "vmscfg" && instance.Role == "node" && instance.MediaMtx)
-      env["VMS_MTX_HOST"] = $"mediamtx-{instance.Slot}";
     return env;
   }
 
@@ -255,6 +295,7 @@ public sealed class ComposeRenderer : IPlatformRenderer
       "--dapr-http-port", daprHttp.ToString(),
       "--dapr-grpc-port", daprGrpc.ToString(),
       "--dapr-internal-grpc-port", daprInternal.ToString(),
+      "--dapr-internal-grpc-listen-address", "127.0.0.1",
       "--dapr-listen-addresses", "127.0.0.1",
       "--metrics-port", metrics.ToString(),
       "--metrics-listen-address", "127.0.0.1",
@@ -264,7 +305,7 @@ public sealed class ComposeRenderer : IPlatformRenderer
     if (service.Placement && instance.Ports.TryGetValue("placement.grpc", out var placementPort))
     {
       command.Add("--placement-host-address");
-      command.Add($"placement-{instance.Slot}:{placementPort}");
+      command.Add($"127.0.0.1:{placementPort}");
     }
     foreach (var part in command)
       lines.Add($"      - {PlatformRenderers.Quote(part)}");
@@ -272,8 +313,9 @@ public sealed class ComposeRenderer : IPlatformRenderer
     lines.Add($"      - {PlatformRenderers.Quote($"{daprDir}/components:/components:ro")}");
     lines.Add($"      - {PlatformRenderers.Quote($"{daprDir}/config.yaml:/dapr/config.yaml:ro")}");
     lines.Add($"      - {PlatformRenderers.Quote($"{stateDir}:/dapr-state:rw")}");
-    lines.Add("    network_mode: \"service:" + service.Key + "\"");
+    lines.Add($"    network_mode: \"service:{NetnsName(instance)}\"");
     lines.Add("    depends_on:");
+    lines.Add($"      - {NetnsName(instance)}");
     lines.Add($"      - {service.Key}");
   }
 
@@ -295,15 +337,15 @@ public sealed class ComposeRenderer : IPlatformRenderer
     lines.Add($"      KC_DB_URL: \"jdbc:postgresql://postgres:5432/{keycloakDb}\"");
     lines.Add("      KC_HTTP_ENABLED: \"true\"");
     lines.Add("      KC_HTTP_HOST: \"0.0.0.0\"");
-    lines.Add("      KC_HTTP_PORT: \"8080\"");
+    lines.Add($"      KC_HTTP_PORT: \"{port}\"");
     lines.Add("      KC_HOSTNAME_STRICT: \"false\"");
     lines.Add("      KC_CACHE: \"local\"");
     lines.Add("      JAVA_OPTS_KC_HEAP: \"-Xms64m -Xmx512m\"");
-    lines.Add("    ports:");
-    lines.Add($"      - \"127.0.0.1:{port}:8080\"");
     lines.Add("    volumes:");
     lines.Add($"      - {PlatformRenderers.Quote($"{realm}:/opt/keycloak/data/import/realm.json:ro")}");
-    lines.Add("    networks: [contour, infra]");
+    lines.Add($"    network_mode: \"service:{NetnsName(instance)}\"");
+    lines.Add("    depends_on:");
+    lines.Add($"      - {NetnsName(instance)}");
   }
 
   private static void RenderMediaMtx(List<string> lines, InstanceStatePlan instance, RenderContext context)
@@ -329,16 +371,11 @@ public sealed class ComposeRenderer : IPlatformRenderer
     lines.Add("      MTX_HLS: \"no\"");
     lines.Add("      MTX_SRT: \"no\"");
     lines.Add("      MTX_MOQ: \"no\"");
-    lines.Add("    ports:");
-    lines.Add($"      - \"127.0.0.1:{instance.Ports["mediamtx.rtsp"]}:8554\"");
-    lines.Add($"      - \"127.0.0.1:{instance.Ports["mediamtx.webrtc"]}:8889\"");
-    lines.Add($"      - \"127.0.0.1:{instance.Ports["mediamtx.api"]}:9997\"");
-    lines.Add($"      - \"127.0.0.1:{instance.Ports["mediamtx.rtp-udp"]}:8000/udp\"");
-    lines.Add($"      - \"127.0.0.1:{instance.Ports["mediamtx.rtcp-udp"]}:8001/udp\"");
-    lines.Add($"      - \"127.0.0.1:{instance.Ports["mediamtx.ice-udp"]}:8189/udp\"");
     lines.Add("    volumes:");
     lines.Add($"      - {PlatformRenderers.Quote($"{yml}:/mediamtx.yml:ro")}");
-    lines.Add("    networks: [contour]");
+    lines.Add($"    network_mode: \"service:{NetnsName(instance)}\"");
+    lines.Add("    depends_on:");
+    lines.Add($"      - {NetnsName(instance)}");
   }
 
   private static void RenderPlacement(List<string> lines, InstanceStatePlan instance, int grpcPort)
@@ -353,15 +390,17 @@ public sealed class ComposeRenderer : IPlatformRenderer
     {
       "./placement",
       "-port", grpcPort.ToString(),
-      "-listen-address", "0.0.0.0",
+      "-listen-address", "127.0.0.1",
       "-healthz-port", instance.Ports["placement.healthz"].ToString(),
-      "-healthz-listen-address", "0.0.0.0",
+      "-healthz-listen-address", "127.0.0.1",
       "-metrics-port", instance.Ports["placement.metrics"].ToString(),
-      "-metrics-listen-address", "0.0.0.0",
+      "-metrics-listen-address", "127.0.0.1",
     };
     foreach (var part in command)
       lines.Add($"      - {PlatformRenderers.Quote(part)}");
-    lines.Add("    networks: [contour]");
+    lines.Add($"    network_mode: \"service:{NetnsName(instance)}\"");
+    lines.Add("    depends_on:");
+    lines.Add($"      - {NetnsName(instance)}");
   }
 }
 

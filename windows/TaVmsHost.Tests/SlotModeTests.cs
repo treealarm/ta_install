@@ -77,13 +77,15 @@ public sealed class SlotModeTests : IDisposable
     Assert.Equal(Path.Combine(_root, "instances", sitePlan.Slot), site.Data);
     Assert.Equal(Path.Combine(_root, "instances", nodePlan.Slot), node.Data);
 
-    // Site: placement and Keycloak, no MediaMTX; node: placement and MediaMTX, no Keycloak.
+    // Site: Keycloak only and no placement (no ONVIF actors live there); node: placement because
+    // of the ONVIF actors and MediaMTX; neither runs Consul or Sentry.
     Assert.Contains(site.Manifest.Infrastructure, i => i.Name == "keycloak");
-    Assert.Contains(site.Manifest.Infrastructure, i => i.Name == "placement");
+    Assert.DoesNotContain(site.Manifest.Infrastructure, i => i.Name == "placement");
     Assert.DoesNotContain(site.Manifest.Infrastructure, i => i.Name is "mediamtx" or "consul-server" or "consul-agent" or "sentry");
     Assert.Contains(node.Manifest.Infrastructure, i => i.Name == "mediamtx");
     Assert.Contains(node.Manifest.Infrastructure, i => i.Name == "placement");
     Assert.DoesNotContain(node.Manifest.Infrastructure, i => i.Name is "keycloak" or "consul-server" or "consul-agent" or "sentry");
+    Assert.DoesNotContain(sitePlan.Ports.Keys, k => k.StartsWith("placement.", StringComparison.Ordinal));
     Assert.DoesNotContain(node.Manifest.Apps, a => a.AppId is "roitrc" or "analytics-worker" or "web-vms");
     Assert.Contains(node.Manifest.Apps, a => a.AppId == "vms");
     Assert.DoesNotContain(site.Manifest.Apps, a => a.AppId == "vms");
@@ -220,7 +222,7 @@ public sealed class SlotModeTests : IDisposable
     var daprRule = siteRules.Single(r => r.Port == sitePlan.Ports["vmscfg.dapr-grpc"]);
     Assert.Equal([sitePlan.Names["windowsService"]], daprRule.PermitServiceNames);
     Assert.Contains(siteRules, r => r.Port == sitePlan.Ports["keycloak.http"]);
-    Assert.Contains(siteRules, r => r.Port == sitePlan.Ports["placement.metrics"]);
+    Assert.Contains(nodeRules, r => r.Port == nodePlan.Ports["placement.metrics"]);
 
     var nodeRule = nodeRules.Single(r => r.Port == nodePlan.Ports["vms.app"]);
     Assert.Equal([nodePlan.Names["windowsService"]], nodeRule.PermitServiceNames);

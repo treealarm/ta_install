@@ -37,9 +37,11 @@ base64-encoded from the secret store (`--apply` also materializes admin secrets 
 components):
 
 - **compose**: `installations/<id>/infrastructure/compose.yml` (installation-scoped PostgreSQL and
-  RabbitMQ, own project/network/ports) and `instances/<slot>/compose.yml` (slot project, network,
-  bind mounts, per-service env files, Dapr sidecars in the app's network namespace, Keycloak and
-  MediaMTX when enabled). `--apply` writes the infrastructure env files and the container-side Dapr
+  RabbitMQ, own project/network/ports) and `instances/<slot>/compose.yml` (slot project, network, bind mounts, per-service env files;
+  one stable `netns-<slot>` container holds a single isolated network namespace shared by every
+  app, Dapr sidecar, placement, Keycloak and MediaMTX of the slot via `network_mode: service:netns-<slot>`,
+  so the contour's loopback SQLite resolver and internal ports stay private; only the web, Keycloak
+  and MediaMTX ports are published on host loopback). `--apply` writes the infrastructure env files and the container-side Dapr
   components/config.
 - **systemd**: per-slot target and one service per app, sidecar, placement, Keycloak, MediaMTX and
   the slot's nftables loopback filter; installation-scoped PostgreSQL/RabbitMQ units; `install.sh`

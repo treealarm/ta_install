@@ -332,11 +332,11 @@ public sealed class PlatformRenderTests
     var plan = Plan("standalone");
     var all = plan.Instances.SelectMany(i => i.Ports.Values).ToList();
     Assert.Equal(all.Count, all.Distinct().Count());
-    foreach (var instance in plan.Instances)
-    {
-      Assert.True(instance.Ports.ContainsKey("placement.grpc"));
-      Assert.True(instance.Ports.ContainsKey("placement.healthz"));
-      Assert.True(instance.Ports.ContainsKey("placement.metrics"));
-    }
+    var site = plan.Instances.Single(i => i.Role == "site");
+    Assert.DoesNotContain(site.Ports.Keys, k => k.StartsWith("placement.", StringComparison.Ordinal));
+    var node = plan.Instances.Single(i => i.Role == "node");
+    Assert.True(node.Ports.ContainsKey("placement.grpc"));
+    Assert.True(node.Ports.ContainsKey("placement.healthz"));
+    Assert.True(node.Ports.ContainsKey("placement.metrics"));
   }
 }

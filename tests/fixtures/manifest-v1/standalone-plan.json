@@ -38,9 +38,6 @@
       "mediaMtx": false,
       "ports": {
         "keycloak.http": 21160,
-        "placement.grpc": 21161,
-        "placement.healthz": 21168,
-        "placement.metrics": 21169,
         "vmscfg.app": 21000,
         "vmscfg.dapr-grpc": 21064,
         "vmscfg.dapr-http": 21032,
@@ -225,7 +222,7 @@
           "key": "vmssingleton",
           "appId": "vmssingleton",
           "protocol": "grpc",
-          "placement": true,
+          "placement": false,
           "needsData": true,
           "needsStorage": false,
           "needsExports": false
@@ -234,7 +231,7 @@
           "key": "vmsptztrackingsingleton",
           "appId": "vmsptztrackingsingleton",
           "protocol": "grpc",
-          "placement": true,
+          "placement": false,
           "needsData": true,
           "needsStorage": false,
           "needsExports": false
