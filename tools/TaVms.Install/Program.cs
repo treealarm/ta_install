@@ -62,7 +62,8 @@ try
       var legacy = options.ContainsKey("import-legacy") || manifest.Instances?.Any(i => i.Legacy == true) == true;
       var result = InstallationPlanner.Plan(manifest, registry, new PlannerOptions(
         hostName, LegacyImport: legacy, AllowExistingInstallation: options.ContainsKey("allow-existing"),
-        PortPolicy: PortPolicy.FromHost(), CheckHostPorts: options.ContainsKey("check-host-ports")));
+        PortPolicy: PortPolicy.FromHost(), CheckHostPorts: options.ContainsKey("check-host-ports"),
+        Root: options.TryGetValue("root", out var planRoot) ? Path.GetFullPath(planRoot) : null));
       Console.Write(PlanJson.Write(result.Plan));
       return 0;
     }
@@ -120,15 +121,15 @@ try
       var platform = options.GetValueOrDefault("platform")
         ?? throw new ManifestException("--platform is required for render: compose, systemd, kubernetes or windows");
       var root = options.TryGetValue("root", out var rootValue)
-        ? Path.GetFullPath(rootValue)
+        ? InstallationApplier.CanonicalRoot(rootValue)
         : throw new ManifestException("--root is required for render");
-      var outDir = options.TryGetValue("out", out var outValue) ? Path.GetFullPath(outValue) : root;
-      if (!string.Equals(outDir.TrimEnd(Path.DirectorySeparatorChar), root.TrimEnd(Path.DirectorySeparatorChar),
-            StringComparison.Ordinal))
+      var outDir = options.TryGetValue("out", out var outValue)
+        ? InstallationApplier.CanonicalRoot(outValue)
+        : root;
+      if (!string.Equals(outDir, root, StringComparison.Ordinal))
         throw new ManifestException(
           "--out must equal --root: rendered files reference the installation root's absolute paths");
       var registryDir = RegistryDir(options);
-      var registry = HostRegistry.Load(registryDir);
       var linkFixture = options.TryGetValue("link-fixture", out var fixtureDir)
         ? LinkFixture.Load(fixtureDir)
         : null;
@@ -136,66 +137,113 @@ try
         throw new ManifestException(
           "--link-fixture is supported with --platform compose only: the L4 forwarder belongs to the contour netns");
       var manifest = ManifestReader.ParseFile(positional[1]);
-      var hasStored = manifest.Instances?.Any(i => !string.IsNullOrEmpty(i.Slot) || i.Resources is not null) == true;
-      if (!hasStored && manifest.InstallationId is { Length: > 0 } declaredId)
-      {
-        var activePath = new SecretStore(root).Resolve($"installations/{declaredId}/manifest.json");
-        if (File.Exists(activePath))
-        {
-          var active = InstallationApplier.ReadManifestFile(activePath);
-          manifest = active;
-        }
-      }
+      ManifestValidation.ValidateDeclaration(manifest);
       var hostName = options.GetValueOrDefault("host") ?? Environment.MachineName;
-      var planResult = InstallationPlanner.Plan(manifest, registry, new PlannerOptions(
-        hostName,
-        LegacyImport: manifest.Instances?.Any(i => i.Legacy == true) == true,
-        AllowExistingInstallation: true,
-        PortPolicy: PortPolicy.FromHost(),
-        CheckHostPorts: options.ContainsKey("check-host-ports")));
+      var legacyImport = manifest.Instances?.Any(i => i.Legacy == true) == true;
+      var checkHostPorts = options.ContainsKey("check-host-ports");
+      var apply = options.ContainsKey("apply");
       var store = new SecretStore(root);
       var baseEnv = options.TryGetValue("base-env", out var baseEnvPath) ? ReadEnvFile(baseEnvPath) : null;
       var assetsDir = PlatformRenderers.FindAssetsDir(options.GetValueOrDefault("assets"));
-      var apply = options.ContainsKey("apply");
-      if (apply)
+
+      // Writing is allowed only for an unambiguously identified active installation: its
+      // manifest and reservations already exist under the registry lock. --apply creates a
+      // missing installation through the same Apply, so a render can never reserve nothing.
+      var active = InstallationApplier.FindActiveManifest(manifest, root, HostRegistry.Load(registryDir));
+      ManifestDocument effective;
+      if (active is not null)
       {
-        ServiceMaterializer.EnsureSecrets(planResult.Plan, store);
-        ServiceMaterializer.Materialize(planResult.Plan, store, baseEnv);
-        if (linkFixture is not null)
-          LinkFixtureMaterializer.Materialize(planResult.Plan, store, linkFixture);
-        switch (platform)
+        effective = active;
+      }
+      else if (apply)
+      {
+        var applied = InstallationApplier.Apply(manifest, new ApplyOptions(
+          registryDir, root, hostName, LegacyImport: legacyImport, Provision: false,
+          CheckHostPorts: checkHostPorts, BaseEnv: baseEnv));
+        effective = applied.Manifest;
+      }
+      else
+      {
+        // A clean dry run: plan against a snapshot, write neither registry nor files.
+        var dryPlan = InstallationPlanner.Plan(manifest, HostRegistry.Load(registryDir), new PlannerOptions(
+          hostName, LegacyImport: legacyImport, AllowExistingInstallation: true,
+          PortPolicy: PortPolicy.FromHost(), CheckHostPorts: checkHostPorts, Root: root));
+        Console.WriteLine(JsonSerializer.Serialize(new
         {
-          case "compose":
-            ComposeMaterializer.Materialize(planResult.Plan,
-              BuildContext(root, assetsDir, options, store, baseEnv, linkFixture), store);
-            break;
-          case "systemd":
-            SystemdRenderer.SystemdMaterializer.Materialize(planResult.Plan,
-              BuildContext(root, assetsDir, options, store, baseEnv, linkFixture), store);
-            break;
-          case "kubernetes":
-            KubernetesMaterializer.Materialize(planResult.Plan,
-              BuildContext(root, assetsDir, options, store, baseEnv, linkFixture), store);
-            break;
-          case "windows":
-            WindowsRenderer.WindowsMaterializer.Materialize(planResult.Plan,
-              BuildContext(root, assetsDir, options, store, baseEnv, linkFixture), store);
-            break;
-        }
+          platform,
+          dryRun = true,
+          installationId = dryPlan.Plan.InstallationId,
+          profile = dryPlan.Plan.Profile,
+          outDir,
+          instances = dryPlan.Plan.Instances.Select(i => new
+          {
+            role = i.Role,
+            localName = i.LocalName,
+            slot = i.Slot,
+            mediaMtx = i.MediaMtx,
+            services = i.Services.Count,
+          }),
+          files = Array.Empty<string>(),
+        }, new JsonSerializerOptions { WriteIndented = true }));
+        return 0;
       }
-      var context = BuildContext(root, assetsDir, options, store, baseEnv, linkFixture);
-      var renderer = PlatformRenderers.For(platform);
-      var files = renderer.Render(planResult.Plan, context);
-      foreach (var file in files)
+
+      InstallationPlanResult planResult;
+      IReadOnlyList<RenderedFile> files;
+      using (HostRegistry.AcquireLock(registryDir))
       {
-        new SecretStore(outDir).WriteFile(file.RelativePath, file.Content,
-          secret: platform == "kubernetes" || file.RelativePath.StartsWith("instances/", StringComparison.Ordinal) &&
-            file.RelativePath.Contains("/dapr/", StringComparison.Ordinal));
+        var registry = HostRegistry.Load(registryDir);
+        var current = InstallationApplier.FindActiveManifest(effective, root, registry)
+          ?? throw new ManifestException(
+            $"installation '{effective.InstallationId}' is not active under '{root}'; refusing to write");
+        planResult = InstallationPlanner.Plan(current, registry, new PlannerOptions(
+          hostName,
+          LegacyImport: legacyImport,
+          AllowExistingInstallation: true,
+          PortPolicy: PortPolicy.FromHost(),
+          CheckHostPorts: checkHostPorts,
+          Root: root));
+        if (apply)
+        {
+          ServiceMaterializer.EnsureSecrets(planResult.Plan, store);
+          ServiceMaterializer.Materialize(planResult.Plan, store, baseEnv);
+          if (linkFixture is not null)
+            LinkFixtureMaterializer.Materialize(planResult.Plan, store, linkFixture);
+          switch (platform)
+          {
+            case "compose":
+              ComposeMaterializer.Materialize(planResult.Plan,
+                BuildContext(root, assetsDir, options, store, baseEnv, linkFixture), store);
+              break;
+            case "systemd":
+              SystemdRenderer.SystemdMaterializer.Materialize(planResult.Plan,
+                BuildContext(root, assetsDir, options, store, baseEnv, linkFixture), store);
+              break;
+            case "kubernetes":
+              KubernetesMaterializer.Materialize(planResult.Plan,
+                BuildContext(root, assetsDir, options, store, baseEnv, linkFixture), store);
+              break;
+            case "windows":
+              WindowsRenderer.WindowsMaterializer.Materialize(planResult.Plan,
+                BuildContext(root, assetsDir, options, store, baseEnv, linkFixture), store);
+              break;
+          }
+        }
+        var context = BuildContext(root, assetsDir, options, store, baseEnv, linkFixture);
+        var renderer = PlatformRenderers.For(platform);
+        files = renderer.Render(planResult.Plan, context);
+        foreach (var file in files)
+        {
+          InstallationApplier.EnsureInstallationOwnsPath(planResult.Plan, registry, file.RelativePath);
+          new SecretStore(outDir).WriteFile(file.RelativePath, file.Content,
+            secret: platform == "kubernetes" || file.RelativePath.StartsWith("instances/", StringComparison.Ordinal) &&
+              file.RelativePath.Contains("/dapr/", StringComparison.Ordinal));
+        }
+        if (apply && platform != "kubernetes")
+          ServiceMaterializer.WriteKeycloakRealmFiles(planResult.Plan, store, assetsDir);
+        if (options.ContainsKey("validate") && platform == "kubernetes")
+          KubernetesRenderer.Validate(files, planResult.Plan);
       }
-      if (apply && platform != "kubernetes")
-        ServiceMaterializer.WriteKeycloakRealmFiles(planResult.Plan, store, assetsDir);
-      if (options.ContainsKey("validate") && platform == "kubernetes")
-        KubernetesRenderer.Validate(files, planResult.Plan);
       Console.WriteLine(JsonSerializer.Serialize(new
       {
         platform,
@@ -289,8 +337,17 @@ try
       var start = ParseOption(options, "start", 5200);
       var limit = ParseOption(options, "limit", 32768);
       var block = ParseOption(options, "block", 5);
+      var udpPorts = new List<InstanceUdpPort>();
+      foreach (var entry in (options.GetValueOrDefault("udp-ports") ?? "")
+                 .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+      {
+        var colon = entry.LastIndexOf(':');
+        if (colon <= 0 || !int.TryParse(entry[(colon + 1)..], out var udpPort))
+          throw new ManifestException($"--udp-ports entry '{entry}' must be <app>:<port>");
+        udpPorts.Add(new InstanceUdpPort(entry[..colon], udpPort));
+      }
       var reserved = InstancePorts.Reserve(registryDir, owner, prefix, Path.GetFullPath(portsFile),
-        apps, start, limit, block);
+        apps, start, limit, block, udpPorts: udpPorts);
       Console.Write(JsonSerializer.Serialize(reserved, new JsonSerializerOptions
       {
         WriteIndented = true,
@@ -352,40 +409,8 @@ catch (Exception ex)
   return 1;
 }
 
-static void ValidateOnly(ManifestDocument manifest)
-{
-  if (manifest.FormatVersion != ManifestDocument.CurrentFormatVersion)
-    throw new ManifestException($"unsupported formatVersion {manifest.FormatVersion}");
-  if (manifest.Profile is { Length: > 0 } profile)
-  {
-    if (profile == "core")
-      throw new ManifestException(
-        "profile 'core' is not runnable until plan 47j; import a legacy core explicitly with --import-legacy");
-    if (profile is not ("standalone" or "site" or "node"))
-      throw new ManifestException($"unknown profile '{profile}': expected standalone, site or node");
-  }
-  if (manifest.Instances is not null)
-  {
-    var names = new HashSet<(string, string)>();
-    foreach (var instance in manifest.Instances)
-    {
-      if (instance.Role == "core")
-        throw new ManifestException(
-          "role 'core' is not runnable until plan 47j; import a legacy core explicitly with --import-legacy");
-      if (instance.Role is not ("site" or "node"))
-        throw new ManifestException($"unknown role '{instance.Role}': expected site or node");
-      if (!string.IsNullOrEmpty(instance.LocalName))
-      {
-        Slug.Require(instance.LocalName, $"{instance.Role} localName");
-        if (!names.Add((instance.Role, instance.LocalName)))
-          throw new ManifestException(
-            $"local name '{instance.LocalName}' occurs twice in role '{instance.Role}'");
-      }
-    }
-  }
-  if (manifest.InstallationId is { Length: > 0 })
-    Slug.Require(manifest.InstallationId, "installationId");
-}
+static void ValidateOnly(ManifestDocument manifest) =>
+  ManifestValidation.ValidateDeclaration(manifest);
 
 static string RegistryDir(Dictionary<string, string> options)
 {

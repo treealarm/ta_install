@@ -36,6 +36,10 @@ INST=data/instances
 ADAPTERS=init_files/instances/adapters.json
 COMPOSE_FILE=$INST/docker-compose.instances.yml
 PORTS_FILE=$INST/ports.json
+# Fixed local UDP port of the BACnet/IP stack (VmsBacnet BacnetStackReader.LocalPort = 0xBAC1),
+# reserved per app in the same host registry so two sets cannot claim the same UDP bind.
+BACNET_UDP_PORT=47809
+UDP_PORTS_SPEC=""
 
 # One block per instance: app port, Dapr HTTP, Dapr gRPC, internal gRPC, metrics. 5200 is above
 # every fixed port of .env (5134-5152) and below every range Docker or Windows hands out.
@@ -200,7 +204,8 @@ allocate_ports() {
   local owner=${TAVMS_INSTANCE_OWNER:-${COMPOSE_PROJECT:-$(basename "$PWD")}}
   "${cli[@]}" reserve-instance-ports "${registry_args[@]}" \
     --owner "$owner" --prefix "$deployment_node" --ports-file "$PORTS_FILE" \
-    --apps "$joined" --start "$PORTS_START" --limit "$PORTS_LIMIT" --block "$PORT_BLOCK" >/dev/null
+    --apps "$joined" --start "$PORTS_START" --limit "$PORTS_LIMIT" --block "$PORT_BLOCK" \
+    ${UDP_PORTS_SPEC:+--udp-ports "$UDP_PORTS_SPEC"} >/dev/null
 }
 port() { jq -r --arg a "$1" --arg k "$2" '.[$a][$k]' "$PORTS_FILE"; }
 
@@ -438,6 +443,8 @@ prepare() {
     adapter_of "$integration" > /dev/null
   done < <(jq -r '.[] | [.appId, .integrationId] | @tsv' <<<"$running")
   mapfile -t apps < <(jq -r '.[].appId' <<<"$running")
+  UDP_PORTS_SPEC=$(jq -r --arg port "$BACNET_UDP_PORT" \
+    '.[] | select(.integrationId == "bacnet") | "\(.appId):\($port)"' <<<"$running" | paste -sd, -)
   allocate_ports "${apps[@]}"
   if [[ $role != standalone ]]; then
     while IFS= read -r app; do

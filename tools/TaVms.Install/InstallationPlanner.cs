@@ -5,7 +5,8 @@ public sealed record PlannerOptions(
   bool LegacyImport = false,
   bool AllowExistingInstallation = false,
   PortPolicy? PortPolicy = null,
-  bool CheckHostPorts = false);
+  bool CheckHostPorts = false,
+  string? Root = null);
 
 public sealed record InstallationPlanResult(
   InstallationPlan Plan,
@@ -26,10 +27,8 @@ public static class InstallationPlanner
 
     var overlay = registry.Clone();
     var portPolicy = options.PortPolicy ?? PortPolicy.FromHost();
-    var isExisting = input.Instances?.Any(i => !string.IsNullOrEmpty(i.Slot) || i.Resources is not null) == true;
-    if (input.Profile is { Length: > 0 } && input.Instances is { Count: > 0 } &&
-        input.Instances.Any(i => string.IsNullOrEmpty(i.Slot) && i.Resources is null))
-      throw new ManifestException("the manifest names both a profile and new instances: give one of them");
+    ManifestValidation.ValidateDeclaration(input);
+    var isExisting = ManifestValidation.HasStoredData(input);
 
     var drafts = ExpandDrafts(input, options);
     ValidateRoleShape(drafts);
@@ -125,7 +124,7 @@ public static class InstallationPlanner
       if (draft.IsStored)
       {
         var (instancePlan, storedManifest) = RehydrateInstance(
-          draft, installationId, isExisting, overlay);
+          draft, installationId, isExisting, overlay, portPolicy, options.CheckHostPorts, options.Root);
         planInstances.Add(instancePlan);
         normalizedInstances.Add(storedManifest);
       }
@@ -158,7 +157,8 @@ public static class InstallationPlanner
     }
     else if (storedInstallationResources is not null)
     {
-      RehydrateInstallationResources(plan, installationId, storedInstallationResources, overlay);
+      RehydrateInstallationResources(plan, installationId, storedInstallationResources, overlay,
+        portPolicy, options.CheckHostPorts, options.Root);
     }
 
     plan.Instances = planInstances;
@@ -288,121 +288,97 @@ public static class InstallationPlanner
     return id;
   }
 
+  private static string? NormalizeKey(string? key) => string.IsNullOrEmpty(key) ? null : key;
+
+  private static bool SameReservationOwner(RegistryReservation reservation, string owner, string? instanceKey) =>
+    string.Equals(reservation.OwnerInstallationId, owner, StringComparison.Ordinal) &&
+    string.Equals(NormalizeKey(reservation.InstanceKey), NormalizeKey(instanceKey), StringComparison.Ordinal);
+
+  private static string DescribeReservationOwner(RegistryReservation reservation) =>
+    string.IsNullOrEmpty(reservation.InstanceKey)
+      ? $"installation '{reservation.OwnerInstallationId}'"
+      : $"instance '{reservation.InstanceKey}' of installation '{reservation.OwnerInstallationId}'";
+
   private static void EnsureReservation(
     HostRegistryDocument overlay, RegistryReservation reservation, string what)
   {
+    var owner = reservation.OwnerInstallationId;
+    var instanceKey = NormalizeKey(reservation.InstanceKey);
+
     if (reservation.Kind == ReservationKinds.InstallationId)
     {
-      var existing = overlay.ActiveReservations.FirstOrDefault(r =>
+      var existingId = overlay.ActiveReservations.FirstOrDefault(r =>
         r.Kind == ReservationKinds.InstallationId && r.Value == reservation.Value &&
-        !string.Equals(r.OwnerInstallationId, reservation.OwnerInstallationId, StringComparison.Ordinal));
-      if (existing is not null)
+        !SameReservationOwner(r, owner, instanceKey));
+      if (existingId is not null)
         throw new ManifestException(
-          $"{what} '{reservation.Value}' is already used on this host by installation '{existing.OwnerInstallationId}'");
-      if (!overlay.Reservations.Any(r => r.Kind == reservation.Kind &&
-          r.Value == reservation.Value &&
-          r.OwnerInstallationId == reservation.OwnerInstallationId &&
-          r.OperationId is null))
-        overlay.Reservations.Add(reservation);
-      return;
+          $"{what} '{reservation.Value}' is already used on this host by installation '{existingId.OwnerInstallationId}'");
     }
-
-    if (reservation.Kind == ReservationKinds.Slot)
+    else if (reservation.Kind == ReservationKinds.Slot)
     {
-      var existing = overlay.ActiveReservations.FirstOrDefault(r =>
+      var existingSlot = overlay.ActiveReservations.FirstOrDefault(r =>
         r.Kind == ReservationKinds.Slot && r.Value == reservation.Value &&
-        !string.Equals(r.OwnerInstallationId, reservation.OwnerInstallationId, StringComparison.Ordinal));
-      if (existing is not null)
+        !SameReservationOwner(r, owner, instanceKey));
+      if (existingSlot is not null)
         throw new ManifestException(
-          $"slot '{reservation.Value}' is already used on this host by installation '{existing.OwnerInstallationId}'");
-      existing = overlay.ActiveReservations.FirstOrDefault(r =>
-        r.Kind == ReservationKinds.Slot && r.Value == reservation.Value &&
-        string.Equals(r.OwnerInstallationId, reservation.OwnerInstallationId, StringComparison.Ordinal) &&
-        !string.Equals(r.InstanceKey, reservation.InstanceKey, StringComparison.Ordinal));
-      if (existing is not null)
-        throw new ManifestException(
-          $"slot '{reservation.Value}' is already used by instance '{existing.InstanceKey}'");
-      if (!overlay.Reservations.Any(r => r.Kind == reservation.Kind && r.Value == reservation.Value &&
-          r.OwnerInstallationId == reservation.OwnerInstallationId && r.InstanceKey == reservation.InstanceKey &&
-          r.OperationId is null))
-        overlay.Reservations.Add(reservation);
-      return;
+          string.Equals(existingSlot.OwnerInstallationId, owner, StringComparison.Ordinal)
+            ? $"slot '{reservation.Value}' is already used by instance '{existingSlot.InstanceKey}'"
+            : $"slot '{reservation.Value}' is already used on this host by installation '{existingSlot.OwnerInstallationId}'");
     }
-
-    if (reservation.Kind == ReservationKinds.Port)
+    else if (reservation.Kind == ReservationKinds.Port)
     {
       if (!int.TryParse(reservation.Value, out var port) || port is <= 0 or > 65535)
         throw new ManifestException($"{what}: '{reservation.Value}' is not a port number");
-      var existing = overlay.ActiveReservations.FirstOrDefault(r =>
-        (r.Kind == ReservationKinds.Port && r.Value == reservation.Value ||
+      var existingPort = overlay.ActiveReservations.FirstOrDefault(r =>
+        (r.Kind == ReservationKinds.Port && int.TryParse(r.Value, out var p) && p == port ||
          r.Kind == ReservationKinds.PortBlock && int.TryParse(r.Value, out var b) &&
          port >= b && port < b + ResourcePlanner.PortBlockSize) &&
-        !string.Equals(r.OwnerInstallationId, reservation.OwnerInstallationId, StringComparison.Ordinal));
-      if (existing is not null)
+        !SameReservationOwner(r, owner, instanceKey));
+      if (existingPort is not null)
         throw new ManifestException(
-          $"{what}: port {port} is already reserved on this host by installation '{existing.OwnerInstallationId}'" +
-          (existing.InstanceKey is null ? "" : $", instance '{existing.InstanceKey}'"));
-      existing = overlay.ActiveReservations.FirstOrDefault(r =>
-        r.Kind == ReservationKinds.Port && r.Value == reservation.Value &&
-        string.Equals(r.OwnerInstallationId, reservation.OwnerInstallationId, StringComparison.Ordinal) &&
-        string.Equals(r.InstanceKey, reservation.InstanceKey, StringComparison.Ordinal));
-      if (!overlay.ActiveReservations.Any(r => r.Kind == ReservationKinds.Port &&
-          r.Value == reservation.Value &&
-          r.OwnerInstallationId == reservation.OwnerInstallationId &&
-          r.InstanceKey == reservation.InstanceKey))
-        overlay.Reservations.Add(reservation);
-      return;
+          $"{what}: port {port} is already reserved on this host by {DescribeReservationOwner(existingPort)}");
     }
-
-    if (reservation.Kind == ReservationKinds.Path)
+    else if (reservation.Kind == ReservationKinds.Path)
     {
-      var existing = overlay.ActiveReservations.FirstOrDefault(r =>
+      var existingPath = overlay.ActiveReservations.FirstOrDefault(r =>
         r.Kind == ReservationKinds.Path &&
-        !string.Equals(r.OwnerInstallationId, reservation.OwnerInstallationId, StringComparison.Ordinal) &&
+        !SameReservationOwner(r, owner, instanceKey) &&
+        // Installation-scoped infrastructure paths (no instance key) of the same installation
+        // may nest with its instances, as the preserved legacy layout does; two slot paths of
+        // different instances may never overlap.
+        !(string.Equals(r.OwnerInstallationId, owner, StringComparison.Ordinal) &&
+          (string.IsNullOrEmpty(r.InstanceKey) || instanceKey is null)) &&
         PathsOverlap(reservation.Value, r.Value));
-      if (existing is not null)
+      if (existingPath is not null)
         throw new ManifestException(
-          $"{what}: path '{reservation.Value}' overlaps '{existing.Value}' of installation '{existing.OwnerInstallationId}'");
-      if (!overlay.ActiveReservations.Any(r => r.Kind == ReservationKinds.Path &&
-          r.Value == reservation.Value &&
-          r.OwnerInstallationId == reservation.OwnerInstallationId &&
-          r.InstanceKey == reservation.InstanceKey))
-        overlay.Reservations.Add(reservation);
-      return;
+          $"{what}: path '{reservation.Value}' overlaps '{existingPath.Value}' of {DescribeReservationOwner(existingPath)}");
     }
-
-    if (reservation.Kind is ReservationKinds.Database or ReservationKinds.DatabaseRole or
-        ReservationKinds.Vhost or ReservationKinds.BrokerUser or
-        ReservationKinds.KeycloakRealm or ReservationKinds.KeycloakClient)
+    else
     {
       var existing = overlay.ActiveReservations.FirstOrDefault(r =>
         r.Kind == reservation.Kind &&
         string.Equals(r.Value, reservation.Value, StringComparison.OrdinalIgnoreCase) &&
-        !string.Equals(r.OwnerInstallationId, reservation.OwnerInstallationId, StringComparison.Ordinal));
+        !SameReservationOwner(r, owner, instanceKey));
       if (existing is not null)
         throw new ManifestException(
-          $"{what}: {reservation.Kind} '{reservation.Value}' is already reserved on this host by installation '{existing.OwnerInstallationId}'");
-      if (!overlay.ActiveReservations.Any(r => r.Kind == reservation.Kind &&
-          string.Equals(r.Value, reservation.Value, StringComparison.OrdinalIgnoreCase) &&
-          r.OwnerInstallationId == reservation.OwnerInstallationId &&
-          r.InstanceKey == reservation.InstanceKey))
-        overlay.Reservations.Add(reservation);
-      return;
+          $"{what}: {reservation.Kind} '{reservation.Value}' is already reserved on this host by {DescribeReservationOwner(existing)}");
     }
 
-    // name:<namespace> and generic names.
-    var nameExisting = overlay.ActiveReservations.FirstOrDefault(r =>
+    var duplicate = overlay.Reservations.Any(r =>
       r.Kind == reservation.Kind &&
       string.Equals(r.Value, reservation.Value, StringComparison.OrdinalIgnoreCase) &&
-      !string.Equals(r.OwnerInstallationId, reservation.OwnerInstallationId, StringComparison.Ordinal));
-    if (nameExisting is not null)
-      throw new ManifestException(
-        $"{what}: {reservation.Kind} '{reservation.Value}' is already used on this host by installation '{nameExisting.OwnerInstallationId}'");
-    if (!overlay.ActiveReservations.Any(r => r.Kind == reservation.Kind &&
-        string.Equals(r.Value, reservation.Value, StringComparison.OrdinalIgnoreCase) &&
-        r.OwnerInstallationId == reservation.OwnerInstallationId &&
-        r.InstanceKey == reservation.InstanceKey))
-      overlay.Reservations.Add(reservation);
+      SameReservationOwner(r, owner, instanceKey) &&
+      r.OperationId is null);
+    if (!duplicate)
+    {
+      overlay.Reservations.Add(new RegistryReservation
+      {
+        OwnerInstallationId = owner,
+        InstanceKey = instanceKey,
+        Kind = reservation.Kind,
+        Value = reservation.Value,
+      });
+    }
   }
 
   private static bool PathsOverlap(string left, string right)
@@ -878,13 +854,17 @@ public static class InstallationPlanner
   };
 
   private static (InstanceStatePlan Plan, ManifestInstance Manifest) RehydrateInstance(
-    Draft draft, string installationId, bool existingInstallation, HostRegistryDocument overlay)
+    Draft draft, string installationId, bool existingInstallation, HostRegistryDocument overlay,
+    PortPolicy portPolicy, bool checkHostPorts, string? installationRoot)
   {
     var source = draft.Source;
     var resources = source.Resources
       ?? throw new ManifestException($"instance '{draft.Role}/{draft.LocalName}' has no stored resources");
     var localName = draft.LocalName!;
     var key = $"{installationId}/{draft.Role}/{localName}";
+    // A legacy import is one pre-47a host tree shared by its site and node entries; its original
+    // paths, names and shared database role belong to that single host-wide contour.
+    var reservationKey = source.Legacy == true ? $"{installationId}/legacy" : key;
     var slot = source.Slot;
     if (string.IsNullOrEmpty(slot))
     {
@@ -896,65 +876,88 @@ public static class InstallationPlanner
     }
     EnsureReservation(overlay, new RegistryReservation
     {
-      OwnerInstallationId = installationId, InstanceKey = key,
+      OwnerInstallationId = installationId, InstanceKey = reservationKey,
       Kind = ReservationKinds.Slot, Value = slot,
     }, $"{key} slot");
 
     var ports = CopySorted(resources.Ports);
     var paths = CopySorted(resources.Paths);
     var names = CopySorted(resources.Names);
+    EnsureDistinctPorts(ports, $"{key} stored ports");
+    EnsureNonEmptyValues(paths, $"{key} stored paths");
+    EnsureNonEmptyValues(names, $"{key} stored names");
+    var instanceRoot = paths.TryGetValue("root", out var storedRoot) ? storedRoot : null;
     foreach (var (k, v) in ports)
+    {
+      var udp = IsUdpPortKey(k);
+      if (portPolicy.IsExcluded(v, udp))
+        throw new ManifestException(
+          $"{key} port {k}: saved port {v} is excluded by this host's {ProtocolName(udp)} port policy");
+      if (checkHostPorts)
+      {
+        var probeRoot = AbsoluteUnder(installationRoot, instanceRoot);
+        var check = HostPortProbe.Check(v, udp, installationId, key, probeRoot);
+        if (check.State != HostPortState.Free && check.State != HostPortState.OwnProcess)
+          throw new ManifestException(
+            $"{key} port {k}: saved {ProtocolName(udp)} port {v} is in use and cannot be shown to belong " +
+            $"to this installation ({check.Detail ?? "foreign process"}); refusing to change saved names");
+      }
       EnsureReservation(overlay, new RegistryReservation
       {
-        OwnerInstallationId = installationId, InstanceKey = key,
+        OwnerInstallationId = installationId, InstanceKey = reservationKey,
         Kind = ReservationKinds.Port, Value = v.ToString(),
       }, $"{key} port {k}");
+    }
     foreach (var (k, v) in paths)
       EnsureReservation(overlay, new RegistryReservation
       {
-        OwnerInstallationId = installationId, InstanceKey = key,
+        OwnerInstallationId = installationId, InstanceKey = reservationKey,
         Kind = ReservationKinds.Path, Value = v,
       }, $"{key} path {k}");
-    ReserveNames(overlay, installationId, key, names);
+    ReserveNames(overlay, installationId, reservationKey, names);
 
     var databases = CopySorted(resources.Databases);
     var roles = CopySorted(resources.DatabaseRoles);
+    EnsureDistinctStringValues(databases, $"{key} stored databases");
+    EnsureNonEmptyValues(roles, $"{key} stored database roles");
     foreach (var v in databases.Values)
       EnsureReservation(overlay, new RegistryReservation
       {
-        OwnerInstallationId = installationId, InstanceKey = key,
+        OwnerInstallationId = installationId, InstanceKey = reservationKey,
         Kind = ReservationKinds.Database, Value = v,
       }, $"{key} database");
     foreach (var v in roles.Values)
       EnsureReservation(overlay, new RegistryReservation
       {
-        OwnerInstallationId = installationId, InstanceKey = key,
+        OwnerInstallationId = installationId, InstanceKey = reservationKey,
         Kind = ReservationKinds.DatabaseRole, Value = v,
       }, $"{key} database role");
     var broker = CopySorted(resources.Broker);
+    EnsureNonEmptyValues(broker, $"{key} stored broker");
     if (broker.TryGetValue("vhost", out var vhost) && !string.IsNullOrEmpty(vhost))
       EnsureReservation(overlay, new RegistryReservation
       {
-        OwnerInstallationId = installationId, InstanceKey = key,
+        OwnerInstallationId = installationId, InstanceKey = reservationKey,
         Kind = ReservationKinds.Vhost, Value = vhost,
       }, $"{key} broker vhost");
     if (broker.TryGetValue("user", out var brokerUser) && !string.IsNullOrEmpty(brokerUser))
       EnsureReservation(overlay, new RegistryReservation
       {
-        OwnerInstallationId = installationId, InstanceKey = key,
+        OwnerInstallationId = installationId, InstanceKey = reservationKey,
         Kind = ReservationKinds.BrokerUser, Value = brokerUser,
       }, $"{key} broker user");
     var keycloak = CopySorted(resources.Keycloak);
+    EnsureNonEmptyValues(keycloak, $"{key} stored keycloak");
     if (keycloak.TryGetValue("realm", out var realm) && !string.IsNullOrEmpty(realm))
       EnsureReservation(overlay, new RegistryReservation
       {
-        OwnerInstallationId = installationId, InstanceKey = key,
+        OwnerInstallationId = installationId, InstanceKey = reservationKey,
         Kind = ReservationKinds.KeycloakRealm, Value = realm,
       }, $"{key} keycloak realm");
     if (keycloak.TryGetValue("client", out var client) && !string.IsNullOrEmpty(client))
       EnsureReservation(overlay, new RegistryReservation
       {
-        OwnerInstallationId = installationId, InstanceKey = key,
+        OwnerInstallationId = installationId, InstanceKey = reservationKey,
         Kind = ReservationKinds.KeycloakClient, Value = client,
       }, $"{key} keycloak client");
 
@@ -1047,6 +1050,57 @@ public static class InstallationPlanner
     return result;
   }
 
+  private static bool IsUdpPortKey(string key) =>
+    key.EndsWith("-udp", StringComparison.OrdinalIgnoreCase);
+
+  private static string ProtocolName(bool udp) => udp ? "UDP" : "TCP";
+
+  private static string? AbsoluteUnder(string? installationRoot, string? relative) =>
+    string.IsNullOrEmpty(installationRoot) || string.IsNullOrEmpty(relative)
+      ? null
+      : Path.GetFullPath(Path.Combine(installationRoot,
+        relative.Replace('/', Path.DirectorySeparatorChar)));
+
+  private static void EnsureDistinctPorts(
+    IReadOnlyDictionary<string, int> ports, string what)
+  {
+    var seen = new Dictionary<int, string>();
+    foreach (var (key, port) in ports)
+    {
+      if (port is <= 0 or > 65535)
+        throw new ManifestException($"{what}: '{key}' is not a valid port number ({port})");
+      if (seen.TryGetValue(port, out var other))
+        throw new ManifestException(
+          $"{what}: port {port} is assigned to both '{other}' and '{key}'");
+      seen[port] = key;
+    }
+  }
+
+  private static void EnsureNonEmptyValues(
+    IReadOnlyDictionary<string, string> values, string what)
+  {
+    foreach (var (key, value) in values)
+    {
+      if (string.IsNullOrWhiteSpace(value))
+        throw new ManifestException($"{what}: '{key}' is empty");
+    }
+  }
+
+  private static void EnsureDistinctStringValues(
+    IReadOnlyDictionary<string, string> values, string what)
+  {
+    var seen = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    foreach (var (key, value) in values)
+    {
+      if (string.IsNullOrWhiteSpace(value))
+        throw new ManifestException($"{what}: '{key}' is empty");
+      if (seen.TryGetValue(value, out var other))
+        throw new ManifestException(
+          $"{what}: '{key}' repeats value '{value}' of '{other}'");
+      seen[value] = key;
+    }
+  }
+
   private static void AllocateInstallationResources(
     InstallationPlan plan, string installationId, HostRegistryDocument overlay,
     PlannerOptions options, PortPolicy portPolicy)
@@ -1116,17 +1170,39 @@ public static class InstallationPlanner
   }
 
   private static void RehydrateInstallationResources(
-    InstallationPlan plan, string installationId, InstallationResources stored, HostRegistryDocument overlay)
+    InstallationPlan plan, string installationId, InstallationResources stored,
+    HostRegistryDocument overlay, PortPolicy portPolicy, bool checkHostPorts, string? installationRoot)
   {
     var ports = CopySorted(stored.Ports);
+    EnsureDistinctPorts(ports, $"installation '{installationId}' stored ports");
+    var paths = CopySorted(stored.Paths);
+    var probeRoot = paths.TryGetValue("root", out var storedRoot)
+      ? AbsoluteUnder(installationRoot, storedRoot)
+      : null;
     foreach (var (key, port) in ports)
+    {
+      var udp = IsUdpPortKey(key);
+      if (portPolicy.IsExcluded(port, udp))
+        throw new ManifestException(
+          $"installation '{installationId}' port {key}: saved port {port} is excluded by this host's " +
+          $"{ProtocolName(udp)} port policy");
+      if (checkHostPorts)
+      {
+        var check = HostPortProbe.Check(port, udp, installationId, null, probeRoot);
+        if (check.State != HostPortState.Free && check.State != HostPortState.OwnProcess)
+          throw new ManifestException(
+            $"installation '{installationId}' port {key}: saved {ProtocolName(udp)} port {port} is in use " +
+            $"and cannot be shown to belong to this installation ({check.Detail ?? "foreign process"}); " +
+            "refusing to change saved names");
+      }
       EnsureReservation(overlay, new RegistryReservation
       {
         OwnerInstallationId = installationId,
         Kind = ReservationKinds.Port,
         Value = port.ToString(),
       }, $"installation '{installationId}' port {key}");
-    var paths = CopySorted(stored.Paths);
+    }
+    EnsureNonEmptyValues(paths, $"installation '{installationId}' stored paths");
     foreach (var path in paths.Values)
       EnsureReservation(overlay, new RegistryReservation
       {
@@ -1135,6 +1211,7 @@ public static class InstallationPlanner
         Value = path,
       }, $"installation '{installationId}' path");
     var names = CopySorted(stored.Names);
+    EnsureNonEmptyValues(names, $"installation '{installationId}' stored names");
     foreach (var (key, value) in names)
       EnsureReservation(overlay, new RegistryReservation
       {

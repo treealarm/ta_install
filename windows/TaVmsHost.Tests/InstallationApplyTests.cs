@@ -290,6 +290,128 @@ public sealed class InstallationApplyTests : IDisposable
       Path.Combine(_root, "instances", site.Slot, "secrets", "keycloak-admin.password")));
   }
 
+  [Fact]
+  public async Task Recover_leaves_a_live_apply_untouched_from_the_same_and_another_root()
+  {
+    var siteManifest = Manifest("""{ "formatVersion": 1, "installationId": "pc-1", "profile": "site" }""");
+    using var reached = new ManualResetEventSlim(false);
+    using var release = new ManualResetEventSlim(false);
+    var applyTask = Task.Run(() => InstallationApplier.Apply(siteManifest, Options(hook: step =>
+    {
+      if (step != "secrets") return;
+      reached.Set();
+      Assert.True(release.Wait(TimeSpan.FromSeconds(30)));
+    })));
+    try
+    {
+      Assert.True(reached.Wait(TimeSpan.FromSeconds(10)));
+
+      var sameRoot = InstallationApplier.Recover(_registry, _root);
+      Assert.Empty(sameRoot.Completed);
+      Assert.Empty(sameRoot.Aborted);
+      var otherRoot = Path.Combine(_work, "other-root");
+      var other = InstallationApplier.Recover(_registry, otherRoot);
+      Assert.Empty(other.Completed);
+      Assert.Empty(other.Aborted);
+
+      var pending = HostRegistry.Load(_registry);
+      var operation = Assert.Single(pending.Operations, o => o.State == RegistryOperation.Preparing);
+      Assert.Equal(Path.GetFullPath(_root), operation.Root);
+      Assert.Contains(pending.Reservations, r => r.OperationId == operation.OperationId);
+      Assert.True(Directory.Exists(Path.Combine(_root, "installations", "pc-1", "staging", operation.OperationId)));
+      Assert.False(Directory.Exists(Path.Combine(otherRoot, "installations")));
+    }
+    finally
+    {
+      release.Set();
+    }
+
+    var result = await applyTask;
+    Assert.Equal("pc-1", result.Plan.InstallationId);
+    Assert.True(File.Exists(Path.Combine(_root, "installations", "pc-1", "manifest.json")));
+    var after = HostRegistry.Load(_registry);
+    Assert.DoesNotContain(after.Operations, o => o.State == RegistryOperation.Preparing);
+    Assert.DoesNotContain(after.Reservations, r => r.OperationId is not null);
+    Assert.Single(after.Installations);
+  }
+
+  [Fact]
+  public void Recovery_is_bound_to_its_root_and_aborts_a_crashed_apply_only_once()
+  {
+    var one = InstallationApplier.Apply(
+      Manifest("""{ "formatVersion": 1, "installationId": "pc-1", "profile": "site" }"""), Options());
+    var secretPath = Path.Combine(_root, "instances", "ta1", "secrets", "db-cfg.password");
+    var secretBefore = File.ReadAllText(secretPath);
+    var manifestPath = Path.Combine(_root, "installations", "pc-1", "manifest.json");
+    var manifestBefore = File.ReadAllBytes(manifestPath);
+
+    Assert.Throws<InvalidOperationException>(() => InstallationApplier.Apply(
+      Manifest("""{ "formatVersion": 1, "installationId": "pc-2", "profile": "site" }"""),
+      Options(hook: step => { if (step == "secrets") throw new InvalidOperationException("simulated crash"); })));
+
+    var otherRoot = Path.Combine(_work, "other-root");
+    var wrongRoot = InstallationApplier.Recover(_registry, otherRoot);
+    Assert.Empty(wrongRoot.Aborted);
+    Assert.Empty(wrongRoot.Completed);
+    var stillPending = HostRegistry.Load(_registry);
+    Assert.Contains(stillPending.Operations, o =>
+      o.InstallationId == "pc-2" && o.State == RegistryOperation.Preparing);
+    Assert.Contains(stillPending.Reservations, r => r.OperationId is not null);
+    Assert.True(Directory.Exists(Path.Combine(_root, "instances", "ta2")));
+
+    var first = InstallationApplier.Recover(_registry, _root);
+    Assert.Single(first.Aborted);
+    Assert.Empty(first.Completed);
+    var abortedState = HostRegistry.Load(_registry);
+    var aborted = Assert.Single(abortedState.Operations, o => o.InstallationId == "pc-2");
+    Assert.Equal(RegistryOperation.Aborted, aborted.State);
+
+    var second = InstallationApplier.Recover(_registry, _root);
+    Assert.Empty(second.Aborted);
+    Assert.Empty(second.Completed);
+
+    Assert.False(Directory.Exists(Path.Combine(_root, "instances", "ta2")));
+    Assert.False(File.Exists(Path.Combine(_root, "installations", "pc-2", "manifest.json")));
+    Assert.Equal(secretBefore, File.ReadAllText(secretPath));
+    Assert.Equal(manifestBefore, File.ReadAllBytes(manifestPath));
+    Assert.Equal("ta1", one.Plan.Instances.Single().Slot);
+  }
+
+  [Fact]
+  public async Task Commit_refuses_an_operation_that_is_no_longer_preparing()
+  {
+    using var reached = new ManualResetEventSlim(false);
+    using var release = new ManualResetEventSlim(false);
+    var applyTask = Task.Run(() => InstallationApplier.Apply(
+      Manifest("""{ "formatVersion": 1, "installationId": "pc-1", "profile": "site" }"""),
+      Options(hook: step =>
+      {
+        if (step != "marked") return;
+        reached.Set();
+        Assert.True(release.Wait(TimeSpan.FromSeconds(30)));
+      })));
+    try
+    {
+      Assert.True(reached.Wait(TimeSpan.FromSeconds(10)));
+      HostRegistry.WithLock(_registry, registry =>
+      {
+        var operation = Assert.Single(registry.Operations, o => o.State == RegistryOperation.Preparing);
+        operation.State = RegistryOperation.Aborted;
+      });
+    }
+    finally
+    {
+      release.Set();
+    }
+
+    var error = await Assert.ThrowsAsync<ManifestException>(() => applyTask);
+    Assert.Contains("refusing to commit", error.Message);
+    Assert.False(File.Exists(Path.Combine(_root, "installations", "pc-1", "manifest.json")));
+    var after = HostRegistry.Load(_registry);
+    Assert.Equal(RegistryOperation.Aborted, Assert.Single(after.Operations).State);
+    Assert.DoesNotContain(after.Installations, i => i.InstallationId == "pc-1");
+  }
+
   private static string FindRepoRoot()
   {
     for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)

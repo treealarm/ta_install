@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -47,6 +49,7 @@ public sealed class HostRegistryDocument
       OperationId = o.OperationId,
       Kind = o.Kind,
       InstallationId = o.InstallationId,
+      Root = o.Root,
       State = o.State,
       StagingDir = o.StagingDir,
       CreatedInstallation = o.CreatedInstallation,
@@ -131,10 +134,10 @@ public sealed class HostRegistryDocument
       $"{ResourcePlanner.PortRangeStart}..{ResourcePlanner.PortRangeEndExclusive - 1}");
   }
 
-  private static string NormalizePath(string path) =>
+  internal static string NormalizePath(string path) =>
     path.Replace('\\', '/').TrimEnd('/');
 
-  private static bool PathsOverlap(string left, string right) =>
+  internal static bool PathsOverlap(string left, string right) =>
     string.Equals(left, right, StringComparison.OrdinalIgnoreCase) ||
     left.StartsWith(right + "/", StringComparison.OrdinalIgnoreCase) ||
     right.StartsWith(left + "/", StringComparison.OrdinalIgnoreCase);
@@ -175,6 +178,11 @@ public sealed class RegistryOperation
   public string OperationId { get; set; } = "";
   public string Kind { get; set; } = "";
   public string InstallationId { get; set; } = "";
+
+  /// <summary>Canonical absolute installation root the operation writes to. Recovery may only
+  /// touch operations bound to its own root.</summary>
+  public string? Root { get; set; }
+
   public string State { get; set; } = Preparing;
   public string? StagingDir { get; set; }
   public bool CreatedInstallation { get; set; }
@@ -203,6 +211,9 @@ public static class HostRegistry
   private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> ProcessLocks =
     new(StringComparer.Ordinal);
 
+  private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> OperationLocks =
+    new(StringComparer.Ordinal);
+
   private static readonly JsonSerializerOptions Json = new()
   {
     PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -216,6 +227,38 @@ public static class HostRegistry
 
   public static string FilePath(string directory) => Path.Combine(directory, FileName);
   public static string LockPath(string directory) => Path.Combine(directory, LockName);
+  public static string OperationsDir(string directory) => Path.Combine(directory, "operations");
+  public static string OperationLockPath(string directory, string operationId) =>
+    Path.Combine(OperationsDir(directory), operationId + ".lock");
+
+  /// <summary>Non-blocking inter-process ownership of one operation. The apply process holds it
+  /// from before the operation is recorded until it commits or fails; a recover process takes it
+  /// only for an operation whose owner is gone (a crash) and never touches a live operation.</summary>
+  public static IDisposable? TryAcquireOperationLock(string directory, string operationId)
+  {
+    if (string.IsNullOrWhiteSpace(operationId) ||
+        operationId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+      throw new ManifestException($"invalid operation id '{operationId}'");
+    Directory.CreateDirectory(OperationsDir(directory));
+    var path = OperationLockPath(directory, operationId);
+    var gate = OperationLocks.GetOrAdd(Path.GetFullPath(path), _ => new SemaphoreSlim(1, 1));
+    if (!gate.Wait(0)) return null;
+    try
+    {
+      var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+      return new OperationLease(stream, gate);
+    }
+    catch (IOException)
+    {
+      gate.Release();
+      return null;
+    }
+    catch
+    {
+      gate.Release();
+      throw;
+    }
+  }
 
   public static HostRegistryDocument Load(string directory)
   {
@@ -249,6 +292,50 @@ public static class HostRegistry
       stream.Flush(flushToDisk: true);
     }
     File.Move(tmp, path, overwrite: true);
+  }
+
+  /// <summary>Serializes two applies to the same canonical root for their whole duration, so a
+  /// concurrent auto-named apply waits and then reuses the installation the first one created
+  /// instead of allocating a second installation with a second set of slots.</summary>
+  public static IDisposable AcquireRootApplyLock(
+    string registryDir, string canonicalRoot, TimeSpan? timeout = null)
+  {
+    var directory = Path.Combine(registryDir, "roots");
+    Directory.CreateDirectory(directory);
+    var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonicalRoot)))
+      .ToLowerInvariant();
+    var path = Path.Combine(directory, hash + ".lock");
+    var limit = timeout ?? TimeSpan.FromMinutes(5);
+    var gate = ProcessLocks.GetOrAdd(Path.GetFullPath(path), _ => new SemaphoreSlim(1, 1));
+    if (!gate.Wait(limit))
+      throw new ManifestException(
+        $"{path}: could not acquire the root apply lock within the timeout; another apply for '{canonicalRoot}' is still running");
+    try
+    {
+      var deadline = DateTime.UtcNow + limit;
+      while (true)
+      {
+        try
+        {
+          var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+          return new RegistryLease(stream, gate);
+        }
+        catch (IOException) when (DateTime.UtcNow < deadline)
+        {
+          Thread.Sleep(25);
+        }
+        catch (IOException ex)
+        {
+          throw new ManifestException(
+            $"{path}: could not acquire the root apply lock within the timeout: {ex.Message}", ex);
+        }
+      }
+    }
+    catch
+    {
+      gate.Release();
+      throw;
+    }
   }
 
   public static IDisposable AcquireLock(string directory, TimeSpan? timeout = null)
@@ -287,6 +374,18 @@ public static class HostRegistry
   }
 
   private sealed class RegistryLease(FileStream stream, SemaphoreSlim gate) : IDisposable
+  {
+    private int _disposed;
+
+    public void Dispose()
+    {
+      if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+      stream.Dispose();
+      gate.Release();
+    }
+  }
+
+  private sealed class OperationLease(FileStream stream, SemaphoreSlim gate) : IDisposable
   {
     private int _disposed;
 

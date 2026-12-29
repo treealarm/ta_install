@@ -18,7 +18,7 @@ public static class InstancePorts
   public static SortedDictionary<string, InstancePortBlock> Reserve(
     string registryDir, string owner, string instancePrefix, string portsFile,
     IReadOnlyList<string> appIds, int start = 5200, int limit = 32768, int block = 5,
-    PortPolicy? policy = null)
+    PortPolicy? policy = null, IReadOnlyList<InstanceUdpPort>? udpPorts = null)
   {
     policy ??= PortPolicy.FromHost();
     var registryOwner = $"instances:{owner}";
@@ -55,7 +55,10 @@ public static class InstancePorts
           for (var offset = 0; offset < block; offset++)
           {
             var port = next + offset;
-            if (policy.IsExcluded(port, udp: false) || registry.PortTaken(port) ||
+            // A reserved number may be bound by either protocol; both OS exclusion tables apply,
+            // including a dynamic range that differs between TCP and UDP.
+            if (policy.IsExcluded(port, udp: false) || policy.IsExcluded(port, udp: true) ||
+                registry.PortTaken(port) ||
                 registry.ActiveReservations.Any(r =>
                   r.Kind == ReservationKinds.PortBlock &&
                   int.TryParse(r.Value, out var basePort) &&
@@ -81,6 +84,21 @@ public static class InstancePorts
           Reserve(registry, registryOwner, $"{instancePrefix}:{app}", port, portsFile);
       }
 
+      if (udpPorts is not null)
+      {
+        foreach (var udp in udpPorts)
+        {
+          if (string.IsNullOrWhiteSpace(udp.App))
+            throw new ManifestException($"{portsFile}: a fixed UDP port needs an app id");
+          if (udp.Port is <= 0 or > 65535)
+            throw new ManifestException($"{portsFile}: app '{udp.App}' has an invalid UDP port {udp.Port}");
+          // The fixed adapter port is not selectable (the BACnet stack binds it directly), so
+          // the OS exclusion table is informational here; it is still reserved host-wide so two
+          // sets cannot claim the same UDP bind.
+          Reserve(registry, registryOwner, $"udp:{udp.App}", udp.Port, portsFile);
+        }
+      }
+
       var directory = Path.GetDirectoryName(Path.GetFullPath(portsFile));
       if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
       var tmp = portsFile + ".tmp";
@@ -101,7 +119,8 @@ public static class InstancePorts
       !string.Equals(r.OwnerInstallationId, owner, StringComparison.Ordinal));
     if (foreign is not null)
       throw new ManifestException(
-        $"{portsFile}: port {port} is already reserved on this host by installation '{foreign.OwnerInstallationId}'");
+        $"{portsFile}: port {port} is already reserved on this host by installation '{foreign.OwnerInstallationId}'" +
+        (string.IsNullOrEmpty(foreign.InstanceKey) ? "" : $", instance '{foreign.InstanceKey}'"));
     if (!registry.Reservations.Any(r =>
           r.Kind == ReservationKinds.Port && r.Value == value &&
           r.OwnerInstallationId == owner && r.InstanceKey == instanceKey && r.OperationId is null))
@@ -116,6 +135,8 @@ public static class InstancePorts
     }
   }
 }
+
+public sealed record InstanceUdpPort(string App, int Port);
 
 public sealed class InstancePortBlock
 {

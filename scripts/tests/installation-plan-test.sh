@@ -71,6 +71,145 @@ check "legacy import keeps node server vms" test "$(jq -r '.instances[] | select
 check "legacy import keeps postgres port 5433" test "$(jq -r '.resources.ports.postgres' "$WORK/legacy-plan.json")" = 5433
 check "legacy plan has no secret values" bash -c "! grep -q 'secret-password-value\|secret-rabbit-value' '$WORK/legacy-plan.json'"
 
+# A saved manifest gets the same declaration and placement checks as a fresh one (A5).
+cat > "$WORK/saved.json" <<'EOF'
+{ "formatVersion": 1, "installationId": "pc-plan", "profile": "standalone" }
+EOF
+"${CLI[@]}" apply "$WORK/saved.json" --registry "$WORK/reg-saved" --root "$WORK/saved-root" \
+  --host ignored --no-check-host-ports >/dev/null
+SAVED="$WORK/saved-root/installations/pc-plan/manifest.json"
+jq '.instances |= (map(select(.role=="site"))[0].resources.ports["vmslogger.app"] as $p |
+  map(if .role=="node" then .resources.ports["vmslogger.app"]=$p else . end))' \
+  "$SAVED" > "$WORK/collide-port.json"
+refused "saved manifest with a colliding port is refused" "pc-plan/site/main" "$WORK/collide-port.json"
+jq '.instances |= (map(select(.role=="site"))[0].resources.databases["state"] as $d |
+  map(if .role=="node" then .resources.databases["state"]=$d else . end))' \
+  "$SAVED" > "$WORK/collide-db.json"
+refused "saved manifest with a colliding database is refused" "pc-plan/site/main" "$WORK/collide-db.json"
+jq '.instances |= (map(select(.role=="site"))[0].resources.broker["vhost"] as $v |
+  map(if .role=="node" then .resources.broker["vhost"]=$v else . end))' \
+  "$SAVED" > "$WORK/collide-vhost.json"
+refused "saved manifest with a colliding vhost is refused" "pc-plan/site/main" "$WORK/collide-vhost.json"
+jq '.instances |= (map(select(.role=="site"))[0].resources.paths["data"] as $p |
+  map(if .role=="node" then .resources.paths["data"]=$p else . end))' \
+  "$SAVED" > "$WORK/collide-path.json"
+refused "saved manifest with a colliding path is refused" "pc-plan/site/main" "$WORK/collide-path.json"
+jq '.profile = "core"' "$SAVED" > "$WORK/saved-core-profile.json"
+refused "saved manifest with core profile is refused by plan" "47j" "$WORK/saved-core-profile.json"
+jq '.profile = null | .instances[0].role = "core"' "$SAVED" > "$WORK/saved-core-role.json"
+refused "saved manifest with core role is refused by plan" "47j" "$WORK/saved-core-role.json"
+set +e
+validate_out=$("${CLI[@]}" validate "$WORK/saved-core-profile.json" 2>&1)
+validate_status=$?
+set -e
+check "validate refuses a saved core profile" test "$validate_status" -ne 0
+check "validate names 47j" bash -c "[[ '$validate_out' == *47j* ]]"
+
+BUSY_PORT=$(jq -r '.instances[] | select(.role=="site") | .resources.ports["vmslogger.app"]' "$SAVED")
+jq --argjson p "$BUSY_PORT" '.instances |= map(if .role=="site" then .resources.ports["vmslogger.app"]=$p else . end)' \
+  "$SAVED" > "$WORK/saved-busy.json"
+python3 - "$BUSY_PORT" <<'PY' &
+import socket, sys, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen()
+time.sleep(20)
+PY
+BUSY_PID=$!
+trap 'kill "$BUSY_PID" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+sleep 0.5
+set +e
+busy_out=$("${CLI[@]}" plan "$WORK/saved-busy.json" --registry "$WORK/reg-busy" --host ignored \
+  --check-host-ports --root "$WORK/saved-root" 2>&1)
+busy_status=$?
+set -e
+kill "$BUSY_PID" >/dev/null 2>&1 || true
+wait "$BUSY_PID" 2>/dev/null || true
+check "saved busy port with --check-host-ports is refused" test "$busy_status" -ne 0
+check "busy port refusal names the port and says it is in use" bash -c \
+  "[[ '$busy_out' == *'$BUSY_PORT'* && '$busy_out' == *'in use'* ]]"
+
+# render (A4): a dry run without a registered manifest writes nothing; --apply creates the
+# installation through Apply; a repeat after an auto-name keeps secrets and files; two ids stay
+# disjoint; a conflicting declaration is refused; a parallel pair leaves one consistent install.
+DREG="$WORK/reg-render"
+DROOT="$WORK/render-root"
+cat > "$WORK/render-auto.json" <<'EOF'
+{ "formatVersion": 1, "profile": "standalone" }
+EOF
+"${CLI[@]}" render "$WORK/render-auto.json" --registry "$DREG" --root "$DROOT" --host host \
+  --platform compose --assets init_files >/dev/null
+check "render dry run before registration creates no root or registry" bash -c \
+  "test ! -e '$DROOT' && test ! -e '$DREG/registry.json'"
+
+"${CLI[@]}" render "$WORK/render-auto.json" --registry "$DREG" --root "$DROOT" --host host \
+  --platform compose --assets init_files --apply >/dev/null
+AUTO_ID=$(jq -r '.installations[0].installationId' "$DREG/registry.json")
+check "render --apply before registration reserves through Apply" test -n "$AUTO_ID" -a "$AUTO_ID" != null
+check "render --apply created the active manifest" test -f "$DROOT/installations/$AUTO_ID/manifest.json"
+SECRET_FILE="$DROOT/instances/ta1/secrets/db-cfg.password"
+MANIFEST_FILE="$DROOT/installations/$AUTO_ID/manifest.json"
+SECRET_BEFORE=$(cat "$SECRET_FILE")
+MANIFEST_BEFORE=$(sha256sum "$MANIFEST_FILE" | cut -d' ' -f1)
+COMPOSE_BEFORE=$(sha256sum "$DROOT/instances/ta1/compose.yml" | cut -d' ' -f1)
+RES_COUNT=$(jq '.reservations | length' "$DREG/registry.json")
+
+"${CLI[@]}" render "$WORK/render-auto.json" --registry "$DREG" --root "$DROOT" --host host \
+  --platform compose --assets init_files --apply >/dev/null
+check "repeat render after auto-name keeps one installation" bash -c \
+  "test \"\$(jq '.installations | length' '$DREG/registry.json')\" = 1"
+check "repeat render keeps reservations" bash -c \
+  "test \"\$(jq '.reservations | length' '$DREG/registry.json')\" = '$RES_COUNT'"
+check "repeat render keeps the manifest and rendered file" bash -c \
+  "test \"\$(sha256sum '$MANIFEST_FILE' | cut -d' ' -f1)\" = '$MANIFEST_BEFORE' && \
+   test \"\$(sha256sum '$DROOT/instances/ta1/compose.yml' | cut -d' ' -f1)\" = '$COMPOSE_BEFORE'"
+check "repeat render keeps secrets" bash -c "test \"\$(cat '$SECRET_FILE')\" = '$SECRET_BEFORE'"
+
+cat > "$WORK/render-second.json" <<'EOF'
+{ "formatVersion": 1, "installationId": "pc-render-2", "profile": "standalone" }
+EOF
+"${CLI[@]}" render "$WORK/render-second.json" --registry "$DREG" --root "$DROOT" --host host \
+  --platform compose --assets init_files --apply >/dev/null
+check "two rendered ids get two installations and disjoint slots" bash -c \
+  "test \"\$(jq '[.installations[].instances[].slot] | length' '$DREG/registry.json')\" = 4 && \
+   test \"\$(jq '[.installations[].instances[].slot] | unique | length' '$DREG/registry.json')\" = 4"
+check "second render leaves the first installation's files unchanged" bash -c \
+  "test \"\$(sha256sum '$MANIFEST_FILE' | cut -d' ' -f1)\" = '$MANIFEST_BEFORE' && \
+   test \"\$(sha256sum '$DROOT/instances/ta1/compose.yml' | cut -d' ' -f1)\" = '$COMPOSE_BEFORE'"
+check "second render leaves the first installation's secrets unchanged" bash -c \
+  "test \"\$(cat '$SECRET_FILE')\" = '$SECRET_BEFORE'"
+
+jq '.installationId = "pc-render-conflict"' "$MANIFEST_FILE" > "$WORK/render-conflict.json"
+before_conflict=$(sha256sum "$DROOT/instances/ta1/compose.yml" "$SECRET_FILE" "$MANIFEST_FILE")
+if "${CLI[@]}" render "$WORK/render-conflict.json" --registry "$DREG" --root "$DROOT" --host host \
+    --platform compose --assets init_files --apply >/dev/null 2>&1; then
+  conflict_refused=0
+else
+  conflict_refused=1
+fi
+check "render of a conflicting saved manifest is refused" test "$conflict_refused" = 1
+check "refused render leaves existing files and secrets untouched" test \
+  "$before_conflict" = "$(sha256sum "$DROOT/instances/ta1/compose.yml" "$SECRET_FILE" "$MANIFEST_FILE")"
+
+PREG="$WORK/reg-parallel"
+PROOT="$WORK/parallel-root"
+cat > "$WORK/render-parallel.json" <<'EOF'
+{ "formatVersion": 1, "profile": "site" }
+EOF
+"${CLI[@]}" render "$WORK/render-parallel.json" --registry "$PREG" --root "$PROOT" --host host \
+  --platform compose --assets init_files --apply >/dev/null 2>"$WORK/parallel-1.err" &
+P1=$!
+"${CLI[@]}" render "$WORK/render-parallel.json" --registry "$PREG" --root "$PROOT" --host host \
+  --platform compose --assets init_files --apply >/dev/null 2>"$WORK/parallel-2.err" &
+P2=$!
+wait "$P1"; S1=$?
+wait "$P2"; S2=$?
+check "parallel render succeeds on both sides" test "$S1" = 0 -a "$S2" = 0
+check "parallel render leaves one consistent installation" bash -c \
+  "test \"\$(jq '.installations | length' '$PREG/registry.json')\" = 1 && \
+   test -f \"\$(find '$PROOT/installations' -name manifest.json | head -n1)\""
+
 if [[ $failures -ne 0 ]]; then
   echo "$failures check(s) failed" >&2
   exit 1
