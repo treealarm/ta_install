@@ -49,6 +49,9 @@ internal sealed class ControlPipe(Supervisor supervisor, StackConfig config, ILo
       case ["status"]:
         return string.Join(Environment.NewLine, supervisor.All.Select(p => p.Describe())) + Environment.NewLine;
 
+      case ["ready"]:
+        return supervisor.Ready ? "ready" + Environment.NewLine : "starting" + Environment.NewLine;
+
       case ["restart", var name]:
         var process = supervisor.Find(name);
         if (process is null) return $"error: no process named '{name}'{Environment.NewLine}";
@@ -61,34 +64,66 @@ internal sealed class ControlPipe(Supervisor supervisor, StackConfig config, ILo
     }
   }
 
-  // The client side, run by `TaVmsHost status|restart`.
+  // The client side, run by `TaVmsHost status|restart|ready`.
   public static int Send(string pipeName, string command)
   {
+    if (!TryQuery(pipeName, command, out var answer, connectTimeoutMs: 3000, out var error))
+    {
+      Console.Error.WriteLine(error ?? "TaVmsHost is not running (or this console is not elevated).");
+      return 1;
+    }
+    Console.Write(answer);
+    return answer.StartsWith("error:", StringComparison.Ordinal) ? 1 : 0;
+  }
+
+  // Non-printing query used while `TaVmsHost ready` waits for the supervisor.
+  internal static int TryQuery(string pipeName, string command, out string answer)
+  {
+    return TryQuery(pipeName, command, out answer, connectTimeoutMs: 500, out _) ? 0 : 1;
+  }
+
+  private static bool TryQuery(
+    string pipeName, string command, out string answer, int connectTimeoutMs, out string? error)
+  {
+    answer = "";
+    error = null;
     using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
     try
     {
-      pipe.Connect(3000);
+      pipe.Connect(connectTimeoutMs);
     }
     catch (TimeoutException)
     {
-      Console.Error.WriteLine("TaVmsHost is not running (or this console is not elevated).");
-      return 1;
+      error = "TaVmsHost is not running (or this console is not elevated).";
+      return false;
     }
     catch (UnauthorizedAccessException)
     {
-      Console.Error.WriteLine("Access denied: run this from an elevated console.");
-      return 1;
+      error = "Access denied: run this from an elevated console.";
+      return false;
+    }
+    catch (IOException ex)
+    {
+      error = $"TaVmsHost control pipe is not available: {ex.Message}";
+      return false;
     }
 
     // The writer is done before the answer is read: disposed after the reader, it would flush into
     // a pipe the server has already closed.
-    using (var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true))
+    try
     {
-      writer.WriteLine(command);
+      using (var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true))
+      {
+        writer.WriteLine(command);
+      }
+      using var reader = new StreamReader(pipe, Encoding.UTF8);
+      answer = reader.ReadToEnd();
+      return true;
     }
-    using var reader = new StreamReader(pipe, Encoding.UTF8);
-    var answer = reader.ReadToEnd();
-    Console.Write(answer);
-    return answer.StartsWith("error:", StringComparison.Ordinal) ? 1 : 0;
+    catch (IOException ex)
+    {
+      error = $"TaVmsHost control pipe closed: {ex.Message}";
+      return false;
+    }
   }
 }

@@ -173,11 +173,13 @@
 
     <InstallExecuteSequence>
       <!-- Legacy upgrades only: slot mode has its own per-slot staging and never mass-stops
-           processes by the shared installation path. -->
+           processes by the shared installation path. Slot infrastructure services run from
+           binaries copied under the installation root (<root>\installations\<id>\infrastructure\bin),
+           so updating or removing this shared tool does not replace or stop them either. -->
       <Custom Action="TaVmsStopBeforeValidate" Before="InstallValidate" Condition="(WIX_UPGRADE_DETECTED OR INNOINSTALLLOCATION OR REINSTALL OR OLDERVERSIONDETECTED) AND NOT REMOVE AND NOT TAVMSSLOT" />
       <Custom Action="TaVmsRemoveInno" After="InstallInitialize" Condition="INNOINSTALLLOCATION AND NOT REMOVE AND NOT TAVMSSLOT" />
       <RemoveExistingProducts After="InstallInitialize" Condition="OLDERVERSIONDETECTED AND NOT REMOVE" />
-      <Custom Action="TaVmsStop" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE" />
+      <Custom Action="TaVmsStop" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE AND NOT TAVMSSLOT" />
       <Custom Action="TaVmsRemove" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="TaVmsRollbackSetUp" Before="TaVmsSetUp" Condition="NOT REMOVE AND NOT OLDERVERSIONDETECTED AND NOT INNOINSTALLLOCATION AND NOT TAVMSSLOT" />
       <Custom Action="TaVmsSetUp" After="InstallFiles" Condition="NOT REMOVE" />

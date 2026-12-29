@@ -24,33 +24,38 @@ $ErrorActionPreference = 'Continue'
 # Dot-sourcing the slot library switches to Stop; this script tolerates missing services.
 $ErrorActionPreference = 'Continue'
 if ($Slot) {
-  if (-not $RemoveSlotOnly) {
-    # Package removal must not drop the shared program directory while other slots still run it.
-    $manifestPath = Join-Path $RegistryDir 'manifest.json'
-    if (Test-Path $manifestPath) {
-      $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
-      $other = @($manifest.instances | Where-Object {
-        $_.resources.names.windowsService -and $_.resources.names.windowsService -ne ("TaVmsHost-" + $Slot) -and
-        (Get-Service $_.resources.names.windowsService -ErrorAction SilentlyContinue)
-      })
-      if ($other.Count -gt 0) {
-        Write-Host "Other TreeAlarm VMS slots are still installed; remove them first or run Uninstall-TaVms.ps1 -Slot $Slot -RemoveSlotOnly."
+  $InstallDir = [IO.Path]::GetFullPath($InstallDir)
+  try {
+    $slotPaths = Get-SlotPaths $Slot $InstallationId $Root $RegistryDir
+    Assert-SlotIdentity $slotPaths $InstallDir 'full'
+    if (-not $RemoveSlotOnly) {
+      # Package removal must not drop the shared program directory while any other registered
+      # slot, slot service or host service remains on this host. The shared guard reads
+      # registry.json and the installed services, not one installation's manifest.
+      $cli = Get-TaInstallCli $InstallDir
+      & $cli slot package-check --root $slotPaths.Root --registry $slotPaths.RegistryDir `
+        --installation $InstallationId --slot $Slot
+      if ($LASTEXITCODE -ne 0) {
+        Write-Host "Other TreeAlarm VMS slots are still installed (or a host service remains); remove them first or run Uninstall-TaVms.ps1 -Slot $Slot -RemoveSlotOnly."
         exit 1
       }
     }
+  } catch {
+    Write-Host $_.Exception.Message
+    exit 1
   }
   Uninstall-TaVmsSlot $InstallDir $Slot $InstallationId $Root $RegistryDir
   exit $LASTEXITCODE
 }
+$InstallDir = [IO.Path]::GetFullPath($InstallDir)
 try {
-  Assert-NoSlotsForLegacyUninstall
+  Assert-NoSlotsForLegacyUninstall $InstallDir $RegistryDir
 } catch {
   Write-Host $_.Exception.Message
   exit 1
 }
 
 # The MSI passes directories as "<dir>\.", a bare trailing backslash would escape the closing quote.
-$InstallDir = [IO.Path]::GetFullPath($InstallDir)
 $DataDir = [IO.Path]::GetFullPath($DataDir)
 
 $logDir = Join-Path $DataDir 'install-logs'

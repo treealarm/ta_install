@@ -179,9 +179,14 @@ internal sealed class StackConfig
   {
     if (string.IsNullOrWhiteSpace(installationId) || string.IsNullOrWhiteSpace(slot))
       throw new InvalidOperationException("a slot needs both --installation and --slot");
-    var manifestPath = Path.Combine(root, "installations", installationId, "manifest.json");
-    var manifest = InstallationApplier.ReadManifestFile(manifestPath);
+    var paths = WindowsSlotPaths.Resolve(root, installationId, slot, registryDir);
     var registry = HostRegistry.Load(registryDir);
+    // Every entry point of the slot (run, ready, isolation apply/remove, status) checks that the
+    // pair belongs to one active manifest, the rendered instance.json/infrastructure.json and the
+    // host registry before starting or touching anything.
+    WindowsSlotGuard.Verify(paths, PhysicalWindowsSlotFileSystem.Instance, registry);
+    var manifestPath = paths.ManifestPath;
+    var manifest = InstallationApplier.ReadManifestFile(manifestPath);
     var planned = InstallationPlanner.Plan(manifest, registry, new PlannerOptions(
       Environment.MachineName,
       LegacyImport: manifest.Instances?.Any(i => i.Legacy == true) == true,
@@ -192,7 +197,7 @@ internal sealed class StackConfig
       ?? throw new InvalidOperationException(
         $"{manifestPath} has no instance in slot '{slot}' (slots: {string.Join(", ", planned.Plan.Instances.Select(i => i.Slot))})");
 
-    var installRoot = Path.GetFullPath(root);
+    var installRoot = paths.Root;
     var instanceRoot = Path.GetFullPath(Path.Combine(installRoot, "instances", slot));
     var builtIns = new Dictionary<string, string>
     {

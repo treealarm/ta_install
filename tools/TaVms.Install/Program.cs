@@ -424,6 +424,14 @@ try
       return 0;
     }
 
+    case "slot":
+    {
+      if (positional.Count < 2)
+        throw new ManifestException(
+          "usage: ta-install slot verify|stop|uninstall|package-check|legacy-check [options]");
+      return RunSlotCommand(positional[1], options);
+    }
+
     case "import-legacy":
     {
       if (positional.Count != 3)
@@ -467,6 +475,129 @@ catch (Exception ex)
 
 static void ValidateOnly(ManifestDocument manifest) =>
   ManifestValidation.ValidateDeclaration(manifest);
+
+static int RunSlotCommand(string command, Dictionary<string, string> options)
+{
+  var registryDir = RegistryDir(options);
+  var json = new JsonSerializerOptions { WriteIndented = true };
+  switch (command)
+  {
+    case "verify":
+    {
+      var paths = SlotPaths(options, registryDir);
+      var files = PhysicalWindowsSlotFileSystem.Instance;
+      var registry = WindowsSlotGuard.LoadRegistry(paths, files);
+      var phase = options.GetValueOrDefault("phase") ?? "full";
+      if (phase == "manifest")
+      {
+        var info = WindowsSlotGuard.VerifyManifestPhase(paths, files, registry);
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+          ok = true,
+          phase,
+          installationId = info.InstallationId,
+          slot = info.Slot,
+          windowsService = info.WindowsService,
+          controlPipe = info.ControlPipe,
+          firewallGroup = info.FirewallGroup,
+          registryKey = info.RegistryKey,
+          manifest = paths.ManifestPath,
+        }, json));
+        return 0;
+      }
+      if (phase != "full")
+        throw new ManifestException("--phase must be manifest or full");
+      var context = WindowsSlotGuard.Verify(paths, files, registry);
+      Console.WriteLine(JsonSerializer.Serialize(new
+      {
+        ok = true,
+        phase,
+        installationId = context.Manifest.InstallationId,
+        slot = context.Manifest.Slot,
+        windowsService = context.Manifest.WindowsService,
+        controlPipe = context.Manifest.ControlPipe,
+        firewallGroup = context.Manifest.FirewallGroup,
+        registryKey = context.Manifest.RegistryKey,
+        manifest = paths.ManifestPath,
+        instanceJson = paths.InstanceJsonPath,
+        infrastructureJson = paths.InfrastructureJsonPath,
+      }, json));
+      return 0;
+    }
+    case "stop":
+    case "uninstall":
+    {
+      var paths = SlotPaths(options, registryDir);
+      var seconds = ParseOption(options, "timeout",
+        (int)WindowsSlotOperations.DefaultStopTimeout.TotalSeconds);
+      if (seconds <= 0) throw new ManifestException("--timeout must be a positive number of seconds");
+      var timeout = TimeSpan.FromSeconds(seconds);
+      var actions = new WindowsSlotActions();
+      var result = command == "stop"
+        ? WindowsSlotOperations.StopSlot(paths.Root, paths.InstallationId, paths.Slot, paths.RegistryDir,
+          actions, stopTimeout: timeout)
+        : WindowsSlotOperations.UninstallSlot(paths.Root, paths.InstallationId, paths.Slot, paths.RegistryDir,
+          actions, stopTimeout: timeout);
+      Console.WriteLine(JsonSerializer.Serialize(new
+      {
+        ok = true,
+        installationId = result.Context.Manifest.InstallationId,
+        slot = result.Context.Manifest.Slot,
+        windowsService = result.Context.Manifest.WindowsService,
+        otherSlots = result.OtherSlotsInInstallation,
+      }, json));
+      return 0;
+    }
+    case "package-check":
+    {
+      var registry = HostRegistry.Load(registryDir);
+      var installationId = options.GetValueOrDefault("installation");
+      var slot = options.GetValueOrDefault("slot");
+      string? serviceName = null;
+      if (!string.IsNullOrEmpty(installationId) || !string.IsNullOrEmpty(slot))
+      {
+        if (string.IsNullOrEmpty(installationId) || string.IsNullOrEmpty(slot))
+          throw new ManifestException("--installation and --slot are required together");
+        var root = options.GetValueOrDefault("root")
+          ?? throw new ManifestException("--root is required when checking a slot pair");
+        var paths = WindowsSlotPaths.Resolve(root, installationId, slot, registryDir);
+        var context = WindowsSlotGuard.Verify(paths, PhysicalWindowsSlotFileSystem.Instance, registry);
+        serviceName = context.Manifest.WindowsService;
+      }
+      var blockers = WindowsSlotGuard.PackageRemovalBlockers(
+        registry, WindowsRegistryServiceState.Instance, installationId, slot, serviceName);
+      if (blockers.Count > 0)
+        throw new ManifestException("cannot remove the shared package: " + string.Join("; ", blockers));
+      Console.WriteLine(JsonSerializer.Serialize(new { ok = true }, json));
+      return 0;
+    }
+    case "legacy-check":
+    {
+      var registry = HostRegistry.Load(registryDir);
+      var blockers = WindowsSlotGuard.LegacyUninstallBlockers(
+        registry, WindowsRegistryServiceState.Instance);
+      if (blockers.Count > 0)
+        throw new ManifestException(
+          "Manifest slots are still installed (" + string.Join(", ", blockers) +
+          "): uninstall each slot before removing the shared package");
+      Console.WriteLine(JsonSerializer.Serialize(new { ok = true }, json));
+      return 0;
+    }
+    default:
+      throw new ManifestException($"unknown slot command '{command}'");
+  }
+}
+
+static WindowsSlotPaths SlotPaths(Dictionary<string, string> options, string registryDir)
+{
+  var root = options.GetValueOrDefault("root")
+    ?? throw new ManifestException("--root is required for a Windows manifest slot");
+  var installationId = options.GetValueOrDefault("installation")
+    ?? throw new ManifestException("--installation is required for a Windows manifest slot");
+  var slot = options.GetValueOrDefault("slot")
+    ?? throw new ManifestException("--slot is required for a Windows manifest slot");
+  return WindowsSlotPaths.Resolve(root, installationId, slot, registryDir);
+}
 
 static string RegistryDir(Dictionary<string, string> options)
 {
@@ -540,5 +671,11 @@ static void Usage()
       ta-install restore --root <dir> --installation <id> --bundle <file> --recovery-key-file <file>
       ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
                                 [--media-mtx true|false | --no-mediamtx] [--output <manifest.json>]
+      ta-install slot verify --root <dir> --installation <id> --slot <slot> [--registry <dir>]
+                             [--phase manifest|full]
+      ta-install slot stop --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--timeout <seconds>]
+      ta-install slot uninstall --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--timeout <seconds>]
+      ta-install slot package-check [--root <dir> --installation <id> --slot <slot>] [--registry <dir>]
+      ta-install slot legacy-check [--registry <dir>]
     """);
 }

@@ -150,7 +150,9 @@ public static class InfrastructureProvisioner
     {
       var vhost = instance.Broker.GetValueOrDefault("vhost");
       var user = instance.Broker.GetValueOrDefault("user");
-      if (string.IsNullOrEmpty(vhost) || string.IsNullOrEmpty(user)) continue;
+      if (string.IsNullOrEmpty(vhost) || string.IsNullOrEmpty(user))
+        throw new ManifestException(
+          $"instance '{instance.Key}' has no broker vhost/user in its plan; cannot provision RabbitMQ");
       var password = instance.SecretRefs.TryGetValue("RABBITMQ_DEFAULT_PASS", out var secretPath)
         ? store.ReadSecret(secretPath)
         : throw new ManifestException($"instance '{instance.Key}' has no secret reference for RABBITMQ_DEFAULT_PASS");

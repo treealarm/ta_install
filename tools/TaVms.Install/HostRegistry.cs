@@ -264,18 +264,23 @@ public static class HostRegistry
   {
     var path = FilePath(directory);
     if (!File.Exists(path)) return new HostRegistryDocument();
+    return ParseJson(File.ReadAllText(path), path);
+  }
+
+  public static HostRegistryDocument ParseJson(string json, string source)
+  {
     try
     {
-      var document = JsonSerializer.Deserialize<HostRegistryDocument>(File.ReadAllBytes(path), Json)
+      var document = JsonSerializer.Deserialize<HostRegistryDocument>(json, Json)
         ?? new HostRegistryDocument();
       if (document.FormatVersion != HostRegistryDocument.CurrentVersion)
         throw new ManifestException(
-          $"{path}: unsupported host registry formatVersion {document.FormatVersion}");
+          $"{source}: unsupported host registry formatVersion {document.FormatVersion}");
       return document;
     }
     catch (JsonException ex)
     {
-      throw new ManifestException($"{path}: invalid host registry: {ex.Message}", ex);
+      throw new ManifestException($"{source}: invalid host registry: {ex.Message}", ex);
     }
   }
 
