@@ -62,6 +62,8 @@
         "vmssingleton.dapr-grpc": 21067,
         "vmssingleton.dapr-http": 21035,
         "vmssingleton.dapr-internal": 21099,
+        "vmssingleton.link": 21170,
+        "vmssingleton.link-forward": 21171,
         "vmssingleton.metrics": 21131,
         "vmsutils.app": 21002,
         "vmsutils.dapr-grpc": 21066,
@@ -578,7 +580,14 @@
         "vmsonvif.dapr-grpc": 21322,
         "vmsonvif.dapr-http": 21290,
         "vmsonvif.dapr-internal": 21354,
-        "vmsonvif.metrics": 21386
+        "vmsonvif.metrics": 21386,
+        "vmssingleton.app": 21264,
+        "vmssingleton.dapr-grpc": 21328,
+        "vmssingleton.dapr-http": 21296,
+        "vmssingleton.dapr-internal": 21360,
+        "vmssingleton.link": 21426,
+        "vmssingleton.link-forward": 21427,
+        "vmssingleton.metrics": 21392
       },
       "paths": {
         "components": "instances/ta2/dapr/components",
@@ -625,7 +634,8 @@
         "vmsfs": "vmsfs",
         "vmslogger": "vmslogger",
         "vmsonvif": "vmsonvif",
-        "vmsonvif-actors": "vmsonvif-actors"
+        "vmsonvif-actors": "vmsonvif-actors",
+        "vmssingleton": "vmssingleton"
       },
       "env": {
         "DAPR_STATE_STORE_NAME": "statestore",
@@ -664,6 +674,7 @@
         "APP_API_TOKEN_VMSLOGGER": "instances/ta2/secrets/dapr/vmslogger.app-token",
         "APP_API_TOKEN_VMSONVIF": "instances/ta2/secrets/dapr/vmsonvif.app-token",
         "APP_API_TOKEN_VMSONVIF_ACTORS": "instances/ta2/secrets/dapr/vmsonvif-actors.app-token",
+        "APP_API_TOKEN_VMSSINGLETON": "instances/ta2/secrets/dapr/vmssingleton.app-token",
         "DAPR_API_TOKEN_ANALYTICS_WORKER": "instances/ta2/secrets/dapr/analytics-worker.api-token",
         "DAPR_API_TOKEN_ROITRC": "instances/ta2/secrets/dapr/roitrc.api-token",
         "DAPR_API_TOKEN_VMS": "instances/ta2/secrets/dapr/vms.api-token",
@@ -672,6 +683,7 @@
         "DAPR_API_TOKEN_VMSLOGGER": "instances/ta2/secrets/dapr/vmslogger.api-token",
         "DAPR_API_TOKEN_VMSONVIF": "instances/ta2/secrets/dapr/vmsonvif.api-token",
         "DAPR_API_TOKEN_VMSONVIF_ACTORS": "instances/ta2/secrets/dapr/vmsonvif-actors.api-token",
+        "DAPR_API_TOKEN_VMSSINGLETON": "instances/ta2/secrets/dapr/vmssingleton.api-token",
         "POSTGRES_ANALYTICS_PASSWORD": "instances/ta2/secrets/db-analytics.password",
         "POSTGRES_FS_PASSWORD": "instances/ta2/secrets/db-fs.password",
         "POSTGRES_STATE_PASSWORD": "instances/ta2/secrets/db-state.password",
@@ -749,6 +761,15 @@
           "protocol": "grpc",
           "placement": false,
           "needsData": false,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmssingleton",
+          "appId": "vmssingleton",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
           "needsStorage": false,
           "needsExports": false
         }
@@ -1069,6 +1090,42 @@
         {
           "service": "vmsonvif.dapr",
           "source": "instances/ta2/secrets/dapr/vmsonvif.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmssingleton",
+          "source": "instances/ta2/config/vmssingleton.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmssingleton",
+          "source": "instances/ta2/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmssingleton",
+          "source": "instances/ta2/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmssingleton.dapr",
+          "source": "instances/ta2/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmssingleton.dapr",
+          "source": "instances/ta2/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmssingleton.dapr",
+          "source": "instances/ta2/secrets/dapr/vmssingleton.api-token",
           "target": "/run/secrets/dapr-api-token",
           "mode": "ro"
         }

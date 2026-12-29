@@ -327,6 +327,171 @@ public sealed class PlatformRenderTests
     Assert.Contains($"port = {plan.Resources.Ports["postgres"]}", pgConf);
   }
 
+  private static string CreateLinkFixture(InstanceStatePlan site, InstanceStatePlan node)
+  {
+    var dir = Path.Combine(Path.GetTempPath(), "ta-link-fixture-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    File.WriteAllText(Path.Combine(dir, "ca.crt"), "fixture-ca\n");
+    File.WriteAllText(Path.Combine(dir, "membership.json"), "{\"authorityId\":\"site-1\"}\n");
+    File.WriteAllText(Path.Combine(dir, "site.crt"), "fixture-site-cert\n");
+    File.WriteAllText(Path.Combine(dir, "site.key"), "fixture-site-key\n");
+    File.WriteAllText(Path.Combine(dir, "node.crt"), "fixture-node-cert\n");
+    File.WriteAllText(Path.Combine(dir, "node.key"), "fixture-node-key\n");
+    File.WriteAllText(Path.Combine(dir, "link-fixture.json"),
+      JsonSerializer.Serialize(new
+      {
+        ca = "ca.crt",
+        membership = "membership.json",
+        instances = new Dictionary<string, object>
+        {
+          [$"{site.Role}/{site.LocalName}"] = new { identity = "site:main", cert = "site.crt", key = "site.key" },
+          [$"{node.Role}/{node.LocalName}"] = new { identity = "node:main", cert = "node.crt", key = "node.key" },
+        },
+      }, new JsonSerializerOptions { WriteIndented = true }));
+    return dir;
+  }
+
+  private static RenderContext ContextWithLinkFixture(string platform, string fixtureDir) => new()
+  {
+    Root = platform == "windows" ? WindowsRoot : LinuxRoot,
+    InstallPrefix = InstallPrefix,
+    AssetsDir = Path.Combine(RepoRoot, "init_files"),
+    ReadSecret = relative => "golden-" + Path.GetFileName(relative),
+    LinkFixture = LinkFixture.Load(fixtureDir),
+  };
+
+  [Fact]
+  public void Compose_link_fixture_renders_mtls_env_mount_and_l4_forwarder_in_the_netns()
+  {
+    var plan = Plan("standalone");
+    var site = plan.Instances.Single(i => i.Role == "site");
+    var node = plan.Instances.Single(i => i.Role == "node");
+    var fixtureDir = CreateLinkFixture(site, node);
+    try
+    {
+      var files = PlatformRenderers.For("compose")
+        .Render(plan, ContextWithLinkFixture("compose", fixtureDir))
+        .ToDictionary(f => f.RelativePath);
+      foreach (var (instance, identity) in new[] { (site, "site:main"), (node, "node:main") })
+      {
+        var compose = files[ComposeRenderer.InstanceComposePath(instance.Slot)].Content;
+        var linkPort = instance.Ports["vmssingleton.link"];
+        var forwardPort = instance.Ports["vmssingleton.link-forward"];
+        Assert.True(linkPort != forwardPort);
+        Assert.True(instance.Ports.ContainsKey("vmssingleton.link"));
+        Assert.True(instance.Ports.ContainsKey("vmssingleton.link-forward"));
+        Assert.Contains($"      VMS_LINK_PORT: \"{linkPort}\"", compose);
+        Assert.Contains($"      VMS_LINK_IDENTITY: \"{identity}\"", compose);
+        Assert.Contains("      VMS_LINK_TLS_CERT: \"/run/secrets/link/cert.pem\"", compose);
+        Assert.Contains("      VMS_LINK_TLS_KEY: \"/run/secrets/link/key.pem\"", compose);
+        Assert.Contains("      VMS_LINK_TLS_CA: \"/run/secrets/link/ca.crt\"", compose);
+        Assert.Contains("      VMS_LINK_MEMBERSHIP_FILE: \"/run/secrets/link/membership.json\"", compose);
+        Assert.Contains($":/run/secrets/link:ro", compose);
+        Assert.Contains($"  link-forward-{instance.Slot}:", compose);
+        Assert.Contains($"\"TCP-LISTEN:{forwardPort},fork,reuseaddr\"", compose);
+        Assert.Contains($"\"TCP:127.0.0.1:{linkPort}\"", compose);
+        Assert.Contains($"- \"0.0.0.0:{forwardPort}:{forwardPort}\"", compose);
+        Assert.Equal(1, Regex.Matches(compose, @"^    ports:$", RegexOptions.Multiline).Count);
+        Assert.DoesNotContain("fixture-site-key", compose);
+        Assert.DoesNotContain("fixture-node-key", compose);
+        var forwarderStart = compose.IndexOf($"  link-forward-{instance.Slot}:", StringComparison.Ordinal);
+        var nextService = Regex.Match(compose[(forwarderStart + 1)..], @"\n  \S");
+        var forwarder = nextService.Success
+          ? compose[forwarderStart..(forwarderStart + 1 + nextService.Index)]
+          : compose[forwarderStart..];
+        Assert.Contains("image: alpine/socat:latest", forwarder);
+        Assert.Contains($"network_mode: \"service:{ComposeRenderer.NetnsName(instance)}\"", forwarder);
+        Assert.DoesNotContain("secrets/link", forwarder);
+        Assert.DoesNotContain("cert.pem", forwarder);
+        Assert.DoesNotContain("TLS", forwarder);
+      }
+
+      var plain = PlatformRenderers.For("compose").Render(plan, Context("compose")).ToDictionary(f => f.RelativePath);
+      foreach (var instance in plan.Instances)
+      {
+        var compose = plain[ComposeRenderer.InstanceComposePath(instance.Slot)].Content;
+        Assert.DoesNotContain("VMS_LINK_", compose);
+        Assert.DoesNotContain("link-forward-", compose);
+        Assert.DoesNotContain($"{instance.Ports["vmssingleton.link-forward"]}:{instance.Ports["vmssingleton.link-forward"]}", compose);
+      }
+
+      var secretRoot = Path.Combine(Path.GetTempPath(), "ta-link-materialize-" + Guid.NewGuid().ToString("N"));
+      try
+      {
+        var store = new SecretStore(secretRoot);
+        LinkFixtureMaterializer.Materialize(plan, store, LinkFixture.Load(fixtureDir));
+        foreach (var instance in plan.Instances)
+        {
+          var dir = Path.Combine(secretRoot, "instances", instance.Slot, "secrets", "link");
+          Assert.Equal("fixture-ca\n", File.ReadAllText(Path.Combine(dir, "ca.crt")));
+          Assert.Equal("{\"authorityId\":\"site-1\"}\n", File.ReadAllText(Path.Combine(dir, "membership.json")));
+          Assert.Equal(instance.Role == "site" ? "fixture-site-cert\n" : "fixture-node-cert\n",
+            File.ReadAllText(Path.Combine(dir, "cert.pem")));
+          Assert.Equal(instance.Role == "site" ? "fixture-site-key\n" : "fixture-node-key\n",
+            File.ReadAllText(Path.Combine(dir, "key.pem")));
+        }
+      }
+      finally
+      {
+        if (Directory.Exists(secretRoot)) Directory.Delete(secretRoot, recursive: true);
+      }
+
+      foreach (var platform in new[] { "systemd", "kubernetes", "windows" })
+      {
+        Assert.Throws<ManifestException>(() =>
+          PlatformRenderers.For(platform).Render(plan, ContextWithLinkFixture(platform, fixtureDir)));
+      }
+    }
+    finally
+    {
+      Directory.Delete(fixtureDir, recursive: true);
+    }
+  }
+
+  [Fact]
+  public void Link_fixture_refuses_a_missing_instance_and_escaping_paths()
+  {
+    var plan = Plan("standalone");
+    var site = plan.Instances.Single(i => i.Role == "site");
+    var node = plan.Instances.Single(i => i.Role == "node");
+    var dir = Path.Combine(Path.GetTempPath(), "ta-link-fixture-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+      File.WriteAllText(Path.Combine(dir, "ca.crt"), "ca\n");
+      File.WriteAllText(Path.Combine(dir, "membership.json"), "{}\n");
+      File.WriteAllText(Path.Combine(dir, "site.crt"), "cert\n");
+      File.WriteAllText(Path.Combine(dir, "site.key"), "key\n");
+      File.WriteAllText(Path.Combine(dir, "link-fixture.json"), JsonSerializer.Serialize(new
+      {
+        ca = "ca.crt",
+        membership = "membership.json",
+        instances = new Dictionary<string, object>
+        {
+          [$"{site.Role}/{site.LocalName}"] = new { identity = "site:main", cert = "site.crt", key = "site.key" },
+        },
+      }));
+      var fixture = LinkFixture.Load(dir);
+      var missing = Assert.Throws<ManifestException>(() => fixture.Require(node));
+      Assert.Contains($"{node.Role}/{node.LocalName}", missing.Message);
+
+      File.WriteAllText(Path.Combine(dir, "link-fixture.json"), JsonSerializer.Serialize(new
+      {
+        ca = "../outside.crt",
+        membership = "membership.json",
+        instances = new Dictionary<string, object>
+        {
+          [$"{site.Role}/{site.LocalName}"] = new { identity = "site:main", cert = "site.crt", key = "site.key" },
+        },
+      }));
+      Assert.Throws<ManifestException>(() => LinkFixture.Load(dir));
+    }
+    finally
+    {
+      Directory.Delete(dir, recursive: true);
+    }
+  }
+
   private static int CountOf(string text, string value)
   {
     var count = 0;

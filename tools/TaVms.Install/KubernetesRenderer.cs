@@ -33,6 +33,8 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
 
   public IReadOnlyList<RenderedFile> Render(InstallationPlan plan, RenderContext context)
   {
+    if (context.LinkFixture is not null)
+      throw new ManifestException("link fixture rendering is supported by the compose renderer only");
     var files = new List<RenderedFile>
     {
       new(InfraManifestPath(plan.InstallationId), RenderInfra(plan, context)),

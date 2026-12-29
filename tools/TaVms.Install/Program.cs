@@ -116,7 +116,7 @@ try
         throw new ManifestException(
           "usage: ta-install render <manifest.json> --platform compose|systemd|kubernetes|windows --root <dir> " +
           "[--out <dir>] [--registry <dir>] [--host <name>] [--base-env <file>] [--assets <dir>] " +
-          "[--install-prefix <dir>] [--apply] [--check-host-ports]");
+          "[--install-prefix <dir>] [--apply] [--check-host-ports] [--link-fixture <dir>]");
       var platform = options.GetValueOrDefault("platform")
         ?? throw new ManifestException("--platform is required for render: compose, systemd, kubernetes or windows");
       var root = options.TryGetValue("root", out var rootValue)
@@ -129,6 +129,12 @@ try
           "--out must equal --root: rendered files reference the installation root's absolute paths");
       var registryDir = RegistryDir(options);
       var registry = HostRegistry.Load(registryDir);
+      var linkFixture = options.TryGetValue("link-fixture", out var fixtureDir)
+        ? LinkFixture.Load(fixtureDir)
+        : null;
+      if (linkFixture is not null && platform != "compose")
+        throw new ManifestException(
+          "--link-fixture is supported with --platform compose only: the L4 forwarder belongs to the contour netns");
       var manifest = ManifestReader.ParseFile(positional[1]);
       var hasStored = manifest.Instances?.Any(i => !string.IsNullOrEmpty(i.Slot) || i.Resources is not null) == true;
       if (!hasStored && manifest.InstallationId is { Length: > 0 } declaredId)
@@ -155,26 +161,29 @@ try
       {
         ServiceMaterializer.EnsureSecrets(planResult.Plan, store);
         ServiceMaterializer.Materialize(planResult.Plan, store, baseEnv);
+        if (linkFixture is not null)
+          LinkFixtureMaterializer.Materialize(planResult.Plan, store, linkFixture);
         switch (platform)
         {
           case "compose":
-            ComposeMaterializer.Materialize(planResult.Plan, BuildContext(root, assetsDir, options, store, baseEnv), store);
+            ComposeMaterializer.Materialize(planResult.Plan,
+              BuildContext(root, assetsDir, options, store, baseEnv, linkFixture), store);
             break;
           case "systemd":
             SystemdRenderer.SystemdMaterializer.Materialize(planResult.Plan,
-              BuildContext(root, assetsDir, options, store, baseEnv), store);
+              BuildContext(root, assetsDir, options, store, baseEnv, linkFixture), store);
             break;
           case "kubernetes":
             KubernetesMaterializer.Materialize(planResult.Plan,
-              BuildContext(root, assetsDir, options, store, baseEnv), store);
+              BuildContext(root, assetsDir, options, store, baseEnv, linkFixture), store);
             break;
           case "windows":
             WindowsRenderer.WindowsMaterializer.Materialize(planResult.Plan,
-              BuildContext(root, assetsDir, options, store, baseEnv), store);
+              BuildContext(root, assetsDir, options, store, baseEnv, linkFixture), store);
             break;
         }
       }
-      var context = BuildContext(root, assetsDir, options, store, baseEnv);
+      var context = BuildContext(root, assetsDir, options, store, baseEnv, linkFixture);
       var renderer = PlatformRenderers.For(platform);
       var files = renderer.Render(planResult.Plan, context);
       foreach (var file in files)
@@ -390,13 +399,14 @@ static string RegistryDir(Dictionary<string, string> options)
 
 static RenderContext BuildContext(
   string root, string assetsDir, Dictionary<string, string> options, SecretStore store,
-  Dictionary<string, string>? baseEnv) => new()
+  Dictionary<string, string>? baseEnv, LinkFixture? linkFixture = null) => new()
   {
     Root = root,
     InstallPrefix = options.GetValueOrDefault("install-prefix") ?? "/opt/treealarm/vms",
     AssetsDir = assetsDir,
     ReadSecret = store.TryReadSecret,
     BaseEnv = baseEnv,
+    LinkFixture = linkFixture,
   };
 
 static Dictionary<string, string> ReadEnvFile(string path)
@@ -439,6 +449,7 @@ static void Usage()
       ta-install render <manifest.json> --platform compose|systemd|kubernetes --root <dir>
                         [--out <dir>] [--apply] [--validate] [--base-env <file>] [--assets <dir>]
                         [--install-prefix <dir>] [--registry <dir>] [--host <name>]
+                        [--link-fixture <dir>] (plan 47c test fixture, compose only)
       ta-install recover --root <dir> [--registry <dir>]
       ta-install backup --root <dir> --installation <id> --target <dir> --period <key>
       ta-install restore --root <dir> --installation <id> --bundle <file> --recovery-key-file <file>
