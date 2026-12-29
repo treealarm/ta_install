@@ -35,6 +35,9 @@ for (var i = 0; i < args.Length; i++)
   }
 }
 
+using var cancellation = new CancellationTokenSource();
+Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancellation.Cancel(); };
+
 try
 {
   if (positional.Count == 0 || positional[0] is "help" or "--help" or "-h")
@@ -336,7 +339,15 @@ try
         ?? throw new ManifestException("--target is required for backup");
       var period = options.GetValueOrDefault("period")
         ?? throw new ManifestException("--period is required for backup");
-      var result = SiteBackupTask.Backup(root, installation, target, period);
+      var attempt = options.GetValueOrDefault("attempt")
+        ?? throw new ManifestException("--attempt is required for backup");
+      var versionText = options.GetValueOrDefault("barrier-version")
+        ?? throw new ManifestException("--barrier-version is required for backup");
+      if (!ulong.TryParse(versionText, System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture, out var barrierVersion) || barrierVersion == 0)
+        throw new ManifestException("--barrier-version must be a positive integer");
+      var result = SiteBackupTask.Backup(root, installation, target, period,
+        barrier: new BackupBarrierProof(attempt, barrierVersion), cancellationToken: cancellation.Token);
       Console.WriteLine(JsonSerializer.Serialize(new
       {
         ok = result.Ok,
@@ -404,7 +415,7 @@ try
         ?? throw new ManifestException("--bundle is required for restore");
       var keyFile = options.GetValueOrDefault("recovery-key-file")
         ?? throw new ManifestException("--recovery-key-file is required for restore");
-      var result = SiteBackupTask.Restore(root, bundle, keyFile, installation);
+      var result = SiteBackupTask.Restore(root, bundle, keyFile, installation, cancellationToken: cancellation.Token);
       Console.WriteLine(JsonSerializer.Serialize(new
       {
         ok = result.Ok,
@@ -721,8 +732,9 @@ static void Usage()
                         [--import-legacy] [--check-host-ports]
       ta-install recover --root <dir> [--registry <dir>]
       ta-install backup --root <dir> --installation <id> --target <dir> --period <key>
+                        --attempt <id> --barrier-version <n>
       ta-install verify-target --root <dir> --installation <id> --target <dir>
-      ta-install dispatch --spool <dir> -- backup|verify-target --root <dir> --installation <id> --target <dir> [--period <key>]
+      ta-install dispatch --spool <dir> -- backup|verify-target --root <dir> --installation <id> --target <dir> [--period <key> --attempt <id> --barrier-version <n>]
       ta-install task-runner --root <dir> --installation <id> --spool <dir>
       ta-install restore --root <dir> --installation <id> --bundle <file> --recovery-key-file <file>
       ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]

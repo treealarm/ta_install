@@ -1,4 +1,6 @@
+using System.Data;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -9,6 +11,10 @@ namespace TaVms.Install;
 public sealed record BackupCommandResult(bool Ok, string BundlePath, string Error);
 public sealed record VerifyTargetCommandResult(bool Ok, string Error);
 public sealed record RestoreCommandResult(bool Ok, bool Verified, string Error, string SiteId, string JournalPath);
+
+/// <summary>Attestation from the scheduler that the shared maintenance barrier was confirmed for
+/// this attempt and version; an export without it is not marked consistent.</summary>
+public sealed record BackupBarrierProof(string AttemptId, ulong Version);
 
 /// <summary>
 /// Local installer task with backup rights: exports the Site's owner databases, settings and
@@ -40,6 +46,20 @@ public static class SiteBackupTask
     WriteIndented = true,
     Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
   };
+  private const long MinimumFreeSpaceFloorBytes = 64L * 1024 * 1024;
+  private const long MaxMetadataPartBytes = 64L * 1024 * 1024;
+  private static readonly TimeSpan StaleTempAge = TimeSpan.FromDays(1);
+  private static readonly string[] RequiredMetadataParts =
+  [
+    "metadata/manifest.json", "metadata/realm-summary.json",
+    "metadata/verification.json", "metadata/schema-versions.json",
+  ];
+
+  /// <summary>Test seam invoked after a database dump finished while its snapshot transaction is
+  /// still open; production leaves it null.</summary>
+  internal static Action<string>? OnAfterDatabaseDump;
+  /// <summary>Test seam for available free bytes at the target path.</summary>
+  internal static Func<string, long>? AvailableFreeBytesOverride;
 
   private sealed class DatabaseTarget(string key, string database, string role, string password)
   {
@@ -111,11 +131,18 @@ public static class SiteBackupTask
   }
 
   public static BackupCommandResult Backup(
-    string root, string installationId, string target, string periodKey, Func<string, string?>? environment = null)
+    string root, string installationId, string target, string periodKey,
+    Func<string, string?>? environment = null,
+    BackupBarrierProof? barrier = null,
+    CancellationToken cancellationToken = default)
   {
     var env = environment ?? Environment.GetEnvironmentVariable;
+    string? workDir = null;
+    string? publishedPath = null;
+    string? tempPublishPath = null;
     try
     {
+      cancellationToken.ThrowIfCancellationRequested();
       var fullRoot = Path.GetFullPath(root);
       var (manifest, site) = LoadSite(fullRoot, installationId);
       if (site.Legacy == true)
@@ -123,6 +150,8 @@ public static class SiteBackupTask
       if (string.IsNullOrWhiteSpace(periodKey) ||
           periodKey.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_')))
         return new BackupCommandResult(false, "", "period key is empty or contains unsupported characters");
+      if (!TryParseBarrier(barrier, out var attemptId, out var barrierVersion, out var barrierError))
+        return new BackupCommandResult(false, "", barrierError);
       var resources = site.Resources ?? throw new ManifestException("site instance has no resources");
       var refs = resources.SecretRefs ?? site.SecretRefs ?? [];
       var store = new SecretStore(fullRoot);
@@ -130,43 +159,78 @@ public static class SiteBackupTask
       if (TargetPathProblem(target, env) is { } targetProblem)
         return new BackupCommandResult(false, "", targetProblem);
       var targetDir = Path.GetFullPath(target);
-      Directory.CreateDirectory(targetDir);
-
       var host = env("TAVMS_BACKUP_POSTGRES_HOST") ?? "127.0.0.1";
       var port = PostgresPort(manifest, resources, env);
       var dbTargets = ResolveDatabases(resources, refs, store);
       var pgDump = env("TAVMS_PG_DUMP") ?? "pg_dump";
-      var started = DateTime.UtcNow;
 
-      var parts = new List<BackupInputPart>();
-      var schemaVersions = new SortedDictionary<string, List<string>>(StringComparer.Ordinal);
-      var siteId = "";
-      VerificationSummary? verification = null;
-      RealmSummary realmSummary = new();
-      foreach (var db in dbTargets.OrderBy(d => d.Key, StringComparer.Ordinal))
-      {
-        var dump = RunPgDump(pgDump, host, port, db);
-        parts.Add(new BackupInputPart($"db/{db.Key}.sql", "database", db.Key, dump));
-        using var connection = new NpgsqlConnection(db.ConnectionString(host, port).ConnectionString);
-        connection.Open();
-        schemaVersions[db.Key] = ReadSchemaVersions(connection);
-        if (db.Key == "keycloak")
-        {
-          realmSummary = ReadRealmSummary(connection, resources.Keycloak?.GetValueOrDefault("realm") ?? "");
-          var kcVersion = ReadKeycloakVersion(connection);
-          if (kcVersion.Count > 0) schemaVersions["keycloak_version"] = kcVersion;
-        }
-        if (db.Key == "cfg")
-        {
-          using var siteCmd = new NpgsqlCommand("SELECT site_id::text FROM deployment WHERE id = 1;", connection);
-          siteId = siteCmd.ExecuteScalar() as string ?? "";
-        }
-        connection.Close();
-      }
+      // The publication key is (site_id, periodKey): retries of the same period look for the
+      // already published bundle in this exact slot instead of writing a second file.
+      var siteId = ReadSiteId(host, port, dbTargets);
       if (string.IsNullOrWhiteSpace(siteId))
         return new BackupCommandResult(false, "", "ta_cfg.deployment has no site_id; the bundle cannot identify its owner");
+      if (!IsSafeBundleIdentity(siteId))
+        return new BackupCommandResult(false, "", $"site_id '{siteId}' contains characters unsafe for a bundle file name");
+      publishedPath = Path.Combine(targetDir, PublishedBundleName(siteId, periodKey));
+      if (File.Exists(publishedPath))
+        return VerifyExistingBundle(publishedPath, recoveryKey, siteId, periodKey, dbTargets);
 
-      verification = ComputeVerification(fullRoot, manifest, resources, refs, store, host, port, dbTargets);
+      if (EnsureFreeSpace(fullRoot, site, host, port, dbTargets, targetDir, env) is { } spaceProblem)
+        return new BackupCommandResult(false, "", spaceProblem);
+      Directory.CreateDirectory(targetDir);
+      CleanupStaleOwnTemps(targetDir);
+      workDir = Path.Combine(targetDir,
+        $".tavms-backup-work-{periodKey}-{Environment.ProcessId}-{Guid.NewGuid():N}");
+      Directory.CreateDirectory(workDir);
+
+      var started = DateTime.UtcNow;
+      var parts = new List<BackupInputPart>();
+      var schemaVersions = new SortedDictionary<string, List<string>>(StringComparer.Ordinal);
+      var verification = new VerificationSummary();
+      var realmSummary = new RealmSummary();
+      var siteIdFromSnapshot = "";
+      var expectedRealm = resources.Keycloak?.GetValueOrDefault("realm") ?? "";
+
+      foreach (var db in dbTargets.OrderBy(d => d.Key, StringComparer.Ordinal))
+      {
+        cancellationToken.ThrowIfCancellationRequested();
+        var dumpPath = Path.Combine(workDir, $"{db.Key}.sql");
+        using (var connection = new NpgsqlConnection(db.ConnectionString(host, port).ConnectionString))
+        {
+          connection.Open();
+          using var tx = connection.BeginTransaction(IsolationLevel.RepeatableRead);
+          ExecuteNonQuery(connection, tx, "SET TRANSACTION READ ONLY;");
+          var snapshotId = ScalarString(connection, tx, "SELECT pg_export_snapshot();");
+          if (string.IsNullOrWhiteSpace(snapshotId))
+            throw new ManifestException($"database '{db.Key}' did not export a PostgreSQL snapshot");
+          // The dump and every summary query read the same exported snapshot: a write made while
+          // this database is being exported is either wholly present or wholly absent.
+          RunPgDump(pgDump, host, port, db, snapshotId, dumpPath, cancellationToken);
+          OnAfterDatabaseDump?.Invoke(db.Key);
+          cancellationToken.ThrowIfCancellationRequested();
+          schemaVersions[db.Key] = ReadSchemaVersions(connection, tx);
+          if (db.Key == "keycloak")
+          {
+            realmSummary = ReadRealmSummary(connection, tx, expectedRealm);
+            verification.Realm = realmSummary;
+            var kcVersion = ReadKeycloakVersion(connection, tx);
+            if (kcVersion.Count > 0) schemaVersions["keycloak_version"] = kcVersion;
+          }
+          if (db.Key == "cfg")
+          {
+            FillCfgSummary(connection, tx, verification);
+            siteIdFromSnapshot = verification.SiteId;
+          }
+          if (db.Key == "map")
+            FillMapSummary(connection, tx, verification);
+          tx.Commit();
+        }
+        parts.Add(BackupInputPart.FromFile($"db/{db.Key}.sql", "database", db.Key, dumpPath));
+      }
+      if (string.IsNullOrWhiteSpace(siteIdFromSnapshot))
+        return new BackupCommandResult(false, "", "ta_cfg.deployment has no site_id; the bundle cannot identify its owner");
+      if (!string.Equals(siteIdFromSnapshot, siteId, StringComparison.Ordinal))
+        return new BackupCommandResult(false, "", "ta_cfg.deployment site_id changed while the backup was being prepared");
       if (verification.SiteId != siteId)
         return new BackupCommandResult(false, "", "verification summary site_id disagrees with ta_cfg.deployment");
 
@@ -174,14 +238,25 @@ public static class SiteBackupTask
       // recovery key that decrypts this bundle is never stored inside it.
       AddSettingsParts(fullRoot, site, parts);
 
-      parts.Add(new BackupInputPart("metadata/manifest.json", "metadata", null,
-        File.ReadAllBytes(Path.Combine(fullRoot, "installations", installationId, "manifest.json"))));
+      var manifestPath = Path.Combine(fullRoot, "installations", installationId, "manifest.json");
+      parts.Add(BackupInputPart.FromFile("metadata/manifest.json", "metadata", null, manifestPath));
       parts.Add(new BackupInputPart("metadata/realm-summary.json", "metadata", null,
         JsonSerializer.SerializeToUtf8Bytes(realmSummary, Json)));
       parts.Add(new BackupInputPart("metadata/verification.json", "metadata", null,
         JsonSerializer.SerializeToUtf8Bytes(verification, Json)));
       parts.Add(new BackupInputPart("metadata/schema-versions.json", "metadata", null,
         JsonSerializer.SerializeToUtf8Bytes(schemaVersions, Json)));
+      var builtNames = parts.Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+      foreach (var db in dbTargets)
+      {
+        if (!builtNames.Contains($"db/{db.Key}.sql"))
+          throw new ManifestException($"backup composition has no database part for '{db.Key}'");
+      }
+      foreach (var required in RequiredMetadataParts)
+      {
+        if (!builtNames.Contains(required))
+          throw new ManifestException($"backup composition has no required part '{required}'");
+      }
 
       var now = DateTime.UtcNow;
       var backupManifest = new BackupManifest
@@ -195,6 +270,9 @@ public static class SiteBackupTask
         Consistency = new BackupConsistencyMarks
         {
           Complete = true,
+          BarrierConfirmed = true,
+          BarrierAttemptId = attemptId,
+          BarrierVersion = barrierVersion,
           Source = "site-backup-task",
           SiteIdSource = "ta_cfg.deployment.site_id",
           StartedAtUtc = started,
@@ -207,75 +285,199 @@ public static class SiteBackupTask
             AtUtc = now,
             Action = "bundle-created",
             Success = true,
-            Detail = $"period {periodKey}; {parts.Count} parts; site {siteId}",
+            Detail = $"period {periodKey}; {parts.Count} parts; site {siteId}; attempt {attemptId}; barrier {barrierVersion}",
           },
         ],
       };
-      var stamp = now.ToString("yyyyMMdd'T'HHmmss'Z'");
-      var bundlePath = Path.Combine(targetDir, $"site-{periodKey}-{stamp}.tvmb");
-      BackupBundle.Write(bundlePath, recoveryKey, backupManifest, parts);
-
-      // Verify what was written before declaring success: an unreadable or partial bundle must
-      // never replace the previous successful copy as "last success".
+      // Write this attempt's temporary file, verify it read-back, then publish atomically under
+      // the stable (site_id, periodKey) name. A crash leaves only an own .tmp file, never an
+      // unverified bundle under the publication name, and a retry reuses a verified result.
+      tempPublishPath = publishedPath + $".{attemptId}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
       try
       {
-        var readBack = BackupBundle.Read(bundlePath, recoveryKey);
-        if (readBack.Manifest.SiteId != siteId || readBack.Parts.Count != parts.Count)
-          throw new InvalidDataException("read-back verification disagreed with the written bundle");
+        BackupBundle.Write(tempPublishPath, recoveryKey, backupManifest, parts, cancellationToken);
+        VerifyWrittenBundle(tempPublishPath, recoveryKey, siteId, periodKey, installationId,
+          attemptId, barrierVersion, parts, dbTargets, cancellationToken);
       }
-      catch
+      catch (Exception ex) when (File.Exists(publishedPath) && IsBundleIoFailure(ex))
       {
-        try { File.Delete(bundlePath); } catch (IOException) { }
-        throw;
+        // Another retry of this period published first: accept only its verified result.
+        return VerifyExistingBundle(publishedPath, recoveryKey, siteId, periodKey, dbTargets);
       }
-      return new BackupCommandResult(true, bundlePath, "");
+      try
+      {
+        File.Move(tempPublishPath, publishedPath, overwrite: false);
+        tempPublishPath = null;
+      }
+      catch (Exception ex) when (File.Exists(publishedPath) && IsBundleIoFailure(ex))
+      {
+        return VerifyExistingBundle(publishedPath, recoveryKey, siteId, periodKey, dbTargets);
+      }
+      return new BackupCommandResult(true, publishedPath, "");
+    }
+    catch (OperationCanceledException)
+    {
+      return new BackupCommandResult(false, "", "backup cancelled");
     }
     catch (Exception ex) when (ex is ManifestException or IOException or UnauthorizedAccessException or NpgsqlException or InvalidDataException)
     {
       return new BackupCommandResult(false, "", ex.Message);
     }
+    finally
+    {
+      if (workDir is not null) TryDeleteDirectory(workDir);
+      if (tempPublishPath is not null) TryDeleteFile(tempPublishPath);
+    }
+  }
+
+  private static bool TryParseBarrier(
+    BackupBarrierProof? barrier, out string attemptId, out ulong version, out string error)
+  {
+    attemptId = "";
+    version = 0;
+    error = "";
+    if (barrier is null)
+    {
+      error = "a backup requires a confirmed maintenance barrier proof (attempt id and barrier version)";
+      return false;
+    }
+    if (!Guid.TryParse(barrier.AttemptId, out var attempt) || attempt == Guid.Empty)
+    {
+      error = "maintenance barrier attempt id must be a non-empty UUID";
+      return false;
+    }
+    if (barrier.Version == 0)
+    {
+      error = "maintenance barrier version must be non-zero";
+      return false;
+    }
+    attemptId = attempt.ToString();
+    version = barrier.Version;
+    return true;
+  }
+
+  private static bool IsSafeBundleIdentity(string siteId) =>
+    siteId.Length is > 0 and <= 128 &&
+    siteId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+
+  private static string PublishedBundleName(string siteId, string periodKey) =>
+    $"site-{siteId}-{periodKey}.tvmb";
+
+  private static bool IsBundleIoFailure(Exception ex) => ex is ManifestException or IOException;
+
+  private static BackupCommandResult VerifyExistingBundle(
+    string path, byte[] recoveryKey, string siteId, string periodKey, List<DatabaseTarget> dbTargets)
+  {
+    try
+    {
+      using var reader = BackupBundleReader.Open(path, recoveryKey);
+      var manifest = reader.Manifest;
+      if (!string.Equals(manifest.SiteId, siteId, StringComparison.Ordinal) ||
+          !string.Equals(manifest.OwnerId, siteId, StringComparison.Ordinal) ||
+          !string.Equals(manifest.PeriodKey, periodKey, StringComparison.Ordinal))
+      {
+        return new BackupCommandResult(false, "",
+          $"existing bundle '{path}' belongs to site '{manifest.SiteId}' period '{manifest.PeriodKey}', " +
+          "not to this Site and period; it is not overwritten");
+      }
+      EnsureRequiredParts(manifest, dbTargets);
+      reader.ValidateAll();
+      return new BackupCommandResult(true, path, "");
+    }
+    catch (Exception ex) when (ex is InvalidDataException or ManifestException or IOException or UnauthorizedAccessException)
+    {
+      return new BackupCommandResult(false, "",
+        $"existing bundle '{path}' is damaged or unreadable and is not overwritten: {ex.Message}");
+    }
+  }
+
+  private static void VerifyWrittenBundle(
+    string path, byte[] recoveryKey, string siteId, string periodKey, string installationId,
+    string attemptId, ulong barrierVersion, List<BackupInputPart> parts,
+    List<DatabaseTarget> dbTargets, CancellationToken ct)
+  {
+    using var reader = BackupBundleReader.Open(path, recoveryKey);
+    var manifest = reader.Manifest;
+    if (!string.Equals(manifest.SiteId, siteId, StringComparison.Ordinal) ||
+        !string.Equals(manifest.OwnerId, siteId, StringComparison.Ordinal) ||
+        !string.Equals(manifest.PeriodKey, periodKey, StringComparison.Ordinal) ||
+        !string.Equals(manifest.InstallationId, installationId, StringComparison.Ordinal))
+      throw new InvalidDataException("read-back verification disagreed with the written bundle identity");
+    if (!manifest.Consistency.BarrierConfirmed || manifest.Consistency.BarrierVersion != barrierVersion ||
+        !string.Equals(manifest.Consistency.BarrierAttemptId, attemptId, StringComparison.OrdinalIgnoreCase))
+      throw new InvalidDataException("read-back verification disagreed with the written barrier mark");
+    if (manifest.Parts.Count != parts.Count)
+      throw new InvalidDataException("read-back verification disagreed with the written part count");
+    for (var i = 0; i < parts.Count; i++)
+    {
+      if (!string.Equals(manifest.Parts[i].Name, parts[i].Name, StringComparison.Ordinal))
+        throw new InvalidDataException("read-back verification disagreed with the written part list");
+    }
+    EnsureRequiredParts(manifest, dbTargets);
+    reader.ValidateAll(ct);
+  }
+
+  private static void EnsureRequiredParts(BackupManifest manifest, List<DatabaseTarget> dbTargets)
+  {
+    var names = manifest.Parts.Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+    foreach (var db in dbTargets)
+    {
+      if (!names.Contains($"db/{db.Key}.sql"))
+        throw new InvalidDataException($"bundle has no database part 'db/{db.Key}.sql'");
+    }
+    foreach (var required in RequiredMetadataParts)
+    {
+      if (!names.Contains(required))
+        throw new InvalidDataException($"bundle is missing required part '{required}'");
+    }
+  }
+
+  private static string ReadSiteId(string host, int port, List<DatabaseTarget> databases)
+  {
+    var cfg = databases.SingleOrDefault(d => d.Key == "cfg")
+      ?? throw new ManifestException("Site has no cfg database");
+    using var connection = new NpgsqlConnection(cfg.ConnectionString(host, port).ConnectionString);
+    connection.Open();
+    using var cmd = new NpgsqlCommand("SELECT site_id::text FROM deployment WHERE id = 1;", connection);
+    return cmd.ExecuteScalar() as string ?? "";
   }
 
   public static RestoreCommandResult Restore(
     string root, string bundlePath, string recoveryKeyFile, string targetInstallationId,
-    Func<string, string?>? environment = null)
+    Func<string, string?>? environment = null,
+    CancellationToken cancellationToken = default)
   {
     var env = environment ?? Environment.GetEnvironmentVariable;
     var journalPath = "";
     try
     {
+      cancellationToken.ThrowIfCancellationRequested();
       var fullRoot = Path.GetFullPath(root);
       var key = ReadRecoveryKeyFile(recoveryKeyFile);
-      BackupBundleContent content;
-      try
+      var fullBundlePath = Path.GetFullPath(bundlePath);
+      var host = "";
+      var port = 0;
+      List<DatabaseTarget> targetDbs;
+      BackupManifest bundle;
+      // Pass 1: open the manifest and verify every part (decrypt, size, SHA-256) with bounded
+      // memory before touching the target at all.
+      using (var validator = BackupBundleReader.Open(fullBundlePath, key))
       {
-        content = BackupBundle.Read(Path.GetFullPath(bundlePath), key);
+        bundle = validator.Manifest;
+        if (string.IsNullOrWhiteSpace(bundle.SiteId) || bundle.OwnerId != bundle.SiteId)
+          return new RestoreCommandResult(false, false, "bundle owner/site identity is missing or inconsistent", "", "");
+        var (manifestDoc, siteInstance) = LoadSite(fullRoot, targetInstallationId);
+        if (siteInstance.Legacy == true)
+          return new RestoreCommandResult(false, false, "restore target must be a new Site profile layout", "", "");
+        var resources = siteInstance.Resources ?? throw new ManifestException("target site instance has no resources");
+        var refs = resources.SecretRefs ?? siteInstance.SecretRefs ?? [];
+        var store = new SecretStore(fullRoot);
+        host = env("TAVMS_BACKUP_POSTGRES_HOST") ?? "127.0.0.1";
+        port = PostgresPort(manifestDoc, resources, env);
+        targetDbs = ResolveDatabases(resources, refs, store);
+        EnsureRequiredParts(bundle, targetDbs);
+        validator.ValidateAll(cancellationToken);
       }
-      catch (InvalidDataException ex)
-      {
-        return new RestoreCommandResult(false, false, ex.Message, "", "");
-      }
-      var bundle = content.Manifest;
-      if (string.IsNullOrWhiteSpace(bundle.SiteId) || bundle.OwnerId != bundle.SiteId)
-        return new RestoreCommandResult(false, false, "bundle owner/site identity is missing or inconsistent", "", "");
-
-      var (manifest, site) = LoadSite(fullRoot, targetInstallationId);
-      if (site.Legacy == true)
-        return new RestoreCommandResult(false, false, "restore target must be a new Site profile layout", "", "");
-      var resources = site.Resources ?? throw new ManifestException("target site instance has no resources");
-      var refs = resources.SecretRefs ?? site.SecretRefs ?? [];
-      var store = new SecretStore(fullRoot);
-      var host = env("TAVMS_BACKUP_POSTGRES_HOST") ?? "127.0.0.1";
-      var port = PostgresPort(manifest, resources, env);
-      var targetDbs = ResolveDatabases(resources, refs, store);
-
-      var expectedVerificationBytes = RequirePart(content, "metadata/verification.json");
-      var expectedVerification = JsonSerializer.Deserialize<VerificationSummary>(
-        expectedVerificationBytes, Json)
-        ?? throw new InvalidDataException("bundle verification summary is empty");
-      var expectedSchemas = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(
-        RequirePart(content, "metadata/schema-versions.json"), Json)
-        ?? throw new InvalidDataException("bundle schema versions are missing");
 
       // Isolation: only restore into databases that have no user tables yet, so an operator's
       // running installation is never overwritten and the target keeps its own fresh credentials.
@@ -291,14 +493,67 @@ public static class SiteBackupTask
             $"target database '{db.Database}' is not empty ({tables} tables): restore only into a clean Site", "", "");
       }
 
+      // Pass 2: stream the bundle parts in manifest order into psql; only the small metadata
+      // parts are held in memory.
       var psql = env("TAVMS_PSQL") ?? "psql";
-      foreach (var db in targetDbs.OrderBy(d => d.Key, StringComparer.Ordinal))
+      byte[]? expectedVerificationBytes = null;
+      byte[]? expectedSchemasBytes = null;
+      var restoredDbKeys = new HashSet<string>(StringComparer.Ordinal);
+      using (var reader = BackupBundleReader.Open(fullBundlePath, key))
       {
-        var partName = $"db/{db.Key}.sql";
-        if (!content.Parts.TryGetValue(partName, out var dump))
-          throw new InvalidDataException($"bundle has no database part '{partName}' for the target Site");
-        RunPsql(psql, host, port, db, dump);
+        foreach (var part in reader.Manifest.Parts)
+        {
+          cancellationToken.ThrowIfCancellationRequested();
+          if (part.Name == "metadata/verification.json")
+          {
+            using var output = new MemoryStream();
+            reader.CopyNextPart(output, MaxMetadataPartBytes, cancellationToken);
+            expectedVerificationBytes = output.ToArray();
+          }
+          else if (part.Name == "metadata/schema-versions.json")
+          {
+            using var output = new MemoryStream();
+            reader.CopyNextPart(output, MaxMetadataPartBytes, cancellationToken);
+            expectedSchemasBytes = output.ToArray();
+          }
+          else if (part.Name.StartsWith("db/", StringComparison.Ordinal) &&
+                   part.Name.EndsWith(".sql", StringComparison.Ordinal))
+          {
+            var keyName = part.Name[3..^4];
+            var db = targetDbs.SingleOrDefault(d => string.Equals(d.Key, keyName, StringComparison.Ordinal));
+            if (db is null)
+            {
+              reader.CopyNextPart(Stream.Null, null, cancellationToken);
+            }
+            else
+            {
+              RunPsqlPart(psql, host, port, db, reader, cancellationToken);
+              restoredDbKeys.Add(db.Key);
+            }
+          }
+          else
+          {
+            reader.CopyNextPart(Stream.Null, null, cancellationToken);
+          }
+        }
+        reader.EnsureEnd();
       }
+      if (expectedVerificationBytes is null)
+        throw new InvalidDataException("bundle is missing required part 'metadata/verification.json'");
+      if (expectedSchemasBytes is null)
+        throw new InvalidDataException("bundle is missing required part 'metadata/schema-versions.json'");
+      foreach (var db in targetDbs)
+      {
+        if (!restoredDbKeys.Contains(db.Key))
+          throw new InvalidDataException($"bundle has no database part 'db/{db.Key}.sql' for the target Site");
+      }
+
+      var expectedVerification = JsonSerializer.Deserialize<VerificationSummary>(
+        expectedVerificationBytes, Json)
+        ?? throw new InvalidDataException("bundle verification summary is empty");
+      var expectedSchemas = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(
+        expectedSchemasBytes, Json)
+        ?? throw new InvalidDataException("bundle schema versions are missing");
 
       // Close legacy enrollment as part of the restored data; old service secrets from the bundle
       // are never copied into the target layout, and its fresh credentials stay in place.
@@ -312,7 +567,13 @@ public static class SiteBackupTask
         connection.Close();
       }
 
-      var verification = ComputeVerification(fullRoot, manifest, resources, refs, store, host, port, targetDbs);
+      var (manifestForVerification, siteForVerification) = LoadSite(fullRoot, targetInstallationId);
+      var resourcesForVerification = siteForVerification.Resources
+        ?? throw new ManifestException("target site instance has no resources");
+      var refsForVerification = resourcesForVerification.SecretRefs ?? siteForVerification.SecretRefs ?? [];
+      var storeForVerification = new SecretStore(fullRoot);
+      var verification = ComputeVerification(fullRoot, manifestForVerification, resourcesForVerification,
+        refsForVerification, storeForVerification, host, port, targetDbs);
       var actualJson = JsonSerializer.Serialize(verification, Json);
       var expectedJson = JsonSerializer.Serialize(expectedVerification, Json);
       if (!string.Equals(actualJson, expectedJson, StringComparison.Ordinal))
@@ -331,7 +592,7 @@ public static class SiteBackupTask
       {
         using var connection = new NpgsqlConnection(db.ConnectionString(host, port).ConnectionString);
         connection.Open();
-        var actual = ReadSchemaVersions(connection);
+        var actual = ReadSchemaVersions(connection, null);
         var expected = expectedSchemas.GetValueOrDefault(db.Key) ?? [];
         if (!actual.SequenceEqual(expected, StringComparer.Ordinal))
         {
@@ -355,9 +616,13 @@ public static class SiteBackupTask
       }
 
       WriteJournal(fullRoot, targetInstallationId, bundle, true,
-        $"restored and verified; parts={content.Parts.Count}; schemaVersions={expectedSchemas.Count}; realm={verification.Realm.Realm}",
+        $"restored and verified; parts={bundle.Parts.Count}; schemaVersions={expectedSchemas.Count}; realm={verification.Realm.Realm}",
         out journalPath);
       return new RestoreCommandResult(true, true, "", bundle.SiteId, journalPath);
+    }
+    catch (OperationCanceledException)
+    {
+      return new RestoreCommandResult(false, false, "restore cancelled", "", journalPath);
     }
     catch (Exception ex) when (ex is ManifestException or IOException or UnauthorizedAccessException or NpgsqlException or InvalidDataException)
     {
@@ -368,7 +633,8 @@ public static class SiteBackupTask
   /// <summary>
   /// Checks a candidate backup target with this task's own rights and paths: the installation
   /// manifest and recovery key must be readable, the target must be an absolute writable
-  /// directory (probed with a file that is removed again). Never touches the target's contents.
+  /// directory (probed with a file that is removed again) with enough free space for the export.
+  /// Never touches the target's contents.
   /// </summary>
   public static VerifyTargetCommandResult VerifyTarget(
     string root, string installationId, string target, Func<string, string?>? environment = null)
@@ -377,16 +643,21 @@ public static class SiteBackupTask
     try
     {
       var fullRoot = Path.GetFullPath(root);
-      var (_, site) = LoadSite(fullRoot, installationId);
+      var (manifest, site) = LoadSite(fullRoot, installationId);
       if (site.Legacy == true)
         return new VerifyTargetCommandResult(false, "legacy imported layouts are backed up only after their explicit cutover");
       var resources = site.Resources ?? throw new ManifestException("site instance has no resources");
       var refs = resources.SecretRefs ?? site.SecretRefs ?? [];
       var store = new SecretStore(fullRoot);
       _ = ReadRecoveryKey(fullRoot, refs, store, env);
-      _ = ResolveDatabases(resources, refs, store);
+      var dbTargets = ResolveDatabases(resources, refs, store);
       if (TargetPathProblem(target, env) is { } targetProblem)
         return new VerifyTargetCommandResult(false, targetProblem);
+      var host = env("TAVMS_BACKUP_POSTGRES_HOST") ?? "127.0.0.1";
+      var port = PostgresPort(manifest, resources, env);
+      var fullTarget = Path.GetFullPath(target);
+      if (EnsureFreeSpace(fullRoot, site, host, port, dbTargets, fullTarget, env) is { } spaceProblem)
+        return new VerifyTargetCommandResult(false, spaceProblem);
       try
       {
         Directory.CreateDirectory(target);
@@ -488,15 +759,104 @@ public static class SiteBackupTask
     return result;
   }
 
-  private static byte[] RequirePart(BackupBundleContent content, string name) =>
-    content.Parts.TryGetValue(name, out var value)
-      ? value
-      : throw new InvalidDataException($"bundle is missing required part '{name}'");
+  private static string? EnsureFreeSpace(
+    string root, ManifestInstance site, string host, int port,
+    List<DatabaseTarget> dbTargets, string targetDir, Func<string, string?> env)
+  {
+    _ = env;
+    long required = MinimumFreeSpaceFloorBytes;
+    try
+    {
+      var settingsBytes = EstimateSettingsBytes(root, site);
+      var dbBytes = EstimateDatabaseBytes(host, port, dbTargets);
+      if (dbBytes >= 0)
+        required = Math.Max((dbBytes + settingsBytes) * 2, MinimumFreeSpaceFloorBytes);
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ManifestException)
+    {
+      required = MinimumFreeSpaceFloorBytes;
+    }
+    var available = GetAvailableFreeBytes(targetDir);
+    if (available < required)
+      return $"target '{targetDir}' does not have enough free space: {available} bytes available, about {required} bytes required";
+    return null;
+  }
+
+  private static long GetAvailableFreeBytes(string path)
+  {
+    var full = Path.GetFullPath(path);
+    if (AvailableFreeBytesOverride is { } probe) return probe(full);
+    var existing = full;
+    while (!Directory.Exists(existing) && !File.Exists(existing))
+    {
+      var parent = Path.GetDirectoryName(existing);
+      if (string.IsNullOrEmpty(parent) || string.Equals(parent, existing, StringComparison.Ordinal)) break;
+      existing = parent;
+    }
+    var root = Path.GetPathRoot(existing);
+    if (string.IsNullOrEmpty(root)) root = existing;
+    return new DriveInfo(root).AvailableFreeSpace;
+  }
+
+  private static long EstimateDatabaseBytes(string host, int port, List<DatabaseTarget> databases)
+  {
+    long total = 0;
+    foreach (var db in databases)
+    {
+      try
+      {
+        var builder = db.ConnectionString(host, port);
+        builder.Timeout = 5;
+        using var connection = new NpgsqlConnection(builder.ConnectionString);
+        connection.Open();
+        using var command = new NpgsqlCommand("SELECT pg_database_size(current_database());", connection)
+        {
+          CommandTimeout = 5,
+        };
+        total += Convert.ToInt64(command.ExecuteScalar() ?? 0L);
+      }
+      catch (Exception ex) when (ex is NpgsqlException or TimeoutException or InvalidOperationException or System.Net.Sockets.SocketException)
+      {
+        return -1;
+      }
+    }
+    return total;
+  }
+
+  private static long EstimateSettingsBytes(string root, ManifestInstance site)
+  {
+    var slot = site.Slot ?? throw new ManifestException("site has no slot");
+    long total = 0;
+    void Add(string relative, Func<string, bool>? skip = null)
+    {
+      var directory = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
+      if (!Directory.Exists(directory)) return;
+      foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+      {
+        if (skip is not null && skip(Path.GetFileName(file))) continue;
+        try { total += new FileInfo(file).Length; } catch (IOException) { }
+      }
+    }
+    Add($"instances/{slot}/config");
+    Add($"instances/{slot}/dapr/components");
+    Add($"instances/{slot}/secrets",
+      name => string.Equals(name, RecoveryKeyFileName, StringComparison.OrdinalIgnoreCase));
+    var installationsDir = Path.Combine(root, "installations");
+    if (Directory.Exists(installationsDir))
+    {
+      foreach (var dir in Directory.EnumerateDirectories(installationsDir))
+      {
+        var config = Path.Combine(dir, "infrastructure", "config");
+        if (File.Exists(Path.Combine(dir, "manifest.json")) && Directory.Exists(config))
+          Add(Path.GetRelativePath(root, config).Replace('\\', '/'));
+      }
+    }
+    return total;
+  }
 
   private static void AddSettingsParts(string root, ManifestInstance site, List<BackupInputPart> parts)
   {
     var slot = site.Slot ?? throw new ManifestException("site has no slot");
-    var installId = root.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
     AddDir(root, $"instances/{slot}/config", "settings", parts);
     AddDir(root, $"instances/{slot}/dapr/components", "settings", parts);
     AddDir(root, $"instances/{slot}/secrets", "secret", parts,
@@ -515,7 +875,6 @@ public static class SiteBackupTask
         }
       }
     }
-    _ = installId;
   }
 
   private static void AddDir(
@@ -529,11 +888,13 @@ public static class SiteBackupTask
     {
       if (skip is not null && skip(Path.GetFileName(file))) continue;
       var rel = Path.GetRelativePath(root, file).Replace('\\', '/');
-      parts.Add(new BackupInputPart($"{kind}/{rel}", kind, null, File.ReadAllBytes(file)));
+      parts.Add(BackupInputPart.FromFile($"{kind}/{rel}", kind, null, file));
     }
   }
 
-  private static byte[] RunPgDump(string pgDump, string host, int port, DatabaseTarget db)
+  private static void RunPgDump(
+    string pgDump, string host, int port, DatabaseTarget db, string snapshotId, string dumpPath,
+    CancellationToken ct)
   {
     var psi = new ProcessStartInfo
     {
@@ -545,23 +906,58 @@ public static class SiteBackupTask
     foreach (var arg in new[]
              {
                "--format=plain", "--no-owner", "--no-privileges", "--encoding=UTF8",
+               "--snapshot", snapshotId,
                "--host", host, "--port", port.ToString(), "--username", db.Role, "--dbname", db.Database,
              })
       psi.ArgumentList.Add(arg);
     psi.Environment["PGPASSWORD"] = db.Password;
     using var process = Process.Start(psi)
       ?? throw new ManifestException($"could not start {pgDump}");
-    using var output = new MemoryStream();
+    using var registration = ct.Register(() =>
+    {
+      try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (Exception) { }
+    });
     var stderrTask = process.StandardError.ReadToEndAsync();
-    process.StandardOutput.BaseStream.CopyTo(output);
+    try
+    {
+      using var output = new FileStream(dumpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024);
+      var buffer = new byte[64 * 1024];
+      var input = process.StandardOutput.BaseStream;
+      while (true)
+      {
+        ct.ThrowIfCancellationRequested();
+        var read = input.Read(buffer, 0, buffer.Length);
+        if (read <= 0) break;
+        output.Write(buffer, 0, read);
+      }
+      output.Flush(flushToDisk: true);
+    }
+    catch (Exception ex) when (ex is IOException or OperationCanceledException)
+    {
+      try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (Exception) { }
+      try { process.WaitForExit(5000); } catch (Exception) { }
+      TryDeleteFile(dumpPath);
+      if (ex is OperationCanceledException && ct.IsCancellationRequested)
+        throw new OperationCanceledException(ct);
+      throw;
+    }
     process.WaitForExit();
     var stderr = stderrTask.GetAwaiter().GetResult();
+    if (ct.IsCancellationRequested)
+    {
+      TryDeleteFile(dumpPath);
+      throw new OperationCanceledException(ct);
+    }
     if (process.ExitCode != 0)
+    {
+      TryDeleteFile(dumpPath);
       throw new ManifestException($"pg_dump of database '{db.Key}' failed: {stderr.Trim()}");
-    return output.ToArray();
+    }
   }
 
-  private static void RunPsql(string psql, string host, int port, DatabaseTarget db, byte[] dump)
+  private static void RunPsqlPart(
+    string psql, string host, int port, DatabaseTarget db,
+    BackupBundleReader reader, CancellationToken ct)
   {
     var psi = new ProcessStartInfo
     {
@@ -580,76 +976,115 @@ public static class SiteBackupTask
     psi.Environment["PGPASSWORD"] = db.Password;
     using var process = Process.Start(psi)
       ?? throw new ManifestException($"could not start {psql}");
+    using var registration = ct.Register(() =>
+    {
+      try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (Exception) { }
+    });
     var stderrTask = process.StandardError.ReadToEndAsync();
     var stdoutTask = process.StandardOutput.ReadToEndAsync();
-    process.StandardInput.BaseStream.Write(dump, 0, dump.Length);
-    process.StandardInput.BaseStream.Flush();
-    process.StandardInput.Close();
-    process.WaitForExit();
-    var stderr = stderrTask.GetAwaiter().GetResult();
-    _ = stdoutTask.GetAwaiter().GetResult();
-    if (process.ExitCode != 0)
-      throw new ManifestException($"psql restore of database '{db.Key}' failed: {stderr.Trim()}");
+    string? pipeError = null;
+    try
+    {
+      try
+      {
+        reader.CopyNextPart(process.StandardInput.BaseStream, null, ct);
+        process.StandardInput.BaseStream.Flush();
+        process.StandardInput.Close();
+      }
+      catch (IOException ex)
+      {
+        pipeError = ex.Message;
+        try { process.StandardInput.Close(); } catch (Exception) { }
+      }
+      catch (OperationCanceledException)
+      {
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (Exception) { }
+        try { process.WaitForExit(5000); } catch (Exception) { }
+        throw;
+      }
+      if (ct.IsCancellationRequested)
+      {
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (Exception) { }
+      }
+      process.WaitForExit();
+      var stderr = stderrTask.GetAwaiter().GetResult();
+      _ = stdoutTask.GetAwaiter().GetResult();
+      if (ct.IsCancellationRequested)
+        throw new OperationCanceledException(ct);
+      if (process.ExitCode != 0)
+        throw new ManifestException($"psql restore of database '{db.Key}' failed: {stderr.Trim()}");
+      if (pipeError is not null)
+        throw new ManifestException($"psql restore of database '{db.Key}' failed: {pipeError}");
+    }
+    finally
+    {
+      if (!process.HasExited)
+      {
+        try { process.Kill(entireProcessTree: true); } catch (Exception) { }
+        try { process.WaitForExit(5000); } catch (Exception) { }
+      }
+    }
   }
 
-  private static List<string> ReadSchemaVersions(NpgsqlConnection connection)
+  private static List<string> ReadSchemaVersions(NpgsqlConnection connection, NpgsqlTransaction? tx)
   {
-    using (var exists = new NpgsqlCommand(
-      "SELECT to_regclass('public.schema_migrations') IS NOT NULL;", connection))
+    using (var exists = Command(connection, tx,
+      "SELECT to_regclass('public.schema_migrations') IS NOT NULL;"))
     {
       if (!(bool)(exists.ExecuteScalar() ?? false))
         return [];
     }
     var versions = new List<string>();
-    using var command = new NpgsqlCommand(
-      "SELECT name FROM schema_migrations ORDER BY name;", connection);
+    using var command = Command(connection, tx,
+      "SELECT name FROM schema_migrations ORDER BY name;");
     using var reader = command.ExecuteReader();
     while (reader.Read()) versions.Add(reader.GetString(0));
     return versions;
   }
 
-  private static List<string> ReadKeycloakVersion(NpgsqlConnection connection)
+  private static List<string> ReadKeycloakVersion(NpgsqlConnection connection, NpgsqlTransaction? tx)
   {
-    using (var exists = new NpgsqlCommand("""
+    using (var exists = Command(connection, tx, """
       SELECT to_regclass('public."MIGRATION_MODEL"') IS NOT NULL
           OR to_regclass('public.migration_model') IS NOT NULL;
-      """, connection))
+      """))
     {
       if (!(bool)(exists.ExecuteScalar() ?? false))
         return [];
     }
     var table = "";
-    using (var name = new NpgsqlCommand("""
+    using (var name = Command(connection, tx, """
       SELECT table_name FROM information_schema.tables
       WHERE table_schema='public' AND lower(table_name)='migration_model' LIMIT 1;
-      """, connection))
+      """))
       table = name.ExecuteScalar() as string ?? "";
     if (table.Length == 0) return [];
-    using var cmd = new NpgsqlCommand($"SELECT version FROM \"{table}\" LIMIT 1;", connection);
+    using var cmd = Command(connection, tx, $"SELECT version FROM \"{table}\" LIMIT 1;");
     var version = cmd.ExecuteScalar()?.ToString();
     return string.IsNullOrWhiteSpace(version) ? [] : [version];
   }
 
-  private static RealmSummary ReadRealmSummary(NpgsqlConnection connection, string expectedRealm)
+  private static RealmSummary ReadRealmSummary(
+    NpgsqlConnection connection, NpgsqlTransaction? tx, string expectedRealm)
   {
     if (string.IsNullOrWhiteSpace(expectedRealm))
       throw new ManifestException("Site manifest has no Keycloak realm name");
-    if (!TableExists(connection, "realm"))
+    if (!TableExists(connection, tx, "realm"))
       throw new ManifestException($"Keycloak database has no realm table; expected realm '{expectedRealm}' is missing");
     string? realmId;
-    using (var cmd = new NpgsqlCommand("SELECT id FROM realm WHERE name = @name LIMIT 1;", connection))
+    using (var cmd = Command(connection, tx, "SELECT id FROM realm WHERE name = @name LIMIT 1;"))
     {
       cmd.Parameters.AddWithValue("name", expectedRealm);
       realmId = cmd.ExecuteScalar()?.ToString();
     }
     if (string.IsNullOrEmpty(realmId))
       throw new ManifestException($"Keycloak realm '{expectedRealm}' is missing from the database");
-    if (!TableExists(connection, "component") || !TableExists(connection, "component_config"))
+    if (!TableExists(connection, tx, "component") || !TableExists(connection, tx, "component_config"))
       throw new ManifestException("Keycloak database has no component tables; the realm schema is not supported");
     var summary = new RealmSummary { Realm = expectedRealm };
     long Count(string sql)
     {
-      using var cmd = new NpgsqlCommand(sql, connection);
+      using var cmd = Command(connection, tx, sql);
       cmd.Parameters.AddWithValue("rid", realmId);
       return Convert.ToInt64(cmd.ExecuteScalar() ?? 0L);
     }
@@ -661,10 +1096,10 @@ public static class SiteBackupTask
     foreach (var (provider, required) in RequiredRealmKeySettings)
     {
       var componentIds = new List<string>();
-      using (var components = new NpgsqlCommand("""
+      using (var components = Command(connection, tx, """
         SELECT id FROM component
         WHERE parent_id = @rid AND realm_id = @rid AND provider_id = @provider;
-        """, connection))
+        """))
       {
         components.Parameters.AddWithValue("rid", realmId);
         components.Parameters.AddWithValue("provider", provider);
@@ -675,11 +1110,11 @@ public static class SiteBackupTask
       {
         summary.RealmKeys++;
         long present;
-        using (var config = new NpgsqlCommand("""
+        using (var config = Command(connection, tx, """
           SELECT count(DISTINCT name) FROM component_config
           WHERE component_id = @id AND name = ANY(@names)
             AND value IS NOT NULL AND value <> '';
-          """, connection))
+          """))
         {
           config.Parameters.AddWithValue("id", componentId);
           config.Parameters.AddWithValue("names", required);
@@ -721,14 +1156,14 @@ public static class SiteBackupTask
     return false;
   }
 
-  private static bool TableExists(NpgsqlConnection connection, string table)
+  private static bool TableExists(NpgsqlConnection connection, NpgsqlTransaction? tx, string table)
   {
-    using var cmd = new NpgsqlCommand("""
+    using var cmd = Command(connection, tx, """
       SELECT EXISTS (
         SELECT 1 FROM information_schema.tables
         WHERE table_schema = 'public' AND lower(table_name) = lower(@name)
       );
-      """, connection);
+      """);
     cmd.Parameters.AddWithValue("name", table);
     return (bool)(cmd.ExecuteScalar() ?? false);
   }
@@ -738,59 +1173,129 @@ public static class SiteBackupTask
     IReadOnlyDictionary<string, string> refs, SecretStore store, string host, int port,
     List<DatabaseTarget> databases)
   {
+    _ = root;
+    _ = manifest;
+    _ = refs;
+    _ = store;
     var result = new VerificationSummary();
     var cfg = databases.SingleOrDefault(d => d.Key == "cfg")
       ?? throw new ManifestException("Site has no cfg database");
     using (var conn = new NpgsqlConnection(cfg.ConnectionString(host, port).ConnectionString))
     {
       conn.Open();
-      using var cmd = new NpgsqlCommand("SELECT site_id::text FROM deployment WHERE id = 1;", conn);
-      var siteId = cmd.ExecuteScalar() as string ?? "";
-      result.SiteId = siteId;
-      result.Cfg.SiteId = siteId;
-      long Count(string table) => ScalarLong(conn, $"SELECT count(*) FROM {table};");
-      result.Cfg.Devices = Count("device");
-      result.Cfg.Cameras = Count("camera_setup");
-      result.Cfg.Nodes = Count("media_server_node");
-      result.Cfg.ActiveNodes = ScalarLong(conn, "SELECT count(*) FROM media_server_node WHERE active;");
-      result.Cfg.MediaMtxServers = Count("media_mtx_server");
+      FillCfgSummary(conn, null, result);
     }
     var map = databases.SingleOrDefault(d => d.Key == "map");
     if (map is not null)
     {
       using var conn = new NpgsqlConnection(map.ConnectionString(host, port).ConnectionString);
       conn.Open();
-      result.Map.Objects = ScalarLong(conn, "SELECT count(*) FROM objects;");
-      result.Map.Rights = ScalarLong(conn, "SELECT count(*) FROM rights;");
-      result.Map.Spaces = ScalarLong(conn, "SELECT count(*) FROM spaces;");
-      result.Map.DeviceNodes = ScalarLong(conn, "SELECT count(*) FROM device_node;");
-      result.Map.ObjectsDigest = ScalarString(conn, """
-        SELECT coalesce(md5(string_agg(id::text || ':' || coalesce(parent_id::text, '') || ':' || name, '|' ORDER BY id)), '') FROM objects;
-        """);
-      result.Map.RightsDigest = ScalarString(conn, """
-        SELECT coalesce(md5(string_agg(object_id::text || ':' || subject || ':' || action, '|' ORDER BY object_id, subject, action)), '') FROM rights;
-        """);
+      FillMapSummary(conn, null, result);
     }
     var keycloak = databases.SingleOrDefault(d => d.Key == "keycloak");
     if (keycloak is not null)
     {
       using var conn = new NpgsqlConnection(keycloak.ConnectionString(host, port).ConnectionString);
       conn.Open();
-      result.Realm = ReadRealmSummary(conn, resources.Keycloak?.GetValueOrDefault("realm") ?? "");
+      result.Realm = ReadRealmSummary(conn, null, resources.Keycloak?.GetValueOrDefault("realm") ?? "");
     }
     return result;
   }
 
-  private static long ScalarLong(NpgsqlConnection conn, string sql)
+  private static void FillCfgSummary(
+    NpgsqlConnection conn, NpgsqlTransaction? tx, VerificationSummary result)
   {
-    using var cmd = new NpgsqlCommand(sql, conn);
+    var siteId = ScalarString(conn, tx, "SELECT site_id::text FROM deployment WHERE id = 1;");
+    result.SiteId = siteId;
+    result.Cfg.SiteId = siteId;
+    long Count(string table) => ScalarLong(conn, tx, $"SELECT count(*) FROM {table};");
+    result.Cfg.Devices = Count("device");
+    result.Cfg.Cameras = Count("camera_setup");
+    result.Cfg.Nodes = Count("media_server_node");
+    result.Cfg.ActiveNodes = ScalarLong(conn, tx, "SELECT count(*) FROM media_server_node WHERE active;");
+    result.Cfg.MediaMtxServers = Count("media_mtx_server");
+  }
+
+  private static void FillMapSummary(
+    NpgsqlConnection conn, NpgsqlTransaction? tx, VerificationSummary result)
+  {
+    result.Map.Objects = ScalarLong(conn, tx, "SELECT count(*) FROM objects;");
+    result.Map.Rights = ScalarLong(conn, tx, "SELECT count(*) FROM rights;");
+    result.Map.Spaces = ScalarLong(conn, tx, "SELECT count(*) FROM spaces;");
+    result.Map.DeviceNodes = ScalarLong(conn, tx, "SELECT count(*) FROM device_node;");
+    result.Map.ObjectsDigest = ScalarString(conn, tx, """
+      SELECT coalesce(md5(string_agg(id::text || ':' || coalesce(parent_id::text, '') || ':' || name, '|' ORDER BY id)), '') FROM objects;
+      """);
+    result.Map.RightsDigest = ScalarString(conn, tx, """
+      SELECT coalesce(md5(string_agg(object_id::text || ':' || subject || ':' || action, '|' ORDER BY object_id, subject, action)), '') FROM rights;
+      """);
+  }
+
+  private static NpgsqlCommand Command(NpgsqlConnection conn, NpgsqlTransaction? tx, string sql)
+  {
+    var command = new NpgsqlCommand(sql, conn);
+    if (tx is not null) command.Transaction = tx;
+    return command;
+  }
+
+  private static void ExecuteNonQuery(NpgsqlConnection conn, NpgsqlTransaction tx, string sql)
+  {
+    using var command = Command(conn, tx, sql);
+    command.ExecuteNonQuery();
+  }
+
+  private static long ScalarLong(NpgsqlConnection conn, NpgsqlTransaction? tx, string sql)
+  {
+    using var cmd = Command(conn, tx, sql);
     return Convert.ToInt64(cmd.ExecuteScalar() ?? 0L);
   }
 
-  private static string ScalarString(NpgsqlConnection conn, string sql)
+  private static string ScalarString(NpgsqlConnection conn, NpgsqlTransaction? tx, string sql)
   {
-    using var cmd = new NpgsqlCommand(sql, conn);
+    using var cmd = Command(conn, tx, sql);
     return cmd.ExecuteScalar() as string ?? "";
+  }
+
+  private static void CleanupStaleOwnTemps(string targetDir)
+  {
+    var cutoff = DateTime.UtcNow - StaleTempAge;
+    try
+    {
+      foreach (var dir in Directory.EnumerateDirectories(targetDir, ".tavms-backup-work-*"))
+      {
+        try
+        {
+          if (Directory.GetLastWriteTimeUtc(dir) < cutoff) Directory.Delete(dir, recursive: true);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+      }
+      foreach (var file in Directory.EnumerateFiles(targetDir, "site-*.tvmb.*.tmp"))
+      {
+        try
+        {
+          if (File.GetLastWriteTimeUtc(file) < cutoff) File.Delete(file);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+      }
+    }
+    catch (IOException) { }
+    catch (UnauthorizedAccessException) { }
+  }
+
+  private static void TryDeleteFile(string path)
+  {
+    try { if (File.Exists(path)) File.Delete(path); }
+    catch (IOException) { }
+    catch (UnauthorizedAccessException) { }
+  }
+
+  private static void TryDeleteDirectory(string path)
+  {
+    try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); }
+    catch (IOException) { }
+    catch (UnauthorizedAccessException) { }
   }
 
   private static void WriteJournal(
