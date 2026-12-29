@@ -58,21 +58,32 @@ ta_vms-setup-x64.exe /quiet /norestart Slot=ta1 InstallationId=pc-1
  msiexec /i ta_vms-x64.msi /qn TAVMSSLOT=ta1 TAVMSINSTALLATIONID=pc-1 [TAVMSROOT=<root>] [TAVMSREGISTRYDIR=<dir>]
 ```
 
-Every slot gets its own staged version directory under `<root>\instances\<slot>\app\<version>`, its
-own SCM service `TaVmsHost-<slot>`, control pipe, firewall group, per-slot registry key
-(`HKLM\SOFTWARE\TreeAlarm\VMS\Instances\<slot>`), data/config/secrets and WFP loopback isolation by
-service SID. The installation's PostgreSQL and RabbitMQ are separate services with their own data
-directories, ports, Erlang node name, cookie and distribution/EPMD ports. Updating a slot stages the
-new version and switches only that slot's service (rolling back on failure); repair re-applies the
-named slot without resetting its registry; uninstalling a slot removes only its service, rules,
-registry key and staged code, keeping saved data. `TaVmsHost --root <root> --installation <id>
---slot <slot>` runs a slot; `TaVmsHost isolation apply|remove` manages the WFP filters from an
-elevated console. Removing one slot while others stay installed uses the shipped script
-`Uninstall-TaVms.ps1 -Slot <slot> -InstallationId <id> -Root <root> -RegistryDir <dir>
--RemoveSlotOnly` (or `Stop-TaVms.ps1 -Slot <slot> ...` to stop it); the MSI's own uninstall removes
-its slot only when it is the last slot service and is refused otherwise, so the shared MSI package
-is never dropped while slot services exist. The installation's infrastructure admin secrets are
-ACL-protected: only administrators, SYSTEM and the installed slot services can read them.
+On a first install the installer itself renders the slot's Windows files (`instance.json`,
+`infrastructure.json`) with `ta-install render --apply`; only the applied manifest and the host
+registry need to exist beforehand. Every slot then gets its own staged version directory under
+`<root>\instances\<slot>\app\<version>`, its own SCM service `TaVmsHost-<slot>`, control pipe,
+firewall group, per-slot registry key (`HKLM\SOFTWARE\TreeAlarm\VMS\Instances\<slot>`),
+data/config/secrets and WFP loopback isolation by service SID. The installation's PostgreSQL and
+RabbitMQ are separate services with their own data directories, ports, Erlang node name, cookie
+and distribution/EPMD ports; their binaries are copied once into
+`<root>\installations\<id>\infrastructure\bin`, so updating or removing the shared management tool
+never replaces or stops running infrastructure of another slot. Updating a slot stages the new
+version in a temporary directory and switches only that slot's service after the slot reports
+itself ready (rolling back stage, service and rules on staging, start or readiness failure);
+repair re-applies the named slot without resetting its registry; uninstalling a slot removes only
+its service, rules, registry key and staged code, keeping saved data. `TaVmsHost --root <root>
+--installation <id> --slot <slot>` runs a slot, and `TaVmsHost ready --root <root> --installation
+<id> --slot <slot> [--timeout <seconds>]` verifies the slot's own databases and RabbitMQ vhost and
+waits for its supervisor to finish starting; the installer uses it before committing the slot's
+firewall rules and version registry key. `TaVmsHost isolation apply|remove` manages the WFP filters
+from an elevated console. Every stop, repair, update and uninstall first checks that the
+`(installation id, slot)` pair matches the active manifest, the rendered instance and the host
+`registry.json`; the shared package is refused while any registered slot, slot service,
+installation infrastructure service or legacy host service remains on the host. Removing one slot
+while others stay installed uses the shipped script `Uninstall-TaVms.ps1 -Slot <slot>
+-InstallationId <id> -Root <root> -RegistryDir <dir> -RemoveSlotOnly` (or `Stop-TaVms.ps1 -Slot
+<slot> ...` to stop it). The installation's infrastructure admin secrets are ACL-protected: only
+administrators, SYSTEM and the installed slot services can read them.
 
 ## Several machines: a core and nodes
 
@@ -213,6 +224,7 @@ reverse order. From an elevated console:
 "C:\Program Files\TreeAlarm VMS\host\TaVmsHost.exe" status
 "C:\Program Files\TreeAlarm VMS\host\TaVmsHost.exe" restart vmscfg        (or vmscfg.dapr, mediamtx, ...)
 "C:\Program Files\TreeAlarm VMS\host\TaVmsHost.exe" check-db
+"C:\Program Files\TreeAlarm VMS\host\TaVmsHost.exe" ready --root <root> --installation <id> --slot <slot>
 ```
 
 ## Integration instances

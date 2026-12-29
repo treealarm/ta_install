@@ -20,6 +20,12 @@ internal sealed class Supervisor(StackConfig config, ILogger<Supervisor> log) : 
   private readonly List<SupervisedProcess> _infra = [];
   private readonly List<(SupervisedProcess Sidecar, SupervisedProcess App)> _apps = [];
   private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(2) };
+  private volatile bool _ready;
+
+  // True once the whole ordered startup (infrastructure, infrastructure apps, the rest) has
+  // returned. `TaVmsHost ready` polls this over the slot's control pipe, so the installer checks a
+  // real operation of this slot rather than only the SCM's Running state.
+  public bool Ready => _ready;
 
   // A snapshot: the control pipe reads it while startup is still adding to the lists.
   public IReadOnlyList<SupervisedProcess> All
@@ -44,6 +50,7 @@ internal sealed class Supervisor(StackConfig config, ILogger<Supervisor> log) : 
         await StartInfrastructureAsync(stoppingToken);
         foreach (var app in config.Manifest.Apps)
           await StartAppAsync(app, stoppingToken);
+        _ready = true;
         log.LogInformation("All {Count} processes started", All.Count());
         return;
       }
@@ -70,6 +77,7 @@ internal sealed class Supervisor(StackConfig config, ILogger<Supervisor> log) : 
         foreach (var app in config.Manifest.Apps)
           await StartAppAsync(app, stoppingToken);
       }
+      _ready = true;
       log.LogInformation("All {Count} processes started", All.Count());
     }
     catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

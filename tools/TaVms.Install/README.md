@@ -18,7 +18,24 @@ ta-install import-legacy <home> <data> --installation-id <id> [--role standalone
 ta-install reserve-instance-ports --ports-file <ports.json> --owner <owner> --apps a,b
                            [--udp-ports app:port,...] [--registry <dir>]
 ta-install status [--registry <dir>]
+ta-install slot verify --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--phase manifest|full]
+ta-install slot stop --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--timeout <seconds>]
+ta-install slot uninstall --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--timeout <seconds>]
+ta-install slot package-check [--root <dir> --installation <id> --slot <slot>] [--registry <dir>]
+ta-install slot legacy-check [--registry <dir>]
 ```
+
+The `slot` commands are the identity and lifecycle guard used by the Windows installer scripts.
+`verify --phase manifest` checks the active installation manifest and the host registry before
+`render` has created `instance.json`/`infrastructure.json` (a first install); `--phase full` also
+checks the rendered instance and infrastructure documents, their names/root and the registry
+reservations, refusing a swapped `(installation id, slot)` pair before any service or file action.
+`slot stop` and `slot uninstall` run that full check and then stop/delete only the named slot's
+service and stage directory. `package-check` refuses removing the shared MSI package while any
+registered slot, slot service, installation infrastructure service or legacy host service remains
+on the host; `legacy-check` refuses the legacy machine-wide uninstall while registered slots or
+manifest-slot services exist. Tests substitute the SCM and file-system interfaces of the guard so
+swapped identities are shown to be rejected before the first change.
 
 `apply` holds a per-root apply lock for its whole run and a per-operation lock in the host
 registry; the journal records the canonical absolute root and the operation id. `recover` only

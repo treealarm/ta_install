@@ -14,6 +14,7 @@ internal static partial class Infrastructure
 {
   private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(2);
   private static readonly TimeSpan ReportEvery = TimeSpan.FromSeconds(30);
+  public static readonly TimeSpan SlotInfraReadyTimeout = TimeSpan.FromSeconds(60);
 
   internal sealed record PostgresServer(string Host, int Port, string User, string Password)
   {
@@ -50,34 +51,76 @@ internal static partial class Infrastructure
   }
 
   private static async Task WaitForServersAsync(
-    IEnumerable<PostgresServer> servers, ILogger log, CancellationToken ct)
+    IEnumerable<PostgresServer> servers, ILogger log, CancellationToken ct, TimeSpan? timeout = null)
   {
     foreach (var server in servers.DistinctBy(s => s.Key))
+      await RetryAsync($"PostgreSQL {server.Host}:{server.Port}", log, ct,
+        token => ProbePostgresAsync(server, token), timeout);
+  }
+
+  private static async Task ProbePostgresAsync(PostgresServer server, CancellationToken token)
+  {
+    await using var conn = new NpgsqlConnection(server.ConnectionString("postgres"));
+    await conn.OpenAsync(token);
+    await using var cmd = new NpgsqlCommand("SELECT 1", conn);
+    await cmd.ExecuteScalarAsync(token);
+  }
+
+  private static async Task ProbeDatabaseAsync(PostgresServer server, string database, CancellationToken token)
+  {
+    await using var conn = new NpgsqlConnection(server.ConnectionString(database));
+    await conn.OpenAsync(token);
+    await using var cmd = new NpgsqlCommand("SELECT 1", conn);
+    await cmd.ExecuteScalarAsync(token);
+  }
+
+  // The RabbitMQ connection of a manifest slot uses the installation's user and the slot's own
+  // vhost. The user is provisioned with permissions on that vhost only, so the default "/" would
+  // refuse a fresh broker even when the slot is healthy.
+  internal static ConnectionFactory SlotRabbitMqFactory(StackConfig c)
+  {
+    var slot = c.Slot ?? throw new InvalidOperationException("not a manifest slot");
+    var vhost = slot.Plan.Broker.GetValueOrDefault("vhost");
+    if (string.IsNullOrWhiteSpace(vhost))
+      throw new InvalidOperationException(
+        $"slot {slot.Slot} has no RabbitMQ vhost in its plan; refusing to fall back to '/'");
+    return new ConnectionFactory
     {
-      await RetryAsync($"PostgreSQL {server.Host}:{server.Port}", log, ct, async () =>
-      {
-        await using var conn = new NpgsqlConnection(server.ConnectionString("postgres"));
-        await conn.OpenAsync(ct);
-        await using var cmd = new NpgsqlCommand("SELECT 1", conn);
-        await cmd.ExecuteScalarAsync(ct);
-      });
-    }
+      HostName = "127.0.0.1",
+      Port = c.PlanRabbitMqPort,
+      UserName = slot.RabbitMqUser,
+      Password = slot.RabbitMqPassword,
+      VirtualHost = vhost,
+    };
   }
 
   // Waits for the installation's PostgreSQL and RabbitMQ and verifies each of this slot's
   // databases answers to its own least-privilege owner role (provisioned by the installer). A
   // manifest slot never uses the administrative account to create or inspect databases here.
+  // The whole wait is bounded: a slot whose broker has the wrong vhost or whose database is
+  // missing must fail with a diagnostic instead of hanging the service in a restart loop.
   public static async Task WaitForSlotInfrastructureAsync(
-    StackConfig c, ILogger log, CancellationToken ct)
+    StackConfig c, ILogger log, CancellationToken ct, TimeSpan? timeout = null)
   {
     var slot = c.Slot ?? throw new InvalidOperationException("not a manifest slot");
     var plan = slot.Plan;
+    var limit = timeout ?? SlotInfraReadyTimeout;
+    var elapsed = System.Diagnostics.Stopwatch.StartNew();
+    TimeSpan Remaining(string step)
+    {
+      var remaining = limit - elapsed.Elapsed;
+      if (remaining <= TimeSpan.Zero)
+        throw new InvalidOperationException(
+          $"slot {slot.Slot} infrastructure did not become ready within {limit.TotalSeconds:0}s " +
+          $"(while waiting for {step})");
+      return remaining;
+    }
     var adminPassword = File.Exists(slot.PostgresAdminSecretPath)
       ? File.ReadAllText(slot.PostgresAdminSecretPath).Trim()
       : throw new InvalidOperationException(
         $"{slot.PostgresAdminSecretPath} is missing: run the installation materialize step first");
     var admin = new PostgresServer("127.0.0.1", c.PlanPostgresPort, ComposeMaterializer.PostgresAdminUser, adminPassword);
-    await WaitForServersAsync([admin], log, ct);
+    await WaitForServersAsync([admin], log, ct, Remaining("PostgreSQL"));
 
     foreach (var (dbKey, dbName) in plan.Databases)
     {
@@ -87,26 +130,17 @@ internal static partial class Infrastructure
       var password = File.ReadAllText(slot.Absolute(relative)).Trim();
       var role = plan.DatabaseRoles[dbKey];
       var server = new PostgresServer("127.0.0.1", c.PlanPostgresPort, role, password);
-      await RetryAsync($"database {dbName} as {role}", log, ct, async () =>
-      {
-        await using var conn = new NpgsqlConnection(server.ConnectionString(dbName));
-        await conn.OpenAsync(ct);
-        await using var cmd = new NpgsqlCommand("SELECT 1", conn);
-        await cmd.ExecuteScalarAsync(ct);
-      });
+      await RetryAsync($"database {dbName} as {role}", log, ct,
+        token => ProbeDatabaseAsync(server, dbName, token), Remaining($"database {dbName}"));
     }
 
-    var factory = new ConnectionFactory
+    var factory = SlotRabbitMqFactory(c);
+    var rabbit = $"RabbitMQ user {slot.RabbitMqUser} on vhost {factory.VirtualHost} at " +
+      $"127.0.0.1:{factory.Port}";
+    await RetryAsync(rabbit, log, ct, async token =>
     {
-      HostName = "127.0.0.1",
-      Port = c.PlanRabbitMqPort,
-      UserName = slot.RabbitMqUser,
-      Password = slot.RabbitMqPassword,
-    };
-    await RetryAsync($"RabbitMQ {slot.RabbitMqUser}", log, ct, async () =>
-    {
-      await using var conn = await factory.CreateConnectionAsync(ct);
-    });
+      await using var conn = await factory.CreateConnectionAsync(token);
+    }, Remaining(rabbit));
   }
 
   public static async Task WaitForRabbitMqAsync(StackConfig c, ILogger log, CancellationToken ct)
@@ -120,9 +154,9 @@ internal static partial class Infrastructure
     };
     // A login, not a port probe: a wrong password is the failure daprd would otherwise only log
     // once and then carry on with a bus that never delivers.
-    await RetryAsync("RabbitMQ", log, ct, async () =>
+    await RetryAsync("RabbitMQ", log, ct, async token =>
     {
-      await using var conn = await factory.CreateConnectionAsync(ct);
+      await using var conn = await factory.CreateConnectionAsync(token);
     });
   }
 
@@ -332,15 +366,22 @@ internal static partial class Infrastructure
     return missing;
   }
 
-  private static async Task RetryAsync(string what, ILogger log, CancellationToken ct, Func<Task> attempt)
+  internal static async Task RetryAsync(
+    string what, ILogger log, CancellationToken ct, Func<CancellationToken, Task> attempt, TimeSpan? timeout = null)
   {
     var started = DateTime.UtcNow;
     var lastReport = started;
+    string? lastError = null;
+    using var timeoutSource = timeout is { } limit ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
+    if (timeoutSource is not null) timeoutSource.CancelAfter(timeout!.Value);
+    var token = timeoutSource?.Token ?? ct;
+    InvalidOperationException TimedOut() => new(
+      $"{what} did not become ready within {timeout!.Value.TotalSeconds:0}s: {lastError ?? "cancelled"}");
     while (true)
     {
       try
       {
-        await attempt();
+        await attempt(token);
         log.LogInformation("{What} is ready", what);
         return;
       }
@@ -349,6 +390,10 @@ internal static partial class Infrastructure
         // Keep cancellation observable as OperationCanceledException: a connect that fails in the
         // same instant the token fires must not surface as a transport error.
         ct.ThrowIfCancellationRequested();
+        if (ex is not OperationCanceledException || lastError is null)
+          lastError = ex.Message;
+        if (timeout is not null && token.IsCancellationRequested)
+          throw TimedOut();
         if (DateTime.UtcNow - lastReport >= ReportEvery || lastReport == started)
         {
           log.LogWarning("Waiting for {What} ({Elapsed:0}s so far): {Error}",
@@ -356,7 +401,14 @@ internal static partial class Infrastructure
           lastReport = DateTime.UtcNow;
         }
       }
-      await Task.Delay(RetryDelay, ct);
+      try
+      {
+        await Task.Delay(RetryDelay, token);
+      }
+      catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeout is not null)
+      {
+        throw TimedOut();
+      }
     }
   }
 }

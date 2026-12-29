@@ -61,31 +61,62 @@ function Grant-ServiceAccess([string] $path, [string] $serviceName, [switch] $On
   if ($LASTEXITCODE -ne 0) { throw "icacls $path failed: $LASTEXITCODE" }
 }
 
+function Grant-ServiceReadAccess([string] $path, [string] $serviceName) {
+  if (-not (Test-Path $path)) { return }
+  $sid = Get-ServiceSidOrNull $serviceName
+  if (-not $sid) { throw "cannot resolve the service SID of $serviceName" }
+  & icacls.exe $path /grant "*${sid}:(OI)(CI)RX" /T /Q | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls $path for $serviceName failed: $LASTEXITCODE" }
+}
+
 function Get-JsonFile([string] $path) {
   if (-not (Test-Path $path)) { throw "$path is missing: apply the manifest and render the Windows files first" }
   return (Get-Content $path -Raw | ConvertFrom-Json)
 }
 
-function Get-SlotContext([string] $slot, [string] $installationId, [string] $root, [string] $registryDir) {
+# The paths of one slot only: no rendered file is read here, so a first install can resolve the
+# active manifest before ta-install render has created instance.json and infrastructure.json.
+function Get-SlotPaths([string] $slot, [string] $installationId, [string] $root, [string] $registryDir) {
   if (-not $slot) { throw "-Slot is required" }
   if (-not $installationId) { throw "-InstallationId is required with -Slot" }
   if (-not $root) { $root = Join-Path $env:ProgramData 'TreeAlarm\Instances' }
   $root = [IO.Path]::GetFullPath($root)
   if (-not $registryDir) { $registryDir = Join-Path $env:ProgramData 'TreeAlarm\Registry' }
   $registryDir = [IO.Path]::GetFullPath($registryDir)
-  $manifest = Join-Path $root ("installations\$installationId\manifest.json")
-  $instanceJson = Join-Path $root ("instances\$slot\windows\instance.json")
-  $infraJson = Join-Path $root ("installations\$installationId\infrastructure\windows\infrastructure.json")
   return @{
     Slot = $slot
     InstallationId = $installationId
     Root = $root
     RegistryDir = $registryDir
-    Manifest = $manifest
-    InstanceJson = $instanceJson
-    InfraJson = $infraJson
-    Instance = (Get-JsonFile $instanceJson)
-    Infra = (Get-JsonFile $infraJson)
+    Manifest = (Join-Path $root ("installations\$installationId\manifest.json"))
+    InstanceJson = (Join-Path $root ("instances\$slot\windows\instance.json"))
+    InfraJson = (Join-Path $root ("installations\$installationId\infrastructure\windows\infrastructure.json"))
+  }
+}
+
+# Verifies through the shared C# guard that (installation id, slot) belong to one active manifest,
+# the rendered instance/infrastructure files and the host registry. Called before any service stop,
+# install, repair, update or uninstall; `manifest` phase runs before render created the JSON files.
+function Assert-SlotIdentity([hashtable] $paths, [string] $installDir, [string] $phase = 'full') {
+  Invoke-TaInstall $installDir @(
+    'slot', 'verify', '--root', $paths.Root, '--installation', $paths.InstallationId,
+    '--slot', $paths.Slot, '--registry', $paths.RegistryDir, '--phase', $phase)
+}
+
+function Get-SlotContext([string] $installDir, [string] $slot, [string] $installationId, [string] $root,
+  [string] $registryDir) {
+  $paths = Get-SlotPaths $slot $installationId $root $registryDir
+  Assert-SlotIdentity $paths $installDir 'full'
+  return @{
+    Slot = $paths.Slot
+    InstallationId = $paths.InstallationId
+    Root = $paths.Root
+    RegistryDir = $paths.RegistryDir
+    Manifest = $paths.Manifest
+    InstanceJson = $paths.InstanceJson
+    InfraJson = $paths.InfraJson
+    Instance = (Get-JsonFile $paths.InstanceJson)
+    Infra = (Get-JsonFile $paths.InfraJson)
   }
 }
 
@@ -162,24 +193,44 @@ function Install-SlotFirewall([hashtable] $ctx, [string] $stage, [string] $group
   }
 }
 
-function Initialize-InstallationInfra([hashtable] $ctx, [string] $installDir) {
+function Initialize-InstallationInfra([hashtable] $ctx, [string] $installSource) {
   $infra = $ctx.Infra
   $infraRoot = $infra.root
   foreach ($key in 'postgres', 'rabbitmq', 'logs', 'config') {
     $dir = if ($infra.paths.$key) { $infra.paths.$key } else { Join-Path $infraRoot $key }
     New-Item -ItemType Directory -Force $dir | Out-Null
   }
+  # The installation's PostgreSQL and RabbitMQ services run from their own copy of the binaries
+  # under the installation root, not from the machine-wide MSI directory. Updating or removing the
+  # management tool then never replaces or stops the shared infrastructure of running slots.
+  $infraBin = Join-Path $infraRoot 'bin'
+  $infraReady = Join-Path $infraBin '.ready'
+  if (-not (Test-Path $infraReady)) {
+    New-Item -ItemType Directory -Force $infraBin | Out-Null
+    foreach ($component in 'pgsql', 'erlang', 'rabbitmq') {
+      $from = Join-Path $installSource $component
+      if (-not (Test-Path $from)) { throw "infrastructure component '$component' is missing at $from" }
+      $to = Join-Path $infraBin $component
+      & robocopy.exe $from $to '/MIR' '/NFL' '/NDL' '/NJH' '/NJS' '/NP'
+      if ($LASTEXITCODE -ge 8) {
+        throw "copying $component for installation $($ctx.InstallationId) failed with robocopy exit $LASTEXITCODE"
+      }
+    }
+    Set-Content -Path $infraReady -Value 'ok'
+  }
+  $pgBin = Join-Path $infraBin 'pgsql\bin'
+  $rabbitSbin = Join-Path $infraBin 'rabbitmq\sbin'
+  $erlHome = Join-Path $infraBin 'erlang'
   $pgService = $infra.names.postgresService
   $pgData = $infra.paths.postgres
   $pgPort = $infra.ports.postgres
   $pgPassword = (Get-Content $infra.secrets.postgresAdminPassword -Raw).Trim()
 
   if (-not (Test-Path (Join-Path $pgData 'PG_VERSION'))) {
-    $bin = Join-Path $installDir 'pgsql\bin'
     $pwfile = [IO.Path]::GetTempFileName()
     try {
       [IO.File]::WriteAllText($pwfile, $pgPassword)
-      & (Join-Path $bin 'initdb.exe') -D $pgData -U postgres "--pwfile=$pwfile" -E UTF8 --locale=C -A scram-sha-256
+      & (Join-Path $pgBin 'initdb.exe') -D $pgData -U postgres "--pwfile=$pwfile" -E UTF8 --locale=C -A scram-sha-256
       if ($LASTEXITCODE -ne 0) { throw "initdb for installation $($ctx.InstallationId) failed with $LASTEXITCODE" }
     } finally {
       Remove-Item $pwfile -Force -ErrorAction SilentlyContinue
@@ -198,26 +249,27 @@ function Initialize-InstallationInfra([hashtable] $ctx, [string] $installDir) {
   if (-not (Get-Service $pgService -ErrorAction SilentlyContinue)) {
     # Register non-interactively under NetworkService, then give the service its own virtual
     # account and service SID (pg_ctl register would prompt for a password for NT SERVICE).
-    & (Join-Path $installDir 'pgsql\bin\pg_ctl.exe') register -N $pgService -U "NT AUTHORITY\NetworkService" -D $pgData -S auto -w
+    & (Join-Path $pgBin 'pg_ctl.exe') register -N $pgService -U "NT AUTHORITY\NetworkService" -D $pgData -S auto -w
     if ($LASTEXITCODE -ne 0) { throw "pg_ctl register $pgService failed with $LASTEXITCODE" }
     Set-ServiceSidAndAccount $pgService
     & sc.exe description $pgService ("PostgreSQL for TreeAlarm VMS installation " + $ctx.InstallationId) | Out-Null
   }
   Grant-ServiceAccess $pgData $pgService -OnlyService
+  Grant-ServiceReadAccess $infraBin $pgService
   Grant-InfraReadAccess $infra.paths.config $pgService
   if ((Get-Service $pgService).Status -ne 'Running') { Start-Service $pgService }
   $deadline = (Get-Date).AddSeconds(120)
   while ((Get-Date) -lt $deadline) {
-    & (Join-Path $installDir 'pgsql\bin\pg_isready.exe') -h 127.0.0.1 -p $pgPort -q
+    & (Join-Path $pgBin 'pg_isready.exe') -h 127.0.0.1 -p $pgPort -q
     if ($LASTEXITCODE -eq 0) { break }
     Start-Sleep -Seconds 2
   }
-  & (Join-Path $installDir 'pgsql\bin\pg_isready.exe') -h 127.0.0.1 -p $pgPort -q
+  & (Join-Path $pgBin 'pg_isready.exe') -h 127.0.0.1 -p $pgPort -q
   if ($LASTEXITCODE -ne 0) { throw "PostgreSQL $pgService is not ready on 127.0.0.1:$pgPort" }
 
   $rmqService = $infra.names.rabbitmqService
   $rmqBase = $infra.paths.rabbitmq
-  $env:ERLANG_HOME = Join-Path $installDir 'erlang'
+  $env:ERLANG_HOME = $erlHome
   $env:RABBITMQ_BASE = $rmqBase
   $env:RABBITMQ_SERVICENAME = $rmqService
   $env:ERL_EPMD_PORT = [string]$infra.ports.epmd
@@ -234,7 +286,7 @@ function Initialize-InstallationInfra([hashtable] $ctx, [string] $installDir) {
   $cookiePath = $infra.secrets.rabbitmqCookie
   $cookie = (Get-Content $cookiePath -Raw).Trim()
   if (-not (Get-Service $rmqService -ErrorAction SilentlyContinue)) {
-    & (Join-Path $installDir 'rabbitmq\sbin\rabbitmq-service.bat') install
+    & (Join-Path $rabbitSbin 'rabbitmq-service.bat') install
     if ($LASTEXITCODE -ne 0) { throw "rabbitmq-service.bat install failed with $LASTEXITCODE" }
     & sc.exe config $rmqService start= auto | Out-Null
     Set-ServiceSidAndAccount $rmqService
@@ -242,9 +294,10 @@ function Initialize-InstallationInfra([hashtable] $ctx, [string] $installDir) {
   }
   Grant-ServiceAccess $rmqBase $rmqService -OnlyService
   Grant-ServiceAccess $infra.paths.logs $rmqService
+  Grant-ServiceReadAccess $infraBin $rmqService
   Grant-InfraReadAccess $infra.paths.config $rmqService
   if ((Get-Service $rmqService).Status -ne 'Running') { Start-Service $rmqService }
-  $ctl = Join-Path $installDir 'rabbitmq\sbin\rabbitmqctl.bat'
+  $ctl = Join-Path $rabbitSbin 'rabbitmqctl.bat'
   $deadline = (Get-Date).AddSeconds(180)
   while ($true) {
     & $ctl --erlang-cookie $cookie await_startup --timeout 10 2>$null
@@ -276,34 +329,56 @@ function Install-TaVmsSlot([string] $installDir, [string] $slot, [string] $insta
     if (-not $version) { $version = '0.0.0' }
   }
   $installDir = [IO.Path]::GetFullPath($installDir)
-  $ctx = Get-SlotContext $slot $installationId $root $registryDir
+  # First install: only the applied manifest and the host registry exist yet. Resolve the pair and
+  # paths, verify the active manifest, render instance.json/infrastructure.json, and only then
+  # read the full context.
+  $paths = Get-SlotPaths $slot $installationId $root $registryDir
+  Assert-SlotIdentity $paths $installDir 'manifest'
   Invoke-TaInstall $installDir @(
-    'render', $ctx.Manifest, '--platform', 'windows', '--root', $ctx.Root, '--out', $ctx.Root,
+    'render', $paths.Manifest, '--platform', 'windows', '--root', $paths.Root, '--out', $paths.Root,
     '--apply', '--base-env', (Join-Path $installDir 'config\ta_vms.env'),
-    '--assets', (Join-Path $installDir 'assets'), '--registry', $ctx.RegistryDir)
-  $ctx = Get-SlotContext $slot $installationId $root $registryDir
+    '--assets', (Join-Path $installDir 'assets'), '--registry', $paths.RegistryDir)
+  $ctx = Get-SlotContext $installDir $slot $installationId $root $registryDir
   $instance = $ctx.Instance
   $svc = $instance.names.windowsService
   $slotRoot = $instance.paths.root
-  $stage = Join-Path $slotRoot ("app\$version")
+  $appRoot = Join-Path $slotRoot 'app'
+  $stage = Join-Path $appRoot $version
+  $stagingId = [guid]::NewGuid().ToString('N')
+  $stagingDir = Join-Path $appRoot ('.staging-' + $stagingId)
+  $backupDir = Join-Path $appRoot ('.backup-' + $stagingId)
   $logDir = Join-Path $slotRoot 'install-logs'
   New-Item -ItemType Directory -Force $logDir | Out-Null
   Start-Transcript -Path (Join-Path $logDir ('install-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))) | Out-Null
   $serviceExisted = $null -ne (Get-Service $svc -ErrorAction SilentlyContinue)
   $oldBinPath = Get-SlotServiceBinPath $svc
   $newServiceCreated = $false
+  $serviceStopped = $false
+  $backupMoved = $false
+  $stageInstalled = $false
+  $exe = $null
+  $previousVersion = $version
   try {
     Write-Host "Installing TreeAlarm VMS slot $slot (installation $installationId, version $version)"
-    # Stop this slot only, before staging: a repair over the same version replaces files the
-    # service holds open; other slots and the shared infrastructure are untouched.
+    New-Item -ItemType Directory -Force $appRoot | Out-Null
+    New-Item -ItemType Directory -Force $stagingDir | Out-Null
+    # Stage into a sibling directory first. Paths are passed as separate arguments to robocopy,
+    # so spaces in Program Files or the root stay one argument; robocopy exits 0..7 on success.
+    & robocopy.exe $installDir $stagingDir '/MIR' '/XD' 'redist' '/NFL' '/NDL' '/NJH' '/NJS' '/NP'
+    if ($LASTEXITCODE -ge 8) {
+      throw "copying the stage to $stage failed with robocopy exit $LASTEXITCODE"
+    }
+
+    # Stop only this slot after staging succeeded: a failed copy leaves a running previous version
+    # untouched, and no other slot or the installation's infrastructure is stopped.
     if ($serviceExisted -and (Get-Service $svc).Status -ne 'Stopped') {
       Stop-Service $svc -Force
       (Get-Service $svc).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(90))
+      $serviceStopped = $true
     }
-    New-Item -ItemType Directory -Force $stage | Out-Null
-    $copy = Start-Process -FilePath 'robocopy.exe' -ArgumentList @(
-      $installDir, $stage, '/MIR', '/XD', 'redist', '/NFL', '/NDL', '/NJH', '/NJS', '/NP') -Wait -PassThru
-    if ($copy.ExitCode -ge 8) { throw "copying the stage to $stage failed with robocopy exit $($copy.ExitCode)" }
+    if (Test-Path $stage) { Move-Item $stage $backupDir; $backupMoved = $true }
+    Move-Item $stagingDir $stage
+    $stageInstalled = $true
 
     $exe = Join-Path $stage 'host\TaVmsHost.exe'
     $binPath = '"' + $exe + '" --root "' + $ctx.Root + '" --installation "' + $installationId + '" --slot "' + $slot + '"'
@@ -327,7 +402,7 @@ function Install-TaVmsSlot([string] $installDir, [string] $slot, [string] $insta
       Grant-ServiceAccess $keycloakData $svc
     }
 
-    Initialize-InstallationInfra $ctx $installDir
+    Initialize-InstallationInfra $ctx $stage
     Protect-InfraSecrets $ctx $svc
 
     # Provision this slot's roles, databases and vhost with the generated admin credentials.
@@ -360,23 +435,22 @@ function Install-TaVmsSlot([string] $installDir, [string] $slot, [string] $insta
     }
 
     $regKey = 'HKLM:\' + $instance.names.registryKey
-    $previousVersion = (Get-ItemProperty -Path $regKey -Name Version -ErrorAction SilentlyContinue).Version
-    if (-not $previousVersion) { $previousVersion = $version }
+    $storedVersion = (Get-ItemProperty -Path $regKey -Name Version -ErrorAction SilentlyContinue).Version
+    if ($storedVersion) { $previousVersion = $storedVersion }
 
     Start-Service $svc
-    Start-Sleep -Seconds 3
-    if ((Get-Service $svc).Status -ne 'Running') {
-      if ($serviceExisted -and $oldBinPath) {
-        Write-Host "Slot $slot did not stay running on version $version; rolling back to $previousVersion"
-        Stop-Service $svc -Force -ErrorAction SilentlyContinue
-        Set-SlotServiceBinPath $svc $oldBinPath
-        Start-Service $svc
-        throw "slot $slot failed to start on version $version; rolled back"
-      }
-      throw "slot $slot did not stay running on version $version"
+    # Readiness is an operation in this slot (its own databases and RabbitMQ vhost, then the
+    # supervisor reporting that its ordered startup finished), not just the SCM's Running state.
+    & $exe ready --root $ctx.Root --installation $installationId --slot $slot `
+      --registry $ctx.RegistryDir --timeout 120
+    if ($LASTEXITCODE -ne 0) {
+      throw "slot $slot is not ready on version $version (TaVmsHost ready exited with $LASTEXITCODE)"
     }
-    # Firewall rules and the per-slot registry key switch only after the new version is running,
-    # so a failed start leaves the previous version's rules and metadata untouched.
+    if ((Get-Service $svc).Status -ne 'Running') {
+      throw "slot $slot service $svc is not running after its ready check"
+    }
+    # Firewall rules and the per-slot registry key switch only after the new version is ready, so
+    # a failed start leaves the previous version's rules and metadata untouched.
     Install-SlotFirewall $ctx $stage $instance.names.firewallGroup
     New-Item -Path $regKey -Force | Out-Null
     Set-ItemProperty -Path $regKey -Name InstallFolder -Value $stage
@@ -384,6 +458,9 @@ function Install-TaVmsSlot([string] $installDir, [string] $slot, [string] $insta
     Set-ItemProperty -Path $regKey -Name InstallationId -Value $installationId
     Set-ItemProperty -Path $regKey -Name Root -Value $ctx.Root
     Set-ItemProperty -Path $regKey -Name ServiceName -Value $svc
+    if ($backupMoved -and (Test-Path $backupDir)) {
+      Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     Write-Host "Slot $slot installed: service $svc, version $version, data $($instance.paths.root)"
     Write-Host "Done."
     Set-Content -Path (Join-Path $logDir 'last-result.txt') -Value 'installed'
@@ -392,9 +469,17 @@ function Install-TaVmsSlot([string] $installDir, [string] $slot, [string] $insta
   } catch {
     Write-Host "SLOT INSTALL FAILED: $_"
     Write-Host $_.ScriptStackTrace
-    if ($serviceExisted -and $oldBinPath) {
+    if ($stagingDir -and (Test-Path $stagingDir)) {
+      Remove-Item -Path $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($serviceExisted -and $oldBinPath -and ($serviceStopped -or $backupMoved -or $stageInstalled)) {
       try {
+        Write-Host "Slot $slot failed on version $version; rolling back to $previousVersion"
         Stop-Service $svc -Force -ErrorAction SilentlyContinue
+        if ($stageInstalled -and (Test-Path $stage)) {
+          Remove-Item -Path $stage -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if ($backupMoved -and (Test-Path $backupDir)) { Move-Item $backupDir $stage -ErrorAction SilentlyContinue }
         Set-SlotServiceBinPath $svc $oldBinPath
         Start-Service $svc -ErrorAction SilentlyContinue
       } catch { Write-Host "Could not restart the previous slot version: $_" }
@@ -405,51 +490,45 @@ function Install-TaVmsSlot([string] $installDir, [string] $slot, [string] $insta
       Stop-Service $svc -Force -ErrorAction SilentlyContinue
       sc.exe delete $svc | Out-Null
       Get-NetFirewallRule -Group $instance.names.firewallGroup -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+      if ($stageInstalled -and (Test-Path $stage)) {
+        Remove-Item -Path $stage -Recurse -Force -ErrorAction SilentlyContinue
+      }
+      if ($backupMoved -and (Test-Path $backupDir)) { Move-Item $backupDir $stage -ErrorAction SilentlyContinue }
     }
     try { Stop-Transcript | Out-Null } catch { }
     exit 1
   }
 }
 
-function Stop-TaVmsSlot([string] $slot, [string] $installationId, [string] $root, [string] $registryDir) {
-  $ctx = Get-SlotContext $slot $installationId $root $registryDir
-  $svc = $ctx.Instance.names.windowsService
-  $service = Get-Service $svc -ErrorAction SilentlyContinue
-  if ($service -and $service.Status -ne 'Stopped') {
-    Write-Host "stopping $svc"
-    Stop-Service $svc -Force
-    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(90))
-  }
-  $appPrefix = (Join-Path $ctx.Instance.paths.root 'app').TrimEnd('\') + '\'
-  Get-Process | Where-Object {
-    $path = $_.Path
-    $path -and $path.StartsWith($appPrefix, [StringComparison]::OrdinalIgnoreCase)
-  } | ForEach-Object {
-    Write-Host "ending $($_.Name) ($($_.Id))"
-    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-  }
+function Stop-TaVmsSlot([string] $installDir, [string] $slot, [string] $installationId, [string] $root,
+  [string] $registryDir) {
+  $paths = Get-SlotPaths $slot $installationId $root $registryDir
+  Invoke-TaInstall $installDir @(
+    'slot', 'stop', '--root', $paths.Root, '--installation', $installationId,
+    '--slot', $slot, '--registry', $paths.RegistryDir)
 }
 
 function Uninstall-TaVmsSlot([string] $installDir, [string] $slot, [string] $installationId, [string] $root,
   [string] $registryDir) {
   $installDir = [IO.Path]::GetFullPath($installDir)
-  $ctx = Get-SlotContext $slot $installationId $root $registryDir
+  $ctx = Get-SlotContext $installDir $slot $installationId $root $registryDir
   $instance = $ctx.Instance
-  $svc = $instance.names.windowsService
   $logDir = Join-Path $instance.paths.root 'install-logs'
   New-Item -ItemType Directory -Force $logDir | Out-Null
   Start-Transcript -Path (Join-Path $logDir ('uninstall-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))) | Out-Null
   try {
-    Stop-TaVmsSlot $slot $installationId $root $registryDir
+    Stop-TaVmsSlot $installDir $slot $installationId $root $registryDir
     if (Test-Path (Join-Path $installDir 'host\TaVmsHost.exe')) {
       & (Join-Path $installDir 'host\TaVmsHost.exe') isolation remove --root $ctx.Root `
         --installation $installationId --slot $slot --registry $ctx.RegistryDir | Out-Null
     }
-    if (Get-Service $svc -ErrorAction SilentlyContinue) { sc.exe delete $svc | Out-Null }
+    # Verified stop + service delete + stage removal via the shared CLI; only this slot's service
+    # and its own app directory are touched.
+    Invoke-TaInstall $installDir @(
+      'slot', 'uninstall', '--root', $ctx.Root, '--installation', $installationId,
+      '--slot', $slot, '--registry', $ctx.RegistryDir)
     Get-NetFirewallRule -Group $instance.names.firewallGroup -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     Remove-Item -Path ('HKLM:\' + $instance.names.registryKey) -Recurse -Force -ErrorAction SilentlyContinue
-    $app = Join-Path $instance.paths.root 'app'
-    if (Test-Path $app) { Remove-Item $app -Recurse -Force -ErrorAction SilentlyContinue }
 
     # Infrastructure is shared by the slots of this installation: remove it only when no other slot
     # service of this installation remains. Saved data is kept either way.
@@ -478,10 +557,11 @@ function Uninstall-TaVmsSlot([string] $installDir, [string] $slot, [string] $ins
   }
 }
 
-function Assert-NoSlotsForLegacyUninstall {
-  $slots = @(Get-Service -Name 'TaVmsHost-ta*' -ErrorAction SilentlyContinue)
-  if ($slots.Count -gt 0) {
-    throw ("Manifest slots are still installed (" + (($slots | ForEach-Object { $_.Name }) -join ', ') +
-      "): uninstall each slot before removing the shared package")
-  }
+# The shared MSI package must stay while any manifest slot (registered on this host or still a
+# service) or its infrastructure service exists.
+function Assert-NoSlotsForLegacyUninstall([string] $installDir, [string] $registryDir) {
+  $cli = Get-TaInstallCli $installDir
+  if (-not $registryDir) { $registryDir = Join-Path $env:ProgramData 'TreeAlarm\Registry' }
+  $out = & $cli slot legacy-check --registry ([IO.Path]::GetFullPath($registryDir)) 2>&1
+  if ($LASTEXITCODE -ne 0) { throw ($out -join "`n") }
 }

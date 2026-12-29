@@ -28,9 +28,11 @@
 // The installation lives in the directory above this executable (<home>\host\TaVmsHost.exe); its
 // data in --data, %ProgramData%\TreeAlarm\VMS unless told otherwise.
 
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Serilog;
 using Serilog.Events;
 using Serilog.Extensions.Logging;
@@ -42,6 +44,7 @@ string? root = null;
 string? installation = null;
 string? slot = null;
 string? registryDir = null;
+string? readyTimeout = null;
 var positional = new List<string>();
 for (var i = 0; i < args.Length; i++)
 {
@@ -61,6 +64,9 @@ for (var i = 0; i < args.Length; i++)
       break;
     case "--registry" when i + 1 < args.Length:
       registryDir = Path.GetFullPath(args[++i]);
+      break;
+    case "--timeout" when i + 1 < args.Length:
+      readyTimeout = args[++i];
       break;
     default:
       positional.Add(args[i]);
@@ -95,6 +101,8 @@ switch (positional)
   }
   case ["check-db"]:
     return await CheckDatabasesAsync(home, LoadConfig());
+  case ["ready"]:
+    return await ReadyAsync(LoadConfig(), readyTimeout);
   case ["env", var key]:
     return PrintEnv(LoadConfig(), key);
   case ["isolation", "apply"]:
@@ -146,7 +154,7 @@ switch (positional)
     Native.SendCtrlC(int.Parse(pid, System.Globalization.CultureInfo.InvariantCulture));
     return 0;
   default:
-    Console.Error.WriteLine("usage: TaVmsHost [run] | status | restart <name> | check-db | env <KEY> | isolation apply|remove | core <address> | join (<package> | --core <core[:port]> --name <node>) <address> [--no-mediamtx] | ensure | instances apply [--no-restart] [--definitions-file <file>] | fingerprint   [--data <dir>] [--root <dir> --installation <id> --slot <slot> [--registry <dir>]]");
+    Console.Error.WriteLine("usage: TaVmsHost [run] | status | restart <name> | check-db | ready [--timeout <seconds>] | env <KEY> | isolation apply|remove | core <address> | join (<package> | --core <core[:port]> --name <node>) <address> [--no-mediamtx] | ensure | instances apply [--no-restart] [--definitions-file <file>] | fingerprint   [--data <dir>] [--root <dir> --installation <id> --slot <slot> [--registry <dir>]]");
     return 2;
 }
 
@@ -276,6 +284,54 @@ static async Task<int> CheckDatabasesAsync(string home, StackConfig config)
   finally
   {
     await Log.CloseAndFlushAsync();
+  }
+}
+
+// `TaVmsHost ready`: proves this slot is actually usable before the installer switches its
+// firewall/registry metadata. First a real operation in the slot (its own databases and its own
+// RabbitMQ vhost), which names a wrong vhost or missing database, then the supervisor's control
+// pipe reports that the whole ordered startup finished (not merely that SCM says Running).
+static async Task<int> ReadyAsync(StackConfig config, string? timeoutValue)
+{
+  try
+  {
+    if (config.Slot is null)
+      throw new InvalidOperationException("'ready' requires a manifest slot (--root --installation --slot)");
+    var seconds = 120;
+    if (!string.IsNullOrWhiteSpace(timeoutValue) &&
+        (!int.TryParse(timeoutValue, NumberStyles.None, CultureInfo.InvariantCulture, out seconds) || seconds <= 0))
+      throw new ArgumentException($"--timeout '{timeoutValue}' is not a positive number of seconds");
+    var timeout = TimeSpan.FromSeconds(seconds);
+    Log.Logger = new LoggerConfiguration()
+      .WriteTo.Console(outputTemplate: "{Message:lj}{NewLine}{Exception}")
+      .CreateLogger();
+    try
+    {
+      var log = new SerilogLoggerFactory(Log.Logger).CreateLogger("ready");
+      var deadline = DateTime.UtcNow + timeout;
+      await Infrastructure.WaitForSlotInfrastructureAsync(config, log, CancellationToken.None, timeout);
+      while (DateTime.UtcNow < deadline)
+      {
+        var code = ControlPipe.TryQuery(config.PipeName, "ready", out var answer);
+        if (code == 0 && answer.Trim().Equals("ready", StringComparison.OrdinalIgnoreCase))
+        {
+          log.LogInformation("Slot {Slot} is ready", config.Slot!.Slot);
+          return 0;
+        }
+        await Task.Delay(500);
+      }
+      throw new InvalidOperationException(
+        $"slot {config.Slot!.Slot} supervisor did not report ready within {timeout.TotalSeconds:0}s");
+    }
+    finally
+    {
+      await Log.CloseAndFlushAsync();
+    }
+  }
+  catch (Exception ex)
+  {
+    Console.Error.WriteLine(ex.Message);
+    return 1;
   }
 }
 

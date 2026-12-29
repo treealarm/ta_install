@@ -84,6 +84,82 @@ check "Build-Stage publishes ta-install, TaVmsSlots and assets" bash -c \
 check "stop script does not shadow its typed Root parameter" bash -c \
   "! grep -qE '^\s*\$root\s*=' windows/scripts/Stop-TaVms.ps1 && grep -q 'installRoot' windows/scripts/Stop-TaVms.ps1"
 
+# A8: first install resolves the active manifest and paths before render, and reads the full
+# context only after render created instance.json/infrastructure.json.
+check "slot install resolves manifest before render and reads full context after" bash -c \
+  "python3 - <<'PY'
+s=open('$SLOTS').read()
+body=s[s.index('function Install-TaVmsSlot'):s.index('function Stop-TaVmsSlot')]
+assert 'Get-SlotPaths' in body
+assert \"Assert-SlotIdentity \$paths \$installDir 'manifest'\" in body
+assert body.index(\"Assert-SlotIdentity \$paths \$installDir 'manifest'\") < body.index(\"'render'\") < body.index('\$ctx = Get-SlotContext')
+assert body.index('\$ctx = Get-SlotContext') > body.index(\"--assets\")
+PY"
+check "slot context verifies the full pair before reading rendered files" bash -c \
+  "python3 - <<'PY'
+s=open('$SLOTS').read()
+body=s[s.index('function Get-SlotContext'):s.index('function Set-SlotServiceBinPath')]
+assert \"Assert-SlotIdentity \$paths \$installDir 'full'\" in body
+assert body.index('Assert-SlotIdentity') < body.index('Get-JsonFile')
+PY"
+check "robocopy receives paths as separate arguments and its exit code is checked" bash -c \
+  "! grep -q 'Start-Process -FilePath .robocopy.exe' '$SLOTS' && grep -qF '& robocopy.exe \$installDir \$stagingDir' '$SLOTS' && grep -qF '\$LASTEXITCODE -ge 8' '$SLOTS'"
+check "staging into a temporary directory rolls back the previous stage and service" bash -c \
+  "grep -qF '.staging-' '$SLOTS' && grep -qF '.backup-' '$SLOTS' && grep -qF 'Move-Item \$stage \$backupDir' '$SLOTS' && grep -qF 'rolling back to' '$SLOTS' && grep -qF 'Remove-Item -Path \$stagingDir' '$SLOTS'"
+check "first install documentation keeps the apply-then-installer flow" bash -c \
+  "grep -q 'ta-install.exe apply manifest.json' windows/README.md && grep -q 'renders the slot' windows/README.md && grep -q 'ready --root' windows/README.md"
+
+# A9: the installer waits for a real slot readiness operation before switching version metadata.
+check "slot install waits for TaVmsHost ready before firewall and registry switch" bash -c \
+  "python3 - <<'PY'
+s=open('$SLOTS').read()
+body=s[s.index('function Install-TaVmsSlot'):s.index('function Stop-TaVmsSlot')]
+assert '\$exe ready --root' in body
+start=body.index('Start-Service \$svc')
+ready=body.index('& \$exe ready --root')
+firewall=body.index('Install-SlotFirewall \$ctx \$stage')
+registry=body.index('New-Item -Path \$regKey')
+assert start < ready < firewall < registry, (start, ready, firewall, registry)
+assert 'Start-Sleep -Seconds 3' not in body
+PY"
+check "TaVmsHost implements the ready command over the control pipe and bounded infra wait" bash -c \
+  "grep -q 'case \\[\"ready\"\\]' windows/TaVmsHost/Program.cs && grep -q 'SlotRabbitMqFactory' windows/TaVmsHost/Infrastructure.cs && grep -q 'SlotInfraReadyTimeout' windows/TaVmsHost/Infrastructure.cs && grep -q 'supervisor.Ready' windows/TaVmsHost/ControlPipe.cs"
+
+# A10: identity is verified before any stop/update/uninstall; package removal is host-wide.
+check "slot and legacy uninstall use the host registry and service guard" bash -c \
+  "grep -q 'slot package-check' windows/scripts/Uninstall-TaVms.ps1 && grep -q 'slot legacy-check' '$SLOTS' && ! grep -q \"Join-Path \\\\\$RegistryDir 'manifest.json'\" windows/scripts/Uninstall-TaVms.ps1"
+check "slot install verifies the full pair before stopping or modifying the service" bash -c \
+  "python3 - <<'PY'
+s=open('$SLOTS').read()
+body=s[s.index('function Install-TaVmsSlot'):s.index('function Stop-TaVmsSlot')]
+assert body.index('\$ctx = Get-SlotContext') < body.index('Stop-Service \$svc') < body.index('Set-SlotServiceBinPath \$svc \$binPath')
+PY"
+check "slot stop and uninstall verify and delegate mutation to the shared guard" bash -c \
+  "python3 - <<'PY'
+s=open('$SLOTS').read()
+stop=s[s.index('function Stop-TaVmsSlot'):s.index('function Uninstall-TaVmsSlot')]
+assert \"'slot', 'stop'\" in stop
+uninstall=s[s.index('function Uninstall-TaVmsSlot'):s.index('function Assert-NoSlotsForLegacyUninstall')]
+assert 'Get-SlotContext \$installDir' in uninstall
+assert uninstall.index('Get-SlotContext \$installDir') < uninstall.index('Stop-TaVmsSlot')
+assert \"'slot', 'uninstall'\" in uninstall
+PY"
+check "infrastructure services run from installation-owned binaries, not the shared MSI directory" bash -c \
+  "python3 - <<'PY'
+s=open('$SLOTS').read()
+body=s[s.index('function Initialize-InstallationInfra'):s.index('function Install-TaVmsSlot')]
+assert 'Join-Path \$infraRoot ' in body and \"'bin'\" in body
+assert 'Join-Path \$infraBin' in body and 'ERLANG_HOME = \$erlHome' in body
+assert 'robocopy.exe \$from \$to' in body
+assert '\$installDir' not in body
+install=s[s.index('function Install-TaVmsSlot'):s.index('function Stop-TaVmsSlot')]
+assert 'Initialize-InstallationInfra \$ctx \$stage' in install
+PY"
+check "legacy stop protects manifest slot service process trees" bash -c \
+  "grep -q 'Get-ManifestSlotProcessIds' windows/scripts/Stop-TaVms.ps1 && grep -qF \"TaVmsHost-*\" windows/scripts/Stop-TaVms.ps1 && grep -qF \"TaVms.Postgres-*\" windows/scripts/Stop-TaVms.ps1 && grep -qF 'protected.Contains' windows/scripts/Stop-TaVms.ps1"
+check "legacy MSI upgrade stop is skipped in slot mode" bash -c \
+  "grep -qF '<Custom Action=\"TaVmsStop\" Before=\"RemoveFiles\" Condition=\"REMOVE~=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE AND NOT TAVMSSLOT\" />' '$PKG'"
+
 # Renderer CLI on a manifest: per-slot names/pipes/dirs and the installation's Erlang settings.
 dotnet build tools/TaVms.Install/TaVms.Install.csproj -c Release --nologo >/dev/null
 CLI=(dotnet "$ROOT/tools/TaVms.Install/bin/Release/net10.0/ta-install.dll")
@@ -149,4 +225,71 @@ if leaks:
     sys.exit(1)
 PY
 then ok "rendered Windows files contain no secret values"; else fail "rendered Windows files contain no secret values"; fi
+
+# A8/A9/A10: the shared slot guard on a real rendered root.
+SLOT_ROOT="$WORK/slotcli-root"
+SLOT_REG="$WORK/slotcli-registry"
+"${CLI[@]}" apply "$WORK/pc-1.json" --registry "$SLOT_REG" --root "$SLOT_ROOT" --host host \
+  --no-check-host-ports --base-env .env >/dev/null
+if "${CLI[@]}" slot verify --root "$SLOT_ROOT" --installation pc-1 --slot ta1 --registry "$SLOT_REG" --phase manifest >/dev/null; then
+  ok "manifest-phase slot verify succeeds before render"
+else
+  fail "manifest-phase slot verify succeeds before render"
+fi
+if "${CLI[@]}" slot verify --root "$SLOT_ROOT" --installation pc-1 --slot ta1 --registry "$SLOT_REG" --phase full >/dev/null 2>&1; then
+  fail "full slot verify refuses files not rendered yet"
+else
+  ok "full slot verify refuses files not rendered yet"
+fi
+"${CLI[@]}" render "$WORK/pc-1.json" --registry "$SLOT_REG" --root "$SLOT_ROOT" \
+  --platform windows --apply --base-env .env --assets init_files >/dev/null
+if "${CLI[@]}" slot verify --root "$SLOT_ROOT" --installation pc-1 --slot ta1 --registry "$SLOT_REG" --phase full >/dev/null; then
+  ok "full slot verify succeeds after render"
+else
+  fail "full slot verify succeeds after render"
+fi
+if "${CLI[@]}" slot verify --root "$SLOT_ROOT" --installation pc-2 --slot ta1 --registry "$SLOT_REG" >/dev/null 2>&1; then
+  fail "slot verify rejects a swapped installation id"
+else
+  ok "slot verify rejects a swapped installation id"
+fi
+if "${CLI[@]}" slot verify --root "$SLOT_ROOT" --installation pc-1 --slot ta3 --registry "$SLOT_REG" >/dev/null 2>&1; then
+  fail "slot verify rejects a slot of another installation"
+else
+  ok "slot verify rejects a slot of another installation"
+fi
+if "${CLI[@]}" slot stop --root "$SLOT_ROOT" --installation pc-2 --slot ta1 --registry "$SLOT_REG" >/dev/null 2>&1; then
+  fail "slot stop rejects a swapped pair before touching the service"
+else
+  ok "slot stop rejects a swapped pair before touching the service"
+fi
+if "${CLI[@]}" slot package-check --root "$SLOT_ROOT" --registry "$SLOT_REG" --installation pc-1 --slot ta1 >/dev/null 2>&1; then
+  fail "package-check refuses while a sibling slot is registered"
+else
+  ok "package-check refuses while a sibling slot is registered"
+fi
+if "${CLI[@]}" slot legacy-check --registry "$SLOT_REG" >/dev/null 2>&1; then
+  fail "legacy-check refuses while slots are registered"
+else
+  ok "legacy-check refuses while slots are registered"
+fi
+cat > "$WORK/pc-site.json" <<'EOF'
+{ "formatVersion": 1, "installationId": "pc-site", "profile": "site" }
+EOF
+SITE_ROOT="$WORK/slotcli-site-root"
+SITE_REG="$WORK/slotcli-site-registry"
+"${CLI[@]}" apply "$WORK/pc-site.json" --registry "$SITE_REG" --root "$SITE_ROOT" --host host \
+  --no-check-host-ports --base-env .env >/dev/null
+"${CLI[@]}" render "$WORK/pc-site.json" --registry "$SITE_REG" --root "$SITE_ROOT" \
+  --platform windows --apply --base-env .env --assets init_files >/dev/null
+if "${CLI[@]}" slot package-check --root "$SITE_ROOT" --registry "$SITE_REG" --installation pc-site --slot ta1 >/dev/null; then
+  ok "package-check allows removing the last registered slot"
+else
+  fail "package-check allows removing the last registered slot"
+fi
+if "${CLI[@]}" slot package-check --registry "$SITE_REG" >/dev/null 2>&1; then
+  fail "package-check refuses the shared package while a slot is registered"
+else
+  ok "package-check refuses the shared package while a slot is registered"
+fi
 echo "all checks passed"
