@@ -707,6 +707,12 @@ public static class SiteBackupTask
 
   private static bool IsTemporaryPath(string fullPath)
   {
+    var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    var temp = Path.GetFullPath(Path.GetTempPath())
+      .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    if (string.Equals(fullPath, temp, comparison) ||
+        fullPath.StartsWith(temp + Path.DirectorySeparatorChar, comparison))
+      return true;
     if (OperatingSystem.IsWindows()) return false;
     foreach (var root in UnixTemporaryRoots)
     {
