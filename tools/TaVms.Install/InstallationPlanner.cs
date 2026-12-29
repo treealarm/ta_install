@@ -201,6 +201,7 @@ public static class InstallationPlanner
     public string Role { get; set; } = "";
     public string? LocalName { get; set; }
     public bool? MediaMtx { get; set; }
+    public List<string>? Tasks { get; set; }
     public bool Legacy { get; set; }
     public bool IsStored { get; set; }
     public ManifestInstance Source { get; set; } = new();
@@ -253,6 +254,7 @@ public static class InstallationPlanner
         Role = instance.Role,
         LocalName = instance.LocalName,
         MediaMtx = instance.MediaMtx,
+        Tasks = instance.Tasks,
         Legacy = instance.Legacy == true,
         IsStored = !string.IsNullOrEmpty(instance.Slot) || instance.Resources is not null,
         Source = instance,
@@ -407,7 +409,10 @@ public static class InstallationPlanner
       Value = slot,
     }, $"{key} slot");
 
-    var services = ServiceCatalog.ServicesFor(role, localName);
+    var tasks = draft.Tasks is { Count: > 0 }
+      ? new HashSet<string>(draft.Tasks, StringComparer.Ordinal)
+      : null;
+    var services = ServiceCatalog.ServicesFor(role, localName, tasks: tasks);
     var suffix = ServiceCatalog.NodeSuffix(localName);
     string? serverId = null;
     string? roiId = null;
@@ -416,13 +421,13 @@ public static class InstallationPlanner
     if (role == "node")
     {
       serverId = "vms" + suffix;
-      roiId = "roitrc" + suffix;
+      roiId = services.Any(s => s.Key == "roitrc") ? "roitrc" + suffix : null;
       var fsId = "vmsfs" + suffix;
       var onvifId = "vmsonvif" + suffix;
       var loggerId = "vmslogger" + suffix;
       var analyticsId = "vmsanalytics" + suffix;
       pair = [serverId, fsId, onvifId, loggerId, analyticsId];
-      mediaPair = $"{serverId}:{fsId}:{onvifId}:{loggerId}:{roiId}:{analyticsId}";
+      mediaPair = $"{serverId}:{fsId}:{onvifId}:{loggerId}:{roiId ?? ""}:{analyticsId}";
     }
     if (role == "node" && draft.MediaMtx is null)
       throw new ManifestException(
@@ -463,6 +468,8 @@ public static class InstallationPlanner
       requiredOffsets.Add((ResourcePlanner.DaprInternalOffset + i, false));
       requiredOffsets.Add((ResourcePlanner.MetricsOffset + i, false));
     }
+    if (services.Any(s => s.Key == "analytics-worker"))
+      requiredOffsets.Add((ResourcePlanner.AnalyticsWorkerRtspOffset, false));
     if (role == "site") requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset, false)); // keycloak
     // Reserved for both site and node contours: the loopback mTLS listener and the published
     // L4 forwarder in the contour netns. They stay unused while the link fixture is not rendered.
@@ -496,6 +503,8 @@ public static class InstallationPlanner
       ports[$"{s.Key}.dapr-internal"] = blockBase + ResourcePlanner.DaprInternalOffset + i;
       ports[$"{s.Key}.metrics"] = blockBase + ResourcePlanner.MetricsOffset + i;
     }
+    if (services.Any(s => s.Key == "analytics-worker"))
+      ports["analytics-worker.rtsp"] = blockBase + ResourcePlanner.AnalyticsWorkerRtspOffset;
     if (role == "site") ports["keycloak.http"] = blockBase + ResourcePlanner.InstanceInfraOffset;
     ports["vmssingleton.link"] = blockBase + ResourcePlanner.LinkOffset;
     ports["vmssingleton.link-forward"] = blockBase + ResourcePlanner.LinkForwardOffset;
@@ -647,6 +656,7 @@ public static class InstallationPlanner
       Role = role,
       LocalName = localName,
       MediaMtx = mediaMtx,
+      Tasks = draft.Tasks is { Count: > 0 } ? [.. draft.Tasks] : null,
       Slot = slot,
       ServerId = serverId,
       RoiId = roiId,
@@ -962,12 +972,49 @@ public static class InstallationPlanner
         Kind = ReservationKinds.KeycloakClient, Value = client,
       }, $"{key} keycloak client");
 
-    var services = ServiceCatalog.ServicesFor(draft.Role, localName, includeLegacy: true);
+    var enabledTasks = source.Tasks is { Count: > 0 }
+      ? new HashSet<string>(source.Tasks, StringComparer.Ordinal)
+      : null;
+    var catalog = ServiceCatalog.ForRole(draft.Role, includeLegacy: true);
     var appIds = CopySorted(resources.AppIds);
     if (appIds.Count == 0)
-      foreach (var s in services) appIds[s.Key] = s.AppId;
-    var planServices = services
-      .Where(s => appIds.ContainsKey(s.Key))
+    {
+      var defaults = ServiceCatalog.ForRole(draft.Role,
+        includeLegacy: source.Legacy == true, tasks: enabledTasks);
+      foreach (var s in defaults) appIds[s.Key] = ServiceCatalog.ResolveAppId(s, localName);
+    }
+    List<ServiceDefinition> storedServices;
+    if (source.Legacy == true)
+    {
+      storedServices = catalog.Where(s => appIds.ContainsKey(s.Key)).ToList();
+    }
+    else
+    {
+      storedServices = catalog
+        .Where(s => !s.LegacyOnly && (s.Task is null || enabledTasks?.Contains(s.Task) == true))
+        .ToList();
+      foreach (var service in storedServices)
+      {
+        if (!appIds.ContainsKey(service.Key))
+          throw new ManifestException(
+            $"instance '{key}' enables task '{service.Task ?? service.Key}' but has no stored app id for '{service.Key}'");
+      }
+      var expectedKeys = storedServices.Select(s => s.Key).ToHashSet(StringComparer.Ordinal);
+      foreach (var service in catalog.Where(s => s.Task is not null))
+      {
+        if (appIds.ContainsKey(service.Key) && !expectedKeys.Contains(service.Key))
+          throw new ManifestException(
+            $"instance '{key}' has a stored app id for '{service.Key}' without task '{service.Task}'");
+      }
+      if (storedServices.Any(s => s.Key == "analytics-worker") &&
+          !ports.ContainsKey("analytics-worker.rtsp"))
+        throw new ManifestException(
+          $"instance '{key}' enables the analytics worker but has no stored 'analytics-worker.rtsp' port");
+      if (storedServices.Any(s => s.Key == "roitrc") != (source.RoiId is not null))
+        throw new ManifestException(
+          $"instance '{key}' has a stored roiId that does not match its roi task");
+    }
+    var planServices = storedServices
       .Select(s => new PlannedService
       {
         Key = s.Key,
@@ -1024,6 +1071,7 @@ public static class InstallationPlanner
       Role = draft.Role,
       LocalName = localName,
       MediaMtx = mediaMtx,
+      Tasks = source.Tasks is { Count: > 0 } ? [.. source.Tasks] : null,
       Slot = slot,
       ServerId = serverId,
       RoiId = roiId,

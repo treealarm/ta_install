@@ -4,6 +4,11 @@ namespace TaVms.Install;
 /// registry lock, so a saved manifest can never pass a weaker check than a supplied one.</summary>
 public static class ManifestValidation
 {
+  public const string TaskAnalytics = "analytics";
+  public const string TaskRoi = "roi";
+
+  public static IReadOnlyList<string> AllTasks { get; } = [TaskAnalytics, TaskRoi];
+
   public static bool IsStored(ManifestInstance instance) =>
     !string.IsNullOrEmpty(instance.Slot) || instance.Resources is not null;
 
@@ -53,6 +58,7 @@ public static class ManifestValidation
             throw new ManifestException(
               $"local name '{instance.LocalName}' occurs twice in role '{instance.Role}'");
         }
+        ValidateTasks(instance);
       }
       if (manifest.Profile is { Length: > 0 } &&
           instances.Any(instance => !IsStored(instance)))
@@ -61,6 +67,26 @@ public static class ManifestValidation
     else if (manifest.Profile is not { Length: > 0 })
     {
       throw new ManifestException("the manifest names neither a profile nor instances");
+    }
+  }
+
+  private static void ValidateTasks(ManifestInstance instance)
+  {
+    if (instance.Tasks is not { Count: > 0 }) return;
+    if (instance.Role != "node")
+      throw new ManifestException(
+        $"instance '{instance.Role}/{instance.LocalName}' cannot declare tasks: only a node runs them");
+    var seen = new HashSet<string>(StringComparer.Ordinal);
+    foreach (var task in instance.Tasks)
+    {
+      if (string.IsNullOrWhiteSpace(task) ||
+          !AllTasks.Contains(task, StringComparer.Ordinal))
+        throw new ManifestException(
+          $"instance '{instance.Role}/{instance.LocalName}' has unknown task '{task}': expected " +
+          string.Join(", ", AllTasks));
+      if (!seen.Add(task))
+        throw new ManifestException(
+          $"instance '{instance.Role}/{instance.LocalName}' names task '{task}' twice");
     }
   }
 

@@ -14,6 +14,8 @@ export TAVMS_REGISTRY_DIR="$WORK/registry"
 CLI=(dotnet "$ROOT/tools/TaVms.Install/bin/Release/net10.0/ta-install.dll")
 PROJECTS=(tavms-ta1 tavms-ta2 tavms-ta3 tavms-ta4 tavms-infra-pc-1 tavms-infra-pc-2)
 STAMP=$$
+TA_VMS=${TA_VMS_DIR:-$ROOT/../ta_vms}
+CREATED_IMAGES=()
 
 cleanup() {
   for project in "${PROJECTS[@]:-}"; do
@@ -21,6 +23,9 @@ cleanup() {
       [[ -f $file ]] || continue
       docker compose -p "$project" -f "$file" down --remove-orphans >/dev/null 2>&1 || true
     done
+  done
+  for image in "${CREATED_IMAGES[@]:-}"; do
+    [[ -n $image ]] && docker rmi "$image" >/dev/null 2>&1 || true
   done
   rm -rf "$WORK"
 }
@@ -52,6 +57,22 @@ EOF
 "${CLI[@]}" render "$WORK/pc-2.json" --registry "$TAVMS_REGISTRY_DIR" --root "$WORK/root" --host host \
   --platform compose --apply --base-env .env --assets init_files >/dev/null
 ok "two installations applied and rendered"
+
+# A6: the service env files a render with --base-env produced must survive a later
+# `apply --provision` without --base-env, key for key and value for value.
+env_keys() {
+  (cd "$WORK/root/instances" &&
+    for f in $(find . -path '*/config/*.env' -type f | sort); do
+      echo "== $f"
+      cut -d= -f1 "$f" | sort
+    done)
+}
+env_hashes() {
+  (cd "$WORK/root/instances" &&
+    find . -path '*/config/*.env' -type f -print0 | sort -z | xargs -0 sha256sum)
+}
+env_keys > "$WORK/env-keys-after-render.txt"
+env_hashes > "$WORK/env-hashes-after-render.txt"
 
 M1="$WORK/root/installations/pc-1/manifest.json"
 M2="$WORK/root/installations/pc-2/manifest.json"
@@ -94,6 +115,27 @@ for db in ta_cfg_ta1 ta_map_ta1 ta_analytics_ta1 ta_keycloak_ta1 ta_fs_ta2 ta_st
   [[ $dbs == *"$db"* ]] || fail "database $db was not provisioned onto the rendered PostgreSQL"
 done
 ok "both installations provisioned against their own infrastructure"
+env_keys > "$WORK/env-keys-after-provision.txt"
+env_hashes > "$WORK/env-hashes-after-provision.txt"
+check "apply --provision without --base-env keeps every service env key" \
+  cmp -s "$WORK/env-keys-after-render.txt" "$WORK/env-keys-after-provision.txt"
+check "apply --provision without --base-env keeps every service env value" \
+  cmp -s "$WORK/env-hashes-after-render.txt" "$WORK/env-hashes-after-provision.txt"
+SITE_SLOT=$(jq -r '.instances[]|select(.role=="site")|.slot' "$M1")
+WEB_ENV="$WORK/root/instances/$SITE_SLOT/config/web-vms.env"
+for key in DAPR_LOGGER_APP_ID DAPR_CFG_APP_ID DAPR_MAP_APP_ID DAPR_SINGLETON_APP_ID \
+           DAPR_UTILS_APP_ID DAPR_PTZ_TRACKING_APP_ID KEYCLOAK_URL; do
+  grep -q "^$key=." "$WEB_ENV" || fail "web-vms env lacks non-empty $key after provisioning"
+done
+ok "web-vms keeps its required app ids and Keycloak URL after provisioning"
+for pair in \
+  "vmscfg.env:POSTGRES_CFG_DB" "vmscfg.env:MEDIA_SERVER_PAIRS" \
+  "vmsmap.env:DAPR_CFG_APP_ID" "vmsmap.env:POSTGRES_MAP_DB" "vmsmap.env:DAPR_STATE_STORE_NAME"; do
+  file=${pair%%:*}; key=${pair#*:}
+  grep -q "^$key=." "$WORK/root/instances/$SITE_SLOT/config/$file" \
+    || fail "$file lacks non-empty $key after provisioning"
+done
+ok "vmscfg and vmsmap keep their required database, state and app-id parameters"
 vhosts1=$(curl -fsS -u "tavms-admin-pc-1:$(cat "$WORK/root/installations/pc-1/infrastructure/secrets/rabbitmq-admin.password")" \
   "http://127.0.0.1:$(jq -r '.resources.ports["rabbitmq-management"]' "$M1")/api/vhosts" | jq -r '.[].name')
 [[ $vhosts1 == *tavms-ta1* && $vhosts1 == *tavms-ta2* && $vhosts1 != *tavms-ta3* ]] \
@@ -152,6 +194,75 @@ check "slot ta1 web points at its own Keycloak port inside the contour netns" \
   grep -q "KEYCLOAK_URL=http://127.0.0.1:$K1" "$WORK/root/instances/ta1/config/web-vms.env"
 check "slot ta3 web points at its own Keycloak port inside the contour netns" \
   grep -q "KEYCLOAK_URL=http://127.0.0.1:$K3" "$WORK/root/instances/ta3/config/web-vms.env"
+
+# A6: bring up a real web, VmsCfg and VmsMap with their sidecars from the rendered slot compose
+# (the same env files provisioning left in place). The local test images are built from the
+# sibling ta_vms Release outputs when the product images are not available.
+ensure_image() {
+  local image=$1 name=$2 dll=$3 dir=$4
+  if docker image inspect "$image" >/dev/null 2>&1; then return 0; fi
+  [[ -d $dir ]] || fail "image $image is missing and '$dir' was not built"
+  local ctx="$WORK/image-$name"
+  mkdir -p "$ctx/app"
+  cp -a "$dir/." "$ctx/app/"
+  if [[ $name == web_vms && -d $TA_VMS/dotnet/web/web_srv.client/dist ]]; then
+    mkdir -p "$ctx/app/wwwroot"
+    cp -a "$TA_VMS/dotnet/web/web_srv.client/dist/." "$ctx/app/wwwroot/"
+  fi
+  cat > "$ctx/Dockerfile" <<EOF
+FROM mcr.microsoft.com/dotnet/aspnet:10.0
+WORKDIR /app
+COPY app/ .
+ENTRYPOINT ["dotnet", "$dll"]
+EOF
+  docker build -t "$image" "$ctx" >/dev/null || fail "failed to build local image $image"
+  CREATED_IMAGES+=("$image")
+}
+ensure_image treealarm/vmscfg:latest vmscfg VmsCfg.dll "$TA_VMS/dotnet/core/VmsCfg/bin/Release/net10.0"
+ensure_image treealarm/vmsmap:latest vmsmap VmsMap.dll "$TA_VMS/dotnet/core/VmsMap/bin/Release/net10.0"
+ensure_image treealarm/web_vms:latest web_vms web_srv.Server.dll "$TA_VMS/dotnet/web/web_srv.Server/bin/Release/net10.0"
+SITE_COMPOSE="$WORK/root/instances/$SITE_SLOT/compose.yml"
+docker compose -f "$SITE_COMPOSE" up -d vmscfg vmscfg-dapr vmsmap vmsmap-dapr web-vms web-vms-dapr >/dev/null
+APP_SERVICES=(vmscfg vmscfg-dapr vmsmap vmsmap-dapr web-vms web-vms-dapr)
+for svc in "${APP_SERVICES[@]}"; do
+  ready=0
+  for _ in $(seq 1 40); do
+    cid=$(docker compose -f "$SITE_COMPOSE" ps -q "$svc" 2>/dev/null || true)
+    if [[ -n $cid && $(docker inspect -f '{{.State.Status}}' "$cid" 2>/dev/null || true) == running ]]; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ $ready != 1 ]]; then
+    docker compose -f "$SITE_COMPOSE" logs --tail=40 "$svc" >&2 || true
+    fail "$svc did not start with its rendered environment"
+  fi
+done
+sleep 6
+for svc in "${APP_SERVICES[@]}"; do
+  cid=$(docker compose -f "$SITE_COMPOSE" ps -q "$svc")
+  state=$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' "$cid")
+  if [[ $state != "true 0" ]]; then
+    docker compose -f "$SITE_COMPOSE" logs "$svc" 2>&1 | head -60 >&2 || true
+    fail "$svc did not stay up with its rendered environment ($state)"
+  fi
+  ok "$svc stays up with its rendered environment"
+done
+for svc in vmscfg vmsmap web-vms; do
+  cid=$(docker compose -f "$SITE_COMPOSE" ps -q "$svc")
+  ! docker logs "$cid" 2>&1 | grep -q "Required environment variable" \
+    && ok "$svc logs show no missing required environment variable" \
+    || fail "$svc reported a missing required environment variable: $(docker logs "$cid" 2>&1 | tail -5)"
+done
+WEB_PORT=$(jq -r --arg s "$SITE_SLOT" '.instances[]|select(.slot==$s)|.resources.ports["web-vms.app"]' "$M1")
+health=0
+for _ in $(seq 1 30); do
+  if curl -fsS "http://127.0.0.1:$WEB_PORT/api/health" >/dev/null 2>&1; then health=1; break; fi
+  sleep 1
+done
+check "real web answers its health endpoint with its sidecar and VmsCfg up" test "$health" = 1
+ok "web, VmsCfg, VmsMap and their sidecars run from the rendered slot environment"
 
 # Two isolated MediaMTX instances (node slots ta2 and ta4).
 for slot in ta2 ta4; do

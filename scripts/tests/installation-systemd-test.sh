@@ -71,7 +71,68 @@ cat "$WORK/root/instances/$SITE/systemd/firewall.nft" | grep -q "meta skuid != \
 for slot in "$SITE" "$NODE"; do
   grep -q "useradd --system" "$WORK/root/instances/$slot/systemd/install.sh" \
     && ok "slot $slot install script creates its system user" || fail "install.sh misses useradd"
+  install_sh="$WORK/root/instances/$slot/systemd/install.sh"
+  ! grep -q "chmod 0755 '$WORK/root'" "$install_sh" \
+    && ok "slot $slot install script does not open the installation root" \
+    || fail "slot $slot install script chmods the installation root 0755"
+  grep -q "grant_traverse" "$install_sh" && grep -q "setfacl" "$install_sh" \
+    && ok "slot $slot install script grants execute-only traverse to its user" \
+    || fail "slot $slot install script has no minimal traverse grant"
+  sh -n "$install_sh" || fail "slot $slot install.sh has a shell syntax error"
 done
+
+INFRA_INSTALL="$WORK/root/installations/pc-1/infrastructure/systemd/install.sh"
+PG_UNIT="$WORK/root/installations/pc-1/infrastructure/systemd/tavms-infra-pc-1-postgres.service"
+RMQ_UNIT="$WORK/root/installations/pc-1/infrastructure/systemd/tavms-infra-pc-1-rabbitmq.service"
+RMQ_INIT="$WORK/root/installations/pc-1/infrastructure/systemd/rabbitmq-init.sh"
+PG_INIT="$WORK/root/installations/pc-1/infrastructure/systemd/postgres-init.sh"
+for script in "$INFRA_INSTALL" "$PG_INIT" "$RMQ_INIT"; do
+  sh -n "$script" || fail "$(basename "$script") has a shell syntax error"
+done
+! grep -q "chmod 0755 '$WORK/root'" "$INFRA_INSTALL" \
+  && ok "infrastructure install script does not open the installation root" \
+  || fail "infrastructure install script chmods the installation root 0755"
+grep -q "chmod 0700 '$WORK/root'" "$INFRA_INSTALL" \
+  && grep -q "grant_traverse \"\$PGRUN\"" "$INFRA_INSTALL" \
+  && grep -q "grant_traverse \"\$RMQUSER\"" "$INFRA_INSTALL" \
+  && ok "infrastructure install grants minimal traverse to the postgres and broker users" \
+  || fail "infrastructure install traversal grants are missing"
+grep -q "rabbitmq-admin.env" "$INFRA_INSTALL" && grep -q "chmod 0640" "$INFRA_INSTALL" \
+  && ok "broker admin credentials are handed to the broker user read-only" \
+  || fail "broker admin env permissions are not prepared"
+grep -q "ExecStartPre=/bin/sh /etc/treealarm/postgres-init-pc-1.sh" "$PG_UNIT" \
+  && ok "postgres unit uses the installed init script copy" \
+  || fail "postgres unit does not use /etc/treealarm/postgres-init-pc-1.sh"
+grep -q "ExecStartPre=/bin/sh /etc/treealarm/rabbitmq-init-pc-1.sh" "$RMQ_UNIT" \
+  && ok "rabbitmq unit builds its config with the installed bootstrap copy" \
+  || fail "rabbitmq unit does not use the installed bootstrap script"
+grep -q "rabbitmq-admin.env" "$RMQ_INIT" && grep -q "default_user" "$RMQ_INIT" \
+  && grep -q "default_pass" "$RMQ_INIT" && grep -q "default_permissions" "$RMQ_INIT" \
+  && ok "rabbitmq bootstrap loads the prepared admin credentials into the broker config" \
+  || fail "rabbitmq bootstrap does not load admin credentials"
+! grep -q "default_pass" "$WORK/root/installations/pc-1/infrastructure/config/rabbitmq.conf" \
+  && ok "the rendered rabbitmq.conf stays secret-free" \
+  || fail "rendered rabbitmq.conf contains admin credentials"
+grep -q "RABBITMQ_CONFIG_FILE=$WORK/root/installations/pc-1/infrastructure/rabbitmq/rabbitmq.conf" \
+  "$WORK/root/installations/pc-1/infrastructure/config/systemd-rabbitmq.env" \
+  && ok "broker reads the materialized runtime config" \
+  || fail "broker config path is not the runtime config"
+
+# Execute the rendered broker bootstrap script: it must build the effective config from the
+# rendered one plus the prepared admin env, owner-only, and refuse missing credentials.
+mkdir -p "$WORK/root/installations/pc-1/infrastructure/rabbitmq"
+if sh "$RMQ_INIT" 2>"$WORK/boot.err"; then
+  RT_CONF="$WORK/root/installations/pc-1/infrastructure/rabbitmq/rabbitmq.conf"
+  grep -q '^default_user = ' "$RT_CONF" && grep -q '^default_pass = ' "$RT_CONF" \
+    && grep -q '^default_permissions.configure = \.\*$' "$RT_CONF" \
+    && grep -q '^listeners\.tcp\.1 = 127\.0\.0\.1:' "$RT_CONF" \
+    && ok "broker bootstrap produces the credential-bearing runtime config" \
+    || fail "broker bootstrap config is incomplete: $(cat "$RT_CONF" 2>/dev/null)"
+  [[ $(stat -c '%a' "$RT_CONF") == 600 ]] \
+    && ok "broker runtime config is owner-only" || fail "broker runtime config is not 0600"
+else
+  fail "broker bootstrap script failed: $(cat "$WORK/boot.err")"
+fi
 
 # Syntax of the rendered units: systemd-analyze reports the absent binaries at the render
 # prefix, which is expected; any other diagnostic fails the check.

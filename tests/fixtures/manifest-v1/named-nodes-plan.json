@@ -136,7 +136,7 @@
         "KEYCLOAK_CLIENT_ID": "web-ta1",
         "KEYCLOAK_PORT": "21160",
         "KEYCLOAK_REALM_NAME": "tavms-ta1",
-        "MEDIA_SERVER_PAIRS": "vms-east:vmsfs-east:vmsonvif-east:vmslogger-east:roitrc-east:vmsanalytics-east,vms-west:vmsfs-west:vmsonvif-west:vmslogger-west:roitrc-west:vmsanalytics-west",
+        "MEDIA_SERVER_PAIRS": "vms-east:vmsfs-east:vmsonvif-east:vmslogger-east::vmsanalytics-east,vms-west:vmsfs-west:vmsonvif-west:vmslogger-west::vmsanalytics-west",
         "POSTGRES_ANALYTICS_DB": "ta_analytics_ta1",
         "POSTGRES_ANALYTICS_USER": "tavms_ta1_analytics",
         "POSTGRES_CFG_DB": "ta_cfg_ta1",
@@ -521,7 +521,6 @@
       "contour": "ta2",
       "legacy": false,
       "serverId": "vms-east",
-      "roiId": "roitrc-east",
       "pair": [
         "vms-east",
         "vmsfs-east",
@@ -529,14 +528,9 @@
         "vmslogger-east",
         "vmsanalytics-east"
       ],
-      "mediaServerPair": "vms-east:vmsfs-east:vmsonvif-east:vmslogger-east:roitrc-east:vmsanalytics-east",
+      "mediaServerPair": "vms-east:vmsfs-east:vmsonvif-east:vmslogger-east::vmsanalytics-east",
       "mediaMtx": true,
       "ports": {
-        "analytics-worker.app": 21263,
-        "analytics-worker.dapr-grpc": 21327,
-        "analytics-worker.dapr-http": 21295,
-        "analytics-worker.dapr-internal": 21359,
-        "analytics-worker.metrics": 21391,
         "mediamtx.api": 21420,
         "mediamtx.ice-udp": 21423,
         "mediamtx.rtcp-udp": 21422,
@@ -546,11 +540,6 @@
         "placement.grpc": 21417,
         "placement.healthz": 21424,
         "placement.metrics": 21425,
-        "roitrc.app": 21262,
-        "roitrc.dapr-grpc": 21326,
-        "roitrc.dapr-http": 21294,
-        "roitrc.dapr-internal": 21358,
-        "roitrc.metrics": 21390,
         "vms.app": 21256,
         "vms.dapr-grpc": 21320,
         "vms.dapr-http": 21288,
@@ -581,13 +570,13 @@
         "vmsonvif.dapr-http": 21290,
         "vmsonvif.dapr-internal": 21354,
         "vmsonvif.metrics": 21386,
-        "vmssingleton.app": 21264,
-        "vmssingleton.dapr-grpc": 21328,
-        "vmssingleton.dapr-http": 21296,
-        "vmssingleton.dapr-internal": 21360,
+        "vmssingleton.app": 21262,
+        "vmssingleton.dapr-grpc": 21326,
+        "vmssingleton.dapr-http": 21294,
+        "vmssingleton.dapr-internal": 21358,
         "vmssingleton.link": 21426,
         "vmssingleton.link-forward": 21427,
-        "vmssingleton.metrics": 21392
+        "vmssingleton.metrics": 21390
       },
       "paths": {
         "components": "instances/ta2/dapr/components",
@@ -627,8 +616,6 @@
       },
       "keycloak": {},
       "appIds": {
-        "analytics-worker": "analytics-worker-east",
-        "roitrc": "roitrc-east",
         "vms": "vms-east",
         "vmsanalytics": "vmsanalytics-east",
         "vmsfs": "vmsfs-east",
@@ -639,7 +626,7 @@
       },
       "env": {
         "DAPR_STATE_STORE_NAME": "statestore",
-        "MEDIA_SERVER_PAIRS": "vms-east:vmsfs-east:vmsonvif-east:vmslogger-east:roitrc-east:vmsanalytics-east",
+        "MEDIA_SERVER_PAIRS": "vms-east:vmsfs-east:vmsonvif-east:vmslogger-east::vmsanalytics-east",
         "POSTGRES_ANALYTICS_DB": "ta_analytics_ta2",
         "POSTGRES_ANALYTICS_USER": "tavms_ta2_analytics",
         "POSTGRES_FS_DB": "ta_fs_ta2",
@@ -666,8 +653,6 @@
         "VMS_STORAGE_BASE_PATH": "instances/ta2/media_storage"
       },
       "secretRefs": {
-        "APP_API_TOKEN_ANALYTICS_WORKER": "instances/ta2/secrets/dapr/analytics-worker.app-token",
-        "APP_API_TOKEN_ROITRC": "instances/ta2/secrets/dapr/roitrc.app-token",
         "APP_API_TOKEN_VMS": "instances/ta2/secrets/dapr/vms.app-token",
         "APP_API_TOKEN_VMSANALYTICS": "instances/ta2/secrets/dapr/vmsanalytics.app-token",
         "APP_API_TOKEN_VMSFS": "instances/ta2/secrets/dapr/vmsfs.app-token",
@@ -675,8 +660,6 @@
         "APP_API_TOKEN_VMSONVIF": "instances/ta2/secrets/dapr/vmsonvif.app-token",
         "APP_API_TOKEN_VMSONVIF_ACTORS": "instances/ta2/secrets/dapr/vmsonvif-actors.app-token",
         "APP_API_TOKEN_VMSSINGLETON": "instances/ta2/secrets/dapr/vmssingleton.app-token",
-        "DAPR_API_TOKEN_ANALYTICS_WORKER": "instances/ta2/secrets/dapr/analytics-worker.api-token",
-        "DAPR_API_TOKEN_ROITRC": "instances/ta2/secrets/dapr/roitrc.api-token",
         "DAPR_API_TOKEN_VMS": "instances/ta2/secrets/dapr/vms.api-token",
         "DAPR_API_TOKEN_VMSANALYTICS": "instances/ta2/secrets/dapr/vmsanalytics.api-token",
         "DAPR_API_TOKEN_VMSFS": "instances/ta2/secrets/dapr/vmsfs.api-token",
@@ -747,24 +730,6 @@
           "needsExports": false
         },
         {
-          "key": "roitrc",
-          "appId": "roitrc-east",
-          "protocol": "grpc",
-          "placement": false,
-          "needsData": true,
-          "needsStorage": true,
-          "needsExports": false
-        },
-        {
-          "key": "analytics-worker",
-          "appId": "analytics-worker-east",
-          "protocol": "grpc",
-          "placement": false,
-          "needsData": false,
-          "needsStorage": false,
-          "needsExports": false
-        },
-        {
           "key": "vmssingleton",
           "appId": "vmssingleton",
           "protocol": "grpc",
@@ -775,78 +740,6 @@
         }
       ],
       "mounts": [
-        {
-          "service": "analytics-worker",
-          "source": "instances/ta2/config/analytics-worker.env",
-          "target": "/run/secrets/env",
-          "mode": "ro"
-        },
-        {
-          "service": "analytics-worker",
-          "source": "instances/ta2/logs",
-          "target": "/var/lib/ta-vms/logs",
-          "mode": "rw"
-        },
-        {
-          "service": "analytics-worker.dapr",
-          "source": "instances/ta2/dapr",
-          "target": "/dapr/state",
-          "mode": "rw"
-        },
-        {
-          "service": "analytics-worker.dapr",
-          "source": "instances/ta2/dapr/components",
-          "target": "/dapr/components",
-          "mode": "ro"
-        },
-        {
-          "service": "analytics-worker.dapr",
-          "source": "instances/ta2/secrets/dapr/analytics-worker.api-token",
-          "target": "/run/secrets/dapr-api-token",
-          "mode": "ro"
-        },
-        {
-          "service": "roitrc",
-          "source": "instances/ta2/config/roitrc.env",
-          "target": "/run/secrets/env",
-          "mode": "ro"
-        },
-        {
-          "service": "roitrc",
-          "source": "instances/ta2/data",
-          "target": "/var/lib/ta-vms/data",
-          "mode": "rw"
-        },
-        {
-          "service": "roitrc",
-          "source": "instances/ta2/logs",
-          "target": "/var/lib/ta-vms/logs",
-          "mode": "rw"
-        },
-        {
-          "service": "roitrc",
-          "source": "instances/ta2/media_storage",
-          "target": "/var/lib/ta-vms/media_storage",
-          "mode": "rw"
-        },
-        {
-          "service": "roitrc.dapr",
-          "source": "instances/ta2/dapr",
-          "target": "/dapr/state",
-          "mode": "rw"
-        },
-        {
-          "service": "roitrc.dapr",
-          "source": "instances/ta2/dapr/components",
-          "target": "/dapr/components",
-          "mode": "ro"
-        },
-        {
-          "service": "roitrc.dapr",
-          "source": "instances/ta2/secrets/dapr/roitrc.api-token",
-          "target": "/run/secrets/dapr-api-token",
-          "mode": "ro"
-        },
         {
           "service": "vms",
           "source": "instances/ta2/config/vms.env",
@@ -1140,7 +1033,6 @@
       "contour": "ta3",
       "legacy": false,
       "serverId": "vms-west",
-      "roiId": "roitrc-west",
       "pair": [
         "vms-west",
         "vmsfs-west",
@@ -1148,22 +1040,12 @@
         "vmslogger-west",
         "vmsanalytics-west"
       ],
-      "mediaServerPair": "vms-west:vmsfs-west:vmsonvif-west:vmslogger-west:roitrc-west:vmsanalytics-west",
+      "mediaServerPair": "vms-west:vmsfs-west:vmsonvif-west:vmslogger-west::vmsanalytics-west",
       "mediaMtx": false,
       "ports": {
-        "analytics-worker.app": 21519,
-        "analytics-worker.dapr-grpc": 21583,
-        "analytics-worker.dapr-http": 21551,
-        "analytics-worker.dapr-internal": 21615,
-        "analytics-worker.metrics": 21647,
         "placement.grpc": 21673,
         "placement.healthz": 21680,
         "placement.metrics": 21681,
-        "roitrc.app": 21518,
-        "roitrc.dapr-grpc": 21582,
-        "roitrc.dapr-http": 21550,
-        "roitrc.dapr-internal": 21614,
-        "roitrc.metrics": 21646,
         "vms.app": 21512,
         "vms.dapr-grpc": 21576,
         "vms.dapr-http": 21544,
@@ -1194,13 +1076,13 @@
         "vmsonvif.dapr-http": 21546,
         "vmsonvif.dapr-internal": 21610,
         "vmsonvif.metrics": 21642,
-        "vmssingleton.app": 21520,
-        "vmssingleton.dapr-grpc": 21584,
-        "vmssingleton.dapr-http": 21552,
-        "vmssingleton.dapr-internal": 21616,
+        "vmssingleton.app": 21518,
+        "vmssingleton.dapr-grpc": 21582,
+        "vmssingleton.dapr-http": 21550,
+        "vmssingleton.dapr-internal": 21614,
         "vmssingleton.link": 21682,
         "vmssingleton.link-forward": 21683,
-        "vmssingleton.metrics": 21648
+        "vmssingleton.metrics": 21646
       },
       "paths": {
         "components": "instances/ta3/dapr/components",
@@ -1240,8 +1122,6 @@
       },
       "keycloak": {},
       "appIds": {
-        "analytics-worker": "analytics-worker-west",
-        "roitrc": "roitrc-west",
         "vms": "vms-west",
         "vmsanalytics": "vmsanalytics-west",
         "vmsfs": "vmsfs-west",
@@ -1252,7 +1132,7 @@
       },
       "env": {
         "DAPR_STATE_STORE_NAME": "statestore",
-        "MEDIA_SERVER_PAIRS": "vms-west:vmsfs-west:vmsonvif-west:vmslogger-west:roitrc-west:vmsanalytics-west",
+        "MEDIA_SERVER_PAIRS": "vms-west:vmsfs-west:vmsonvif-west:vmslogger-west::vmsanalytics-west",
         "POSTGRES_ANALYTICS_DB": "ta_analytics_ta3",
         "POSTGRES_ANALYTICS_USER": "tavms_ta3_analytics",
         "POSTGRES_FS_DB": "ta_fs_ta3",
@@ -1279,8 +1159,6 @@
         "VMS_STORAGE_BASE_PATH": "instances/ta3/media_storage"
       },
       "secretRefs": {
-        "APP_API_TOKEN_ANALYTICS_WORKER": "instances/ta3/secrets/dapr/analytics-worker.app-token",
-        "APP_API_TOKEN_ROITRC": "instances/ta3/secrets/dapr/roitrc.app-token",
         "APP_API_TOKEN_VMS": "instances/ta3/secrets/dapr/vms.app-token",
         "APP_API_TOKEN_VMSANALYTICS": "instances/ta3/secrets/dapr/vmsanalytics.app-token",
         "APP_API_TOKEN_VMSFS": "instances/ta3/secrets/dapr/vmsfs.app-token",
@@ -1288,8 +1166,6 @@
         "APP_API_TOKEN_VMSONVIF": "instances/ta3/secrets/dapr/vmsonvif.app-token",
         "APP_API_TOKEN_VMSONVIF_ACTORS": "instances/ta3/secrets/dapr/vmsonvif-actors.app-token",
         "APP_API_TOKEN_VMSSINGLETON": "instances/ta3/secrets/dapr/vmssingleton.app-token",
-        "DAPR_API_TOKEN_ANALYTICS_WORKER": "instances/ta3/secrets/dapr/analytics-worker.api-token",
-        "DAPR_API_TOKEN_ROITRC": "instances/ta3/secrets/dapr/roitrc.api-token",
         "DAPR_API_TOKEN_VMS": "instances/ta3/secrets/dapr/vms.api-token",
         "DAPR_API_TOKEN_VMSANALYTICS": "instances/ta3/secrets/dapr/vmsanalytics.api-token",
         "DAPR_API_TOKEN_VMSFS": "instances/ta3/secrets/dapr/vmsfs.api-token",
@@ -1358,24 +1234,6 @@
           "needsExports": false
         },
         {
-          "key": "roitrc",
-          "appId": "roitrc-west",
-          "protocol": "grpc",
-          "placement": false,
-          "needsData": true,
-          "needsStorage": true,
-          "needsExports": false
-        },
-        {
-          "key": "analytics-worker",
-          "appId": "analytics-worker-west",
-          "protocol": "grpc",
-          "placement": false,
-          "needsData": false,
-          "needsStorage": false,
-          "needsExports": false
-        },
-        {
           "key": "vmssingleton",
           "appId": "vmssingleton",
           "protocol": "grpc",
@@ -1386,78 +1244,6 @@
         }
       ],
       "mounts": [
-        {
-          "service": "analytics-worker",
-          "source": "instances/ta3/config/analytics-worker.env",
-          "target": "/run/secrets/env",
-          "mode": "ro"
-        },
-        {
-          "service": "analytics-worker",
-          "source": "instances/ta3/logs",
-          "target": "/var/lib/ta-vms/logs",
-          "mode": "rw"
-        },
-        {
-          "service": "analytics-worker.dapr",
-          "source": "instances/ta3/dapr",
-          "target": "/dapr/state",
-          "mode": "rw"
-        },
-        {
-          "service": "analytics-worker.dapr",
-          "source": "instances/ta3/dapr/components",
-          "target": "/dapr/components",
-          "mode": "ro"
-        },
-        {
-          "service": "analytics-worker.dapr",
-          "source": "instances/ta3/secrets/dapr/analytics-worker.api-token",
-          "target": "/run/secrets/dapr-api-token",
-          "mode": "ro"
-        },
-        {
-          "service": "roitrc",
-          "source": "instances/ta3/config/roitrc.env",
-          "target": "/run/secrets/env",
-          "mode": "ro"
-        },
-        {
-          "service": "roitrc",
-          "source": "instances/ta3/data",
-          "target": "/var/lib/ta-vms/data",
-          "mode": "rw"
-        },
-        {
-          "service": "roitrc",
-          "source": "instances/ta3/logs",
-          "target": "/var/lib/ta-vms/logs",
-          "mode": "rw"
-        },
-        {
-          "service": "roitrc",
-          "source": "instances/ta3/media_storage",
-          "target": "/var/lib/ta-vms/media_storage",
-          "mode": "rw"
-        },
-        {
-          "service": "roitrc.dapr",
-          "source": "instances/ta3/dapr",
-          "target": "/dapr/state",
-          "mode": "rw"
-        },
-        {
-          "service": "roitrc.dapr",
-          "source": "instances/ta3/dapr/components",
-          "target": "/dapr/components",
-          "mode": "ro"
-        },
-        {
-          "service": "roitrc.dapr",
-          "source": "instances/ta3/secrets/dapr/roitrc.api-token",
-          "target": "/run/secrets/dapr-api-token",
-          "mode": "ro"
-        },
         {
           "service": "vms",
           "source": "instances/ta3/config/vms.env",

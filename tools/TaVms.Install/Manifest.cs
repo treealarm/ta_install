@@ -43,6 +43,10 @@ public sealed class ManifestInstance
   /// <summary>Whether a local MediaMTX belongs to this instance. Default: true on a node.</summary>
   public bool? MediaMtx { get; set; }
 
+  /// <summary>Optional node tasks enabled on this instance until 47f assigns them from
+  /// configuration: "analytics" (the video_a worker) and "roi" (roitrc).</summary>
+  public List<string>? Tasks { get; set; }
+
   /// <summary>Resolved and stored by apply/import: video node id and pair of app ids.</summary>
   public string? ServerId { get; set; }
   public string? Slot { get; set; }

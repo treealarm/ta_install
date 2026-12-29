@@ -144,7 +144,7 @@ check "render dry run before registration creates no root or registry" bash -c \
   "test ! -e '$DROOT' && test ! -e '$DREG/registry.json'"
 
 "${CLI[@]}" render "$WORK/render-auto.json" --registry "$DREG" --root "$DROOT" --host host \
-  --platform compose --assets init_files --apply >/dev/null
+  --platform compose --assets init_files --apply --base-env .env >/dev/null
 AUTO_ID=$(jq -r '.installations[0].installationId' "$DREG/registry.json")
 check "render --apply before registration reserves through Apply" test -n "$AUTO_ID" -a "$AUTO_ID" != null
 check "render --apply created the active manifest" test -f "$DROOT/installations/$AUTO_ID/manifest.json"
@@ -156,7 +156,7 @@ COMPOSE_BEFORE=$(sha256sum "$DROOT/instances/ta1/compose.yml" | cut -d' ' -f1)
 RES_COUNT=$(jq '.reservations | length' "$DREG/registry.json")
 
 "${CLI[@]}" render "$WORK/render-auto.json" --registry "$DREG" --root "$DROOT" --host host \
-  --platform compose --assets init_files --apply >/dev/null
+  --platform compose --assets init_files --apply --base-env .env >/dev/null
 check "repeat render after auto-name keeps one installation" bash -c \
   "test \"\$(jq '.installations | length' '$DREG/registry.json')\" = 1"
 check "repeat render keeps reservations" bash -c \
@@ -170,7 +170,7 @@ cat > "$WORK/render-second.json" <<'EOF'
 { "formatVersion": 1, "installationId": "pc-render-2", "profile": "standalone" }
 EOF
 "${CLI[@]}" render "$WORK/render-second.json" --registry "$DREG" --root "$DROOT" --host host \
-  --platform compose --assets init_files --apply >/dev/null
+  --platform compose --assets init_files --apply --base-env .env >/dev/null
 check "two rendered ids get two installations and disjoint slots" bash -c \
   "test \"\$(jq '[.installations[].instances[].slot] | length' '$DREG/registry.json')\" = 4 && \
    test \"\$(jq '[.installations[].instances[].slot] | unique | length' '$DREG/registry.json')\" = 4"
@@ -183,7 +183,7 @@ check "second render leaves the first installation's secrets unchanged" bash -c 
 jq '.installationId = "pc-render-conflict"' "$MANIFEST_FILE" > "$WORK/render-conflict.json"
 before_conflict=$(sha256sum "$DROOT/instances/ta1/compose.yml" "$SECRET_FILE" "$MANIFEST_FILE")
 if "${CLI[@]}" render "$WORK/render-conflict.json" --registry "$DREG" --root "$DROOT" --host host \
-    --platform compose --assets init_files --apply >/dev/null 2>&1; then
+    --platform compose --assets init_files --apply --base-env .env >/dev/null 2>&1; then
   conflict_refused=0
 else
   conflict_refused=1
@@ -198,10 +198,10 @@ cat > "$WORK/render-parallel.json" <<'EOF'
 { "formatVersion": 1, "profile": "site" }
 EOF
 "${CLI[@]}" render "$WORK/render-parallel.json" --registry "$PREG" --root "$PROOT" --host host \
-  --platform compose --assets init_files --apply >/dev/null 2>"$WORK/parallel-1.err" &
+  --platform compose --assets init_files --apply --base-env .env >/dev/null 2>"$WORK/parallel-1.err" &
 P1=$!
 "${CLI[@]}" render "$WORK/render-parallel.json" --registry "$PREG" --root "$PROOT" --host host \
-  --platform compose --assets init_files --apply >/dev/null 2>"$WORK/parallel-2.err" &
+  --platform compose --assets init_files --apply --base-env .env >/dev/null 2>"$WORK/parallel-2.err" &
 P2=$!
 wait "$P1"; S1=$?
 wait "$P2"; S2=$?
@@ -209,6 +209,24 @@ check "parallel render succeeds on both sides" test "$S1" = 0 -a "$S2" = 0
 check "parallel render leaves one consistent installation" bash -c \
   "test \"\$(jq '.installations | length' '$PREG/registry.json')\" = 1 && \
    test -f \"\$(find '$PROOT/installations' -name manifest.json | head -n1)\""
+
+# A6: runnable service environments are validated before a render/apply switches files.
+CREG="$WORK/reg-contract"
+CROOT="$WORK/contract-root"
+cat > "$WORK/contract.json" <<'EOF'
+{ "formatVersion": 1, "installationId": "pc-contract", "profile": "site" }
+EOF
+set +e
+"${CLI[@]}" render "$WORK/contract.json" --registry "$CREG" --root "$CROOT" --host host \
+  --platform compose --assets init_files --apply > "$WORK/contract.out" 2>&1
+contract_status=$?
+set -e
+check "render --apply without base defaults is refused by the service contract" \
+  test "$contract_status" -ne 0
+check "contract refusal names the missing app id" grep -q "DAPR_CFG_APP_ID" "$WORK/contract.out"
+check "contract refusal activates no installation" bash -c \
+  "test ! -e '$CROOT/installations/pc-contract/manifest.json' && \
+   test ! -e '$CROOT/instances/ta1/compose.yml'"
 
 # Preflight (A5 p.2): disk reserve, executables, hardware and platform binaries.
 PREG="$WORK/reg-preflight"

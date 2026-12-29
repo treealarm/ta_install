@@ -11,7 +11,8 @@ public sealed record ApplyOptions(
   bool CheckHostPorts = true,
   Func<string, string?>? Environment = null,
   Action<string>? StepHook = null,
-  IReadOnlyDictionary<string, string>? BaseEnv = null);
+  IReadOnlyDictionary<string, string>? BaseEnv = null,
+  bool RequireServiceContracts = false);
 
 public sealed record ApplyResult(
   string OperationId,
@@ -151,7 +152,9 @@ public static class InstallationApplier
 
     ServiceMaterializer.EnsureSecrets(planned.Plan, store);
     options.StepHook?.Invoke("secrets");
-    ServiceMaterializer.Materialize(planned.Plan, store, options.BaseEnv);
+    var hasSavedBase = ServiceMaterializer.HasSavedBaseEnv(planned.Plan, store);
+    ServiceMaterializer.Materialize(planned.Plan, store, options.BaseEnv, root,
+      requireContracts: options.BaseEnv is not null || hasSavedBase || options.RequireServiceContracts);
     options.StepHook?.Invoke("materialized");
 
     if (options.Provision)
@@ -463,26 +466,29 @@ public static class InstallationApplier
            left.Zip(right).All(pair =>
              pair.First.Role == pair.Second.Role &&
              pair.First.LocalName == pair.Second.LocalName &&
-             (pair.First.Role == "site" || pair.First.MediaMtx == pair.Second.MediaMtx));
+             (pair.First.Role == "site" || pair.First.MediaMtx == pair.Second.MediaMtx) &&
+             pair.First.Tasks == pair.Second.Tasks);
   }
 
-  private static List<(string Role, string? LocalName, bool? MediaMtx)> Declarations(ManifestDocument manifest)
+  private static List<(string Role, string? LocalName, bool? MediaMtx, string? Tasks)> Declarations(ManifestDocument manifest)
   {
+    static string? NormalizeTasks(IEnumerable<string>? tasks) =>
+      tasks is null ? null : string.Join(",", tasks.OrderBy(t => t, StringComparer.Ordinal));
     if (!string.IsNullOrEmpty(manifest.Profile) && manifest.Instances is not { Count: > 0 } ||
         manifest.Instances?.All(i => string.IsNullOrEmpty(i.Slot) && i.Resources is null) == true)
     {
       return manifest.Profile switch
       {
-        "standalone" => [("site", "main", false), ("node", "main", true)],
-        "site" => [("site", "main", false)],
-        "node" => [("node", "main", true)],
+        "standalone" => [("site", "main", false, null), ("node", "main", true, null)],
+        "site" => [("site", "main", false, null)],
+        "node" => [("node", "main", true, null)],
         _ => (manifest.Instances ?? []).Select(i =>
-          (i.Role, i.LocalName ?? "", i.MediaMtx)).OrderBy(x => x.Role == "site" ? 0 : 1)
+          (i.Role, i.LocalName ?? "", i.MediaMtx, NormalizeTasks(i.Tasks))).OrderBy(x => x.Role == "site" ? 0 : 1)
           .ThenBy(x => x.Item2, StringComparer.Ordinal).ToList(),
       };
     }
     return (manifest.Instances ?? [])
-      .Select(i => (i.Role, i.LocalName, i.MediaMtx))
+      .Select(i => (i.Role, i.LocalName, i.MediaMtx, NormalizeTasks(i.Tasks)))
       .OrderBy(x => x.Role == "site" ? 0 : 1)
       .ThenBy(x => x.LocalName, StringComparer.Ordinal)
       .ToList();

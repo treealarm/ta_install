@@ -35,6 +35,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
   {
     if (context.LinkFixture is not null)
       throw new ManifestException("link fixture rendering is supported by the compose renderer only");
+    ServiceCatalog.CheckPlatformSupport(plan, Platform);
     var files = new List<RenderedFile>
     {
       new(InfraManifestPath(plan.InstallationId), RenderInfra(plan, context)),
@@ -154,7 +155,8 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     foreach (var service in instance.Services)
     {
       var upperKey = service.Key.ToUpperInvariant().Replace('-', '_');
-      var env = ServiceMaterializer.BuildServiceEnv(plan, instance, service, secrets, context.BaseEnv);
+      var env = ServiceMaterializer.BuildServiceEnv(plan, instance, service, secrets, context.BaseEnv,
+        context.Root, "kubernetes");
       foreach (var (key, value) in AppEnvironmentOverrides(plan, instance, service, keycloakPort, ns))
         env[key] = value;
       docs.Add(SecretDoc(ns, $"tavms-{service.Key}-env",
@@ -239,7 +241,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
       ["DAPR_GRPC_PORT"] = "50001",
     };
     if (service.Key == "roitrc")
-      env["ROI_ALLOWED_ROOTS"] = "/var/lib/ta-vms";
+      env["ROI_ALLOWED_ROOTS"] = "/var/lib/ta-vms/media_storage";
     var dbKeys = ServiceMaterializer.DatabaseKeysFor(service.Key)
       .Where(instance.Databases.ContainsKey).ToList();
     if (dbKeys.Count > 0)

@@ -28,7 +28,7 @@ public static class PlatformCatalog
     ["vmslogger"] = new("vmslogger", "treealarm/vmslogger:latest", "LOGGER_VMS_PORT", "dotnet/VmsLogger/VmsLogger"),
     ["vmsanalytics"] = new("vmsanalytics", "treealarm/vmsanalytics:latest", "ANALYTICS_VMS_PORT", "dotnet/VmsAnalytics/VmsAnalytics"),
     ["roitrc"] = new("roitrc", "treealarm/roitrc:latest", "GRPC_ROI_PORT", "roitrc/roitrc"),
-    ["analytics-worker"] = new("analytics-worker", "treealarm/analytics-worker:latest", "ANALYTICS_WORKER_PORT", "video_a/analytics-worker"),
+    ["analytics-worker"] = new("analytics-worker", "treealarm/analytics-worker:latest", "ANALYTICS_GRPC_PORT", "video_a/analytics-worker"),
   };
 
   public static PlatformService For(string serviceKey) =>

@@ -144,25 +144,85 @@ public sealed class InstallationManifestTests
   }
 
   [Fact]
-  public void Standard_pairs_follow_the_node_name_and_media_pair_matches()
+  public void Standard_pairs_follow_the_node_name_and_an_empty_node_runs_no_optional_task()
   {
     var manifest = Parse("""
 { "formatVersion": 1, "instances": [
       { "role": "node", "localName": "east", "mediaMtx": false }
     ] }
-    
+
 """);
     var node = Plan(manifest).Plan.Instances.Single();
     Assert.Equal("vms-east", node.ServerId);
-    Assert.Equal("roitrc-east", node.RoiId);
+    Assert.Null(node.RoiId);
     Assert.Equal(["vms-east", "vmsfs-east", "vmsonvif-east", "vmslogger-east", "vmsanalytics-east"], node.Pair);
-    Assert.Equal("vms-east:vmsfs-east:vmsonvif-east:vmslogger-east:roitrc-east:vmsanalytics-east",
+    Assert.Equal("vms-east:vmsfs-east:vmsonvif-east:vmslogger-east::vmsanalytics-east",
       node.MediaServerPair);
     Assert.Equal("vms-east", node.AppIds["vms"]);
     Assert.Equal("vmsonvif-actors-east", node.AppIds["vmsonvif-actors"]);
+    Assert.DoesNotContain("analytics-worker", node.AppIds.Keys);
+    Assert.DoesNotContain("roitrc", node.AppIds.Keys);
+    Assert.DoesNotContain(node.Services, s => s.Key is "analytics-worker" or "roitrc");
+    Assert.DoesNotContain(node.Ports.Keys, k => k.StartsWith("analytics-worker.", StringComparison.Ordinal) ||
+      k.StartsWith("roitrc.", StringComparison.Ordinal));
+    Assert.Equal("vms-east:vmsfs-east:vmsonvif-east:vmslogger-east::vmsanalytics-east",
+      node.Env["MEDIA_SERVER_PAIRS"]);
+  }
+
+  [Fact]
+  public void Node_tasks_enable_the_worker_and_roi_with_their_real_ids_and_ports()
+  {
+    var manifest = Parse("""
+{ "formatVersion": 1, "instances": [
+      { "role": "node", "localName": "east", "mediaMtx": false,
+        "tasks": ["analytics", "roi"] }
+    ] }
+""");
+    var node = Plan(manifest).Plan.Instances.Single();
+    Assert.Equal("roitrc-east", node.RoiId);
+    Assert.Equal("vms-east:vmsfs-east:vmsonvif-east:vmslogger-east:roitrc-east:vmsanalytics-east",
+      node.MediaServerPair);
     Assert.Equal("analytics-worker-east", node.AppIds["analytics-worker"]);
+    Assert.Equal("roitrc-east", node.AppIds["roitrc"]);
+    Assert.Contains(node.Services, s => s.Key == "analytics-worker" && s.AppId == "analytics-worker-east");
+    Assert.Contains(node.Services, s => s.Key == "roitrc" && s.AppId == "roitrc-east");
+    Assert.True(node.Ports.ContainsKey("analytics-worker.app"));
+    Assert.True(node.Ports.ContainsKey("analytics-worker.rtsp"));
+    Assert.NotEqual(node.Ports["analytics-worker.app"], node.Ports["analytics-worker.rtsp"]);
+    Assert.True(node.Ports.ContainsKey("roitrc.app"));
     Assert.Equal("vms-east:vmsfs-east:vmsonvif-east:vmslogger-east:roitrc-east:vmsanalytics-east",
       node.Env["MEDIA_SERVER_PAIRS"]);
+
+    // The stored manifest keeps the declaration and rehydrates the same optional services.
+    var stored = ManifestReader.Parse(ManifestWriter.Write(Plan(manifest).Manifest));
+    var rehydrated = Plan(stored, new HostRegistryDocument(), new PlannerOptions(HostName, AllowExistingInstallation: true));
+    var again = rehydrated.Plan.Instances.Single();
+    Assert.Equal(["analytics", "roi"], stored.Instances!.Single().Tasks);
+    Assert.Equal(node.Services.Select(s => s.Key), again.Services.Select(s => s.Key));
+    Assert.Equal(node.Ports, again.Ports);
+  }
+
+  [Fact]
+  public void Invalid_task_declarations_are_refused()
+  {
+    var site = Assert.Throws<ManifestException>(() => Plan(Parse("""
+      { "formatVersion": 1, "instances": [
+        { "role": "site", "localName": "main", "tasks": ["analytics"] }
+      ] }
+      """)));
+    Assert.Contains("only a node", site.Message);
+    var unknown = Assert.Throws<ManifestException>(() => Plan(Parse("""
+      { "formatVersion": 1, "instances": [
+        { "role": "node", "localName": "east", "mediaMtx": false, "tasks": ["mining"] }
+      ] }
+      """)));
+    Assert.Contains("unknown task 'mining'", unknown.Message);
+    var duplicate = Assert.Throws<ManifestException>(() => Plan(Parse("""
+      { "formatVersion": 1, "instances": [
+        { "role": "node", "localName": "east", "mediaMtx": false, "tasks": ["roi", "roi"] }
+      ] }
+      """)));
+    Assert.Contains("twice", duplicate.Message);
   }
 
   [Fact]

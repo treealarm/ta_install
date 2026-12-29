@@ -143,6 +143,7 @@ try
           "--link-fixture is supported with --platform compose only: the L4 forwarder belongs to the contour netns");
       var manifest = ManifestReader.ParseFile(positional[1]);
       ManifestValidation.ValidateDeclaration(manifest);
+      ServiceCatalog.CheckPlatformSupport(manifest, platform);
       var hostName = options.GetValueOrDefault("host") ?? Environment.MachineName;
       var legacyImport = manifest.Instances?.Any(i => i.Legacy == true) == true;
       var checkHostPorts = options.ContainsKey("check-host-ports");
@@ -166,7 +167,7 @@ try
       {
         var applied = InstallationApplier.Apply(manifest, new ApplyOptions(
           registryDir, root, hostName, LegacyImport: legacyImport, Provision: false,
-          CheckHostPorts: checkHostPorts, BaseEnv: baseEnv));
+          CheckHostPorts: checkHostPorts, BaseEnv: baseEnv, RequireServiceContracts: true));
         effective = applied.Manifest;
       }
       else
@@ -175,6 +176,7 @@ try
         var dryPlan = InstallationPlanner.Plan(manifest, HostRegistry.Load(registryDir), new PlannerOptions(
           hostName, LegacyImport: legacyImport, AllowExistingInstallation: true,
           PortPolicy: PortPolicy.FromHost(), CheckHostPorts: checkHostPorts, Root: root));
+        ServiceCatalog.CheckPlatformSupport(dryPlan.Plan, platform);
         HostPreflight.Check(dryPlan.Plan, dryPlan.Manifest ?? manifest, new PreflightOptions(
           Root: root, Platform: checkHost ? platform : null, InstallPrefix: installPrefix,
           CheckPlatformBinaries: checkHost, CheckRootWritable: false));
@@ -213,13 +215,15 @@ try
           PortPolicy: PortPolicy.FromHost(),
           CheckHostPorts: checkHostPorts,
           Root: root));
+        ServiceCatalog.CheckPlatformSupport(planResult.Plan, platform);
         HostPreflight.Check(planResult.Plan, current, new PreflightOptions(
           Root: root, Platform: checkHost ? platform : null, InstallPrefix: installPrefix,
           CheckPlatformBinaries: checkHost, CheckRootWritable: true));
         if (apply)
         {
           ServiceMaterializer.EnsureSecrets(planResult.Plan, store);
-          ServiceMaterializer.Materialize(planResult.Plan, store, baseEnv);
+          ServiceMaterializer.Materialize(planResult.Plan, store, baseEnv, root,
+            platform, installPrefix, requireContracts: true);
           if (linkFixture is not null)
             LinkFixtureMaterializer.Materialize(planResult.Plan, store, linkFixture);
           switch (platform)
