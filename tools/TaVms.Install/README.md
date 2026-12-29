@@ -14,6 +14,11 @@ ta-install render <manifest.json> --platform compose|systemd|kubernetes|windows 
                    [--out <dir>] [--registry <dir>] [--host <name>] [--base-env <file>] [--assets <dir>]
                    [--install-prefix <dir>] [--apply] [--validate] [--check-host] [--link-fixture <dir>]
 ta-install recover --root <dir> [--registry <dir>]
+ta-install backup --root <dir> --installation <id> --target <dir> --period <key>
+ta-install verify-target --root <dir> --installation <id> --target <dir>
+ta-install restore --root <dir> --installation <id> --bundle <file> --recovery-key-file <file>
+ta-install dispatch --spool <dir> -- backup|verify-target --root <dir> --installation <id> --target <dir> [--period <key>]
+ta-install task-runner --root <dir> --installation <id> --spool <dir>
 ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
 ta-install reserve-instance-ports --ports-file <ports.json> --owner <owner> --apps a,b
                            [--udp-ports app:port,...] [--registry <dir>]
@@ -168,7 +173,20 @@ components). Writing requires an active registered installation as described abo
   create the dedicated users and install units. No Docker is required. The install scripts grant
   each slot/infrastructure user execute-only POSIX ACL traversal on the closed ancestor chain
   (`setfacl`, execute-only fallback where ACL tooling is absent) without opening or listing the
-  installation root; the slot user owns only its own tree. PostgreSQL and RabbitMQ units run the
+  installation root; the slot user owns only its own tree. A Site slot also gets a dedicated
+  backup task user (`tavms-<slot>-backup`), a `tavms-<slot>-backup.service` oneshot and
+  `tavms-<slot>-backup.path` watcher; `VmsSingleton` runs as the slot user only the dispatcher
+  wrapper `/etc/treealarm/ta-install-backup-<slot>` (`ta-install dispatch`) that writes a request
+  to the group-writable `instances/<slot>/backup` spool (mode 2770; the slot user is in the backup
+  group only through `SupplementaryGroups` and the unit's `ReadWritePaths`). The task user reads
+  only its own parts: `instances/<slot>/secrets` belongs to it read-only (no service reads that
+  directory; values are already in service env/components), `config` and Dapr `components` are
+  group-readable, and the installation manifest plus infrastructure config get execute-only ACL
+  traversal and group read (0640) without opening the root tree to the slot user. The task unit
+  runs `ta-install task-runner` with `ProtectSystem=full`, `PrivateTmp=true` and
+  `TAVMS_BACKUP_PRIVATE_TMP=1`, so a target under `/tmp`, `/var/tmp`, `/dev/shm` or `/run` is
+  refused as non-persistent; it may write only where the backup user has Unix permissions (the
+  configured persistent target). PostgreSQL and RabbitMQ units run the
   copies installed under `/etc/treealarm/postgres-init-<id>.sh` and
   `/etc/treealarm/rabbitmq-init-<id>.sh`; the broker bootstrap builds the runtime config from the
   secret-free rendered `rabbitmq.conf` plus the prepared owner-only `rabbitmq-admin.env`

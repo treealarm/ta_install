@@ -2,10 +2,16 @@ using System.Text.Json;
 using TaVms.Install;
 
 var positional = new List<string>();
+var trailing = new List<string>();
 var options = new Dictionary<string, string>(StringComparer.Ordinal);
 for (var i = 0; i < args.Length; i++)
 {
   var arg = args[i];
+  if (arg == "--")
+  {
+    for (var j = i + 1; j < args.Length; j++) trailing.Add(args[j]);
+    break;
+  }
   if (arg.StartsWith("--", StringComparison.Ordinal))
   {
     var eq = arg.IndexOf('=');
@@ -358,6 +364,35 @@ try
       return result.Ok ? 0 : 1;
     }
 
+    case "dispatch":
+    {
+      var spool = options.TryGetValue("spool", out var spoolValue)
+        ? Path.GetFullPath(spoolValue)
+        : throw new ManifestException("--spool is required for dispatch");
+      var result = BackupTaskSpool.Dispatch(spool, trailing);
+      Console.WriteLine(JsonSerializer.Serialize(new
+      {
+        ok = result.Ok,
+        bundlePath = result.BundlePath,
+        error = result.Error,
+      }, new JsonSerializerOptions { WriteIndented = false }));
+      return result.Ok ? 0 : 1;
+    }
+
+    case "task-runner":
+    {
+      var root = options.TryGetValue("root", out var rootValue)
+        ? Path.GetFullPath(rootValue)
+        : throw new ManifestException("--root is required for task-runner");
+      var installation = options.GetValueOrDefault("installation")
+        ?? throw new ManifestException("--installation is required for task-runner");
+      var spool = options.TryGetValue("spool", out var spoolValue)
+        ? Path.GetFullPath(spoolValue)
+        : throw new ManifestException("--spool is required for task-runner");
+      BackupTaskSpool.RunPendingRequests(root, installation, spool);
+      return 0;
+    }
+
     case "restore":
     {
       var root = options.TryGetValue("root", out var rootValue)
@@ -687,6 +722,8 @@ static void Usage()
       ta-install recover --root <dir> [--registry <dir>]
       ta-install backup --root <dir> --installation <id> --target <dir> --period <key>
       ta-install verify-target --root <dir> --installation <id> --target <dir>
+      ta-install dispatch --spool <dir> -- backup|verify-target --root <dir> --installation <id> --target <dir> [--period <key>]
+      ta-install task-runner --root <dir> --installation <id> --spool <dir>
       ta-install restore --root <dir> --installation <id> --bundle <file> --recovery-key-file <file>
       ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
                                 [--media-mtx true|false | --no-mediamtx] [--output <manifest.json>]

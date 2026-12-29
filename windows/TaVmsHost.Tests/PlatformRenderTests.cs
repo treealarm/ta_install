@@ -188,7 +188,9 @@ public sealed class PlatformRenderTests
       var user = instance.Names["osUser"];
       foreach (var (path, file) in files.Where(f => f.Key.StartsWith($"instances/{instance.Slot}/systemd/", StringComparison.Ordinal)))
       {
-        if (path.EndsWith(".service", StringComparison.Ordinal) && !path.EndsWith("-firewall.service", StringComparison.Ordinal))
+        if (path.EndsWith("-backup.service", StringComparison.Ordinal))
+          Assert.Contains($"User={user}-backup", file.Content);
+        else if (path.EndsWith(".service", StringComparison.Ordinal) && !path.EndsWith("-firewall.service", StringComparison.Ordinal))
           Assert.Contains($"User={user}", file.Content);
         if (path.EndsWith(".service", StringComparison.Ordinal))
           Assert.DoesNotContain("docker", file.Content, StringComparison.OrdinalIgnoreCase);
@@ -214,6 +216,62 @@ public sealed class PlatformRenderTests
         Assert.DoesNotContain($" {webPort} }}", firewall);
       }
     }
+  }
+
+  [Fact]
+  public void Systemd_backup_task_runs_as_its_own_user_from_a_spool_and_reads_only_its_parts()
+  {
+    var plan = Plan("named-nodes");
+    var files = PlatformRenderers.For("systemd").Render(plan, Context("systemd")).ToDictionary(f => f.RelativePath);
+    var site = plan.Instances.Single(i => i.Role == "site");
+    var node = plan.Instances.First(i => i.Role != "site");
+    var user = site.Names["osUser"];
+    var backupUser = user + "-backup";
+    var spool = $"{LinuxRoot}/instances/{site.Slot}/backup";
+
+    var service = files[$"instances/{site.Slot}/systemd/tavms-{site.Slot}-backup.service"].Content;
+    Assert.Contains($"User={backupUser}", service);
+    Assert.Contains($"Group={backupUser}", service);
+    Assert.Contains("Type=oneshot", service);
+    Assert.Contains("Environment=TAVMS_BACKUP_PRIVATE_TMP=1", service);
+    Assert.Contains("task-runner --root", service);
+    Assert.Contains($"--installation {plan.InstallationId}", service);
+    Assert.Contains($"--spool {spool}", service);
+    Assert.Contains("ProtectSystem=full", service);
+    Assert.Contains("PrivateTmp=true", service);
+    Assert.Contains("NoNewPrivileges=true", service);
+    Assert.DoesNotContain($"User={user}\n", service);
+
+    var path = files[$"instances/{site.Slot}/systemd/tavms-{site.Slot}-backup.path"].Content;
+    Assert.Contains($"PathExistsGlob={spool}/req-*.json", path);
+    Assert.Contains($"Unit=tavms-{site.Slot}-backup.service", path);
+
+    var script = files[$"instances/{site.Slot}/systemd/tavms-{site.Slot}-backup-command"].Content;
+    Assert.Contains($"dispatch --spool '{spool}' --", script);
+    Assert.DoesNotContain("backup-recovery.key", script);
+
+    var singleton = files[$"instances/{site.Slot}/systemd/tavms-{site.Slot}-vmssingleton.service"].Content;
+    Assert.Contains($"Environment=TAVMS_BACKUP_COMMAND={SystemdRenderer.InstalledBackupCommandPath(site.Slot)}", singleton);
+    Assert.Contains($"SupplementaryGroups={backupUser}", singleton);
+    Assert.Contains($"ReadWritePaths={LinuxRoot}/instances/{site.Slot}/data {LinuxRoot}/instances/{site.Slot}/logs {spool}", singleton);
+
+    var install = files[$"instances/{site.Slot}/systemd/install.sh"].Content;
+    Assert.Contains($"BACKUP_USER='{backupUser}'", install);
+    Assert.Contains("groupadd --system", install);
+    Assert.Contains($"chown -R '{backupUser}:{backupUser}' '{LinuxRoot}/instances/{site.Slot}/secrets'", install);
+    Assert.Contains($"chmod -R u=rX,go= '{LinuxRoot}/instances/{site.Slot}/secrets'", install);
+    Assert.Contains($"chgrp -R '{backupUser}' '{LinuxRoot}/instances/{site.Slot}/config' '{LinuxRoot}/instances/{site.Slot}/dapr/components'", install);
+    Assert.Contains($"install -d -m 2770 -o \"$USER\" -g \"$BACKUP_GROUP\" '{spool}'", install);
+    Assert.Contains("chmod 0640", install);
+    Assert.Contains($"grant_traverse \"$BACKUP_USER\" '{LinuxRoot}/installations/{plan.InstallationId}'", install);
+    Assert.Contains($"'{SystemdRenderer.InstalledBackupCommandPath(site.Slot)}'", install);
+    Assert.Contains($"tavms-{site.Slot}-backup.path", install);
+    Assert.DoesNotContain("chmod o+r", install);
+
+    // A node has no backup task unit, spool or backup user.
+    Assert.DoesNotContain(files.Keys, k => k.StartsWith($"instances/{node.Slot}/systemd/", StringComparison.Ordinal) &&
+      k.Contains("backup", StringComparison.Ordinal));
+    Assert.DoesNotContain("BACKUP_", files[$"instances/{node.Slot}/systemd/install.sh"].Content);
   }
 
   [Fact]

@@ -40,7 +40,11 @@ for slot in "$SITE" "$NODE"; do
   for file in "${files[@]}"; do
     name=$(basename "$file")
     if [[ $name == *-firewall.service ]]; then continue; fi
-    grep -qx "User=$user" "$file" || fail "$name does not run as $user"
+    if [[ $name == *-backup.service ]]; then
+      grep -qx "User=$user-backup" "$file" || fail "$name does not run as $user-backup"
+    else
+      grep -qx "User=$user" "$file" || fail "$name does not run as $user"
+    fi
     other=$([[ $slot == "$SITE" ]] && echo "$NODE_USER" || echo "$SITE_USER")
     ! grep -q "$other" "$file" || fail "$name mentions the other slot's user"
     grep -q "^\[Install\]" "$file" || fail "$name has no [Install] section"
@@ -59,6 +63,48 @@ for slot in "$SITE" "$NODE"; do
   done
   ok "slot $slot db-prepare env lists every manifest database with its own role credentials"
 done
+# The scheduled backup runs as a dedicated backup user, reads only its parts and writes to the
+# persistent target; the slot user only dispatches requests through a group-writable spool.
+BACKUP_USER="$SITE_USER-backup"
+BACKUP_DIR="$WORK/root/instances/$SITE/systemd"
+BACKUP_UNIT="$BACKUP_DIR/tavms-$SITE-backup.service"
+BACKUP_PATH="$BACKUP_DIR/tavms-$SITE-backup.path"
+BACKUP_CMD="$BACKUP_DIR/tavms-$SITE-backup-command"
+[[ -f $BACKUP_UNIT && -f $BACKUP_PATH && -f $BACKUP_CMD ]] || fail "site backup task files are missing"
+grep -qx "User=$BACKUP_USER" "$BACKUP_UNIT" && grep -qx "Group=$BACKUP_USER" "$BACKUP_UNIT" \
+  && ok "backup task runs as its own user, not as the slot user" || fail "backup unit user is wrong"
+grep -q "^ProtectSystem=full$" "$BACKUP_UNIT" && grep -q "^PrivateTmp=true$" "$BACKUP_UNIT" \
+  && grep -q "^Environment=TAVMS_BACKUP_PRIVATE_TMP=1$" "$BACKUP_UNIT" \
+  && ok "backup task has its own consistent sandbox and marks its private tmp" \
+  || fail "backup unit sandbox differs from the contract"
+grep -q "task-runner --root $WORK/root --installation pc-1 --spool $WORK/root/instances/$SITE/backup" "$BACKUP_UNIT" \
+  && ok "backup task processes only its slot spool" || fail "backup task ExecStart is wrong"
+grep -q "PathExistsGlob=$WORK/root/instances/$SITE/backup/req-\*.json" "$BACKUP_PATH" \
+  && grep -q "Unit=tavms-$SITE-backup.service" "$BACKUP_PATH" \
+  && ok "backup path unit triggers the dedicated task service" || fail "backup path unit is wrong"
+sh -n "$BACKUP_CMD" || fail "backup command wrapper has a shell syntax error"
+grep -q "dispatch --spool '$WORK/root/instances/$SITE/backup' --" "$BACKUP_CMD" \
+  && ! grep -q "backup-recovery.key" "$BACKUP_CMD" \
+  && ok "backup command wrapper only dispatches the request" || fail "backup command wrapper is wrong"
+SITE_INSTALL_SH="$WORK/root/instances/$SITE/systemd/install.sh"
+grep -q "BACKUP_USER='$BACKUP_USER'" "$SITE_INSTALL_SH" && grep -q "groupadd --system" "$SITE_INSTALL_SH" \
+  && ok "site install script creates the dedicated backup user and group" || fail "backup user creation is missing"
+grep -q "chown -R '$BACKUP_USER:$BACKUP_USER' '$WORK/root/instances/$SITE/secrets'" "$SITE_INSTALL_SH" \
+  && grep -q "chmod -R u=rX,go= '$WORK/root/instances/$SITE/secrets'" "$SITE_INSTALL_SH" \
+  && ok "secrets belong read-only to the backup task user, not the slot user" || fail "secrets ownership is wrong"
+grep -q "install -d -m 2770 -o \"\$USER\" -g \"\$BACKUP_GROUP\" '$WORK/root/instances/$SITE/backup'" "$SITE_INSTALL_SH" \
+  && ok "backup spool is shared between the slot user and the backup group" || fail "backup spool is missing"
+grep -q "chmod 0640 '$WORK/root/installations/pc-1/manifest.json'" "$SITE_INSTALL_SH" \
+  && grep -q 'grant_traverse "\$BACKUP_USER" ' "$SITE_INSTALL_SH" \
+  && ok "backup task gets minimal traverse and read on the installation manifest" \
+  || fail "backup task manifest rights are missing"
+grep -q "install -m 0644 .*\*\.path" "$SITE_INSTALL_SH" && grep -q "tavms-$SITE-backup.path" "$SITE_INSTALL_SH" \
+  && ok "site install script installs and enables the backup path unit" || fail "backup path unit is not installed"
+grep -q "SupplementaryGroups=$BACKUP_USER" "$WORK/root/instances/$SITE/systemd/tavms-$SITE-vmssingleton.service" \
+  && grep -q "ReadWritePaths=.*instances/$SITE/backup" "$WORK/root/instances/$SITE/systemd/tavms-$SITE-vmssingleton.service" \
+  && ok "VmsSingleton can only use the spool as the dispatcher" || fail "singleton spool access is missing"
+! find "$WORK/root/instances/$NODE/systemd" -name '*backup*' | grep -q . \
+  && ok "node slot has no backup task" || fail "node unexpectedly has backup task files"
 check "site has Keycloak unit and node has MediaMTX unit" bash -c \
   "test -f '$WORK/root/instances/$SITE/systemd/tavms-$SITE-keycloak.service' && test -f '$WORK/root/instances/$NODE/systemd/tavms-$NODE-mediamtx.service'"
 grep -q 'import --file' "$WORK/root/instances/$SITE/systemd/tavms-$SITE-keycloak.service" \
@@ -138,7 +184,7 @@ fi
 # prefix, which is expected; any other diagnostic fails the check.
 if command -v systemd-analyze >/dev/null 2>&1; then
   UNITS="$WORK/units"; mkdir -p "$UNITS"
-  cp "$WORK"/root/instances/*/systemd/*.service "$WORK"/root/instances/*/systemd/*.target "$UNITS/" 2>/dev/null || true
+  cp "$WORK"/root/instances/*/systemd/*.service "$WORK"/root/instances/*/systemd/*.path "$WORK"/root/instances/*/systemd/*.target "$UNITS/" 2>/dev/null || true
   cp "$WORK"/root/installations/*/infrastructure/systemd/*.service \
      "$WORK"/root/installations/*/infrastructure/systemd/*.target "$UNITS/" 2>/dev/null || true
   analyze=$(systemd-analyze verify --man=no "$UNITS"/*.service "$UNITS"/*.target 2>&1 || true)

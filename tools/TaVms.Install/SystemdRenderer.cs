@@ -65,11 +65,21 @@ public sealed class SystemdRenderer : IPlatformRenderer
           PlatformRenderers.RenderRealm(instance, context)));
       }
 
+      if (instance.Role == "site")
+      {
+        files.Add(new($"{dir}/{BackupUnitName(instance)}.service",
+          RenderBackupUnit(plan, instance, context)));
+        files.Add(new($"{dir}/{BackupUnitName(instance)}.path",
+          RenderBackupPathUnit(instance, context)));
+        files.Add(new($"{dir}/{BackupCommandScriptName(instance)}",
+          RenderBackupCommandScript(instance, context)));
+      }
+
       files.Add(new($"{dir}/{FirewallUnitName(instance)}.service", RenderFirewallUnit(instance, context)));
       files.Add(new($"{dir}/firewall.nft", RenderFirewallRules(instance)));
       files.Add(new(InstanceTargetPath(instance.Slot), RenderInstanceTarget(plan, instance, unitNames)));
       files.Add(new($"{dir}/install.sh",
-        RenderInstanceInstall(instance, context, unitNames)));
+        RenderInstanceInstall(plan, instance, context, unitNames)));
     }
     return files;
   }
@@ -105,6 +115,14 @@ public sealed class SystemdRenderer : IPlatformRenderer
   private static string MediaMtxUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-mediamtx";
   private static string KeycloakUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-keycloak";
   private static string FirewallUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-firewall";
+  private static string BackupUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-backup";
+  private static string BackupCommandScriptName(InstanceStatePlan instance) =>
+    $"tavms-{instance.Slot}-backup-command";
+  private static string BackupTaskUser(InstanceStatePlan instance) => instance.Names["osUser"] + "-backup";
+  private static string BackupSpoolPath(InstanceStatePlan instance) =>
+    $"instances/{instance.Slot}/backup";
+  public static string InstalledBackupCommandPath(string slot) =>
+    $"/etc/treealarm/ta-install-backup-{slot}";
 
   private static string RenderInfraTarget(InstallationPlan plan)
   {
@@ -358,10 +376,13 @@ public sealed class SystemdRenderer : IPlatformRenderer
     };
     if (instance.Role == "site" && service.Key == "vmssingleton")
     {
-      // The scheduled Site backup drives the local installer task; it reads its own backup
-      // credentials, so only the roots and the tool path are handed to VmsSingleton.
+      // The scheduled Site backup drives the local installer task through its spool; the task
+      // itself runs as a separate backup user, so VmsSingleton gets neither the secrets nor the
+      // task's sandbox, only the dispatcher path and its own request directory.
       lines.Add($"Environment={SystemdArg("TAVMS_INSTALL_ROOT=" + context.Root.TrimEnd('/'))}");
-      lines.Add($"Environment={SystemdArg("TAVMS_BACKUP_COMMAND=" + prefix + "/ta-install")}");
+      lines.Add($"Environment={SystemdArg("TAVMS_BACKUP_COMMAND=" + InstalledBackupCommandPath(instance.Slot))}");
+      lines.Add($"SupplementaryGroups={BackupTaskUser(instance)}");
+      mounts.Add(context.Absolute(BackupSpoolPath(instance)));
     }
     lines.AddRange(new[]
     {
@@ -630,11 +651,76 @@ public sealed class SystemdRenderer : IPlatformRenderer
     ]);
   }
 
+  private static string RenderBackupUnit(
+    InstallationPlan plan, InstanceStatePlan instance, RenderContext context)
+  {
+    var prefix = context.InstallPrefix.TrimEnd('/');
+    var root = context.Root.TrimEnd('/');
+    var spool = context.Absolute(BackupSpoolPath(instance));
+    var backupUser = BackupTaskUser(instance);
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS {instance.Slot} local backup task (dedicated task user)",
+      $"After=network.target tavms-infra-{plan.InstallationId}.target {DbPrepareUnitName(instance)}.service",
+      $"PartOf=tavms-{instance.Slot}.target",
+      "",
+      "[Service]",
+      "Type=oneshot",
+      $"User={backupUser}",
+      $"Group={backupUser}",
+      $"WorkingDirectory={SystemdArg(root)}",
+      $"Environment=PATH={prefix}/pgsql/bin:/usr/local/bin:/usr/bin:/bin",
+      $"Environment={PrivateTmpVariable}=1",
+      $"ExecStart={SystemdArg(prefix + "/ta-install")} task-runner --root {SystemdArg(root)} --installation {SystemdArg(plan.InstallationId)} --spool {SystemdArg(spool)}",
+      "NoNewPrivileges=true",
+      // The task may write only where Unix permissions allow the backup user (the configured
+      // backup target); /usr, /boot and /etc stay read-only and its /tmp is private.
+      "ProtectSystem=full",
+      "ProtectHome=yes",
+      "PrivateTmp=true",
+      "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+      "[Install]",
+      $"WantedBy=tavms-{instance.Slot}.target",
+    ]);
+  }
+
+  private const string PrivateTmpVariable = "TAVMS_BACKUP_PRIVATE_TMP";
+
+  private static string RenderBackupPathUnit(InstanceStatePlan instance, RenderContext context)
+  {
+    var spool = context.Absolute(BackupSpoolPath(instance));
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS {instance.Slot} local backup task request watcher",
+      $"PartOf=tavms-{instance.Slot}.target",
+      "",
+      "[Path]",
+      $"PathExistsGlob={spool}/req-*.json",
+      $"Unit={BackupUnitName(instance)}.service",
+      "",
+      "[Install]",
+      $"WantedBy=tavms-{instance.Slot}.target",
+    ]);
+  }
+
+  private static string RenderBackupCommandScript(InstanceStatePlan instance, RenderContext context)
+  {
+    var prefix = context.InstallPrefix.TrimEnd('/');
+    var spool = context.Absolute(BackupSpoolPath(instance));
+    return RenderText.Join([
+      "#!/bin/sh",
+      $"# Dispatches one backup task request for slot {instance.Slot} to the dedicated task unit.",
+      $"exec {ShellQuote(prefix + "/ta-install")} dispatch --spool {ShellQuote(spool)} -- \"$@\"",
+    ]);
+  }
+
   private static string RenderInstanceTarget(
     InstallationPlan plan, InstanceStatePlan instance, IReadOnlyList<string> unitNames)
   {
     var id = plan.InstallationId;
-    var all = unitNames.Append(FirewallUnitName(instance)).Select(n => n + ".service").ToList();
+    var all = unitNames.Select(n => n + ".service").ToList();
+    if (instance.Role == "site") all.Add(BackupUnitName(instance) + ".path");
+    all.Add(FirewallUnitName(instance) + ".service");
     return RenderText.Join([
       "[Unit]",
       $"Description=TreeAlarm VMS slot {instance.Slot} ({instance.Key})",
@@ -647,15 +733,26 @@ public sealed class SystemdRenderer : IPlatformRenderer
   }
 
   private static string RenderInstanceInstall(
-    InstanceStatePlan instance, RenderContext context, IReadOnlyList<string> unitNames)
+    InstallationPlan plan, InstanceStatePlan instance, RenderContext context, IReadOnlyList<string> unitNames)
   {
     var dir = context.Absolute($"instances/{instance.Slot}/systemd");
     var root = context.Absolute($"instances/{instance.Slot}");
     var instancesDir = context.Absolute("instances");
     var rootDir = context.Root.TrimEnd('/', '\\');
     var user = instance.Names["osUser"];
-    var all = unitNames.Append(FirewallUnitName(instance))
-      .Concat([$"tavms-{instance.Slot}.target"]).ToList();
+    var site = instance.Role == "site";
+    var backupUser = BackupTaskUser(instance);
+    var installationDir = context.Absolute($"installations/{plan.InstallationId}");
+    var infraConfig = context.Absolute($"installations/{plan.InstallationId}/infrastructure/config");
+    var config = context.Absolute(instance.Paths["config"]);
+    var components = context.Absolute(instance.Paths["components"]);
+    var daprDir = Path.GetDirectoryName(components)!.Replace('\\', '/');
+    var secrets = context.Absolute(instance.Paths["secrets"]);
+    var spool = context.Absolute(BackupSpoolPath(instance));
+    var all = unitNames.Select(n => n + ".service").ToList();
+    if (site) all.Add(BackupUnitName(instance) + ".path");
+    all.Add(FirewallUnitName(instance) + ".service");
+    all.Add($"tavms-{instance.Slot}.target");
     var enable = string.Join(' ', all);
     var lines = new List<string>
     {
@@ -663,17 +760,70 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"# Installs slot {instance.Slot} ({instance.Key}) as systemd units. Run as root.",
       "set -eu",
       $"USER={ShellQuote(user)}",
+    };
+    if (site)
+    {
+      lines.Add($"BACKUP_USER={ShellQuote(backupUser)}");
+      lines.Add($"BACKUP_GROUP={ShellQuote(backupUser)}");
+    }
+    lines.AddRange([
       // The slot user owns only its own tree; ancestors are execute-only for it (ACL), never
       // readable or listable, so another slot or local account cannot enter.
       $"chmod 0700 {ShellQuote(rootDir)} {ShellQuote(instancesDir)} 2>/dev/null || true",
-    };
+    ]);
     lines.AddRange(GrantTraverseLines());
+    if (site)
+    {
+      lines.AddRange([
+        "getent group \"$BACKUP_GROUP\" >/dev/null || groupadd --system \"$BACKUP_GROUP\"",
+        "id -u \"$BACKUP_USER\" >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin -g \"$BACKUP_GROUP\" \"$BACKUP_USER\"",
+      ]);
+    }
     lines.AddRange([
       "id -u \"$USER\" >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin \"$USER\"",
       $"grant_traverse \"$USER\" {ShellQuote(instancesDir)}",
       $"chown -R \"$USER:$USER\" {ShellQuote(root)}",
       $"chmod 0700 {ShellQuote(root)}",
-      $"install -m 0644 {ShellQuote(dir)}/*.service {ShellQuote(dir)}/*.target /etc/systemd/system/",
+    ]);
+    if (site)
+    {
+      lines.AddRange([
+        // The slot keeps ownership of its process tree; the backup group may only pass through.
+        $"chgrp {ShellQuote(backupUser)} {ShellQuote(root)}",
+        $"chmod 0710 {ShellQuote(root)}",
+        // Secrets belong to the backup task user, read-only: no service reads this directory
+        // directly (services get their values in their own env/component files), and VmsSingleton
+        // never gains access to them.
+        $"chown -R {ShellQuote(backupUser + ":" + backupUser)} {ShellQuote(secrets)}",
+        $"chmod -R u=rX,go= {ShellQuote(secrets)}",
+        // Settings and Dapr components stay owned by the slot, group-readable by the backup task.
+        $"chgrp -R {ShellQuote(backupUser)} {ShellQuote(config)} {ShellQuote(components)}",
+        $"chmod -R g+rX,o-rwx {ShellQuote(config)} {ShellQuote(components)}",
+        $"chgrp {ShellQuote(backupUser)} {ShellQuote(daprDir)}",
+        $"chmod g+x {ShellQuote(daprDir)}",
+        // Shared request/result spool between the slot user (dispatcher) and the backup user.
+        $"install -d -m 2770 -o \"$USER\" -g \"$BACKUP_GROUP\" {ShellQuote(spool)}",
+        // The installation manifest and its infrastructure settings are read-only to the task
+        // user through its own group; the root tree itself is never opened to the slot user.
+        $"grant_traverse \"$BACKUP_USER\" {ShellQuote(installationDir)}",
+        $"if [ -f {ShellQuote(installationDir + "/manifest.json")} ]; then",
+        $"  chgrp \"$BACKUP_GROUP\" {ShellQuote(installationDir + "/manifest.json")}",
+        $"  chmod 0640 {ShellQuote(installationDir + "/manifest.json")}",
+        "fi",
+        $"if [ -d {ShellQuote(infraConfig)} ]; then",
+        $"  grant_traverse \"$BACKUP_USER\" {ShellQuote(infraConfig)}",
+        $"  chgrp -R \"$BACKUP_GROUP\" {ShellQuote(infraConfig)}",
+        $"  chmod -R g+rX,o-rwx {ShellQuote(infraConfig)}",
+        "fi",
+        $"install -D -m 0755 {ShellQuote(dir + "/" + BackupCommandScriptName(instance))} {ShellQuote(InstalledBackupCommandPath(instance.Slot))}",
+        $"install -m 0644 {ShellQuote(dir)}/*.service {ShellQuote(dir)}/*.path {ShellQuote(dir)}/*.target /etc/systemd/system/",
+      ]);
+    }
+    else
+    {
+      lines.Add($"install -m 0644 {ShellQuote(dir)}/*.service {ShellQuote(dir)}/*.target /etc/systemd/system/");
+    }
+    lines.AddRange([
       "systemctl daemon-reload",
       $"systemctl enable {enable}",
       $"systemctl start tavms-{instance.Slot}.target",
