@@ -177,6 +177,23 @@ check "mediamtx ta4 accepts only its own account" test \
   "$(curl -s -o /dev/null -w '%{http_code}' -u "read-ta2:$RD2" "http://127.0.0.1:$A4/v3/config/global/get")" = 401
 check "mediamtx instances use different ports" test "$A2" != "$A4"
 
+# Netns owner loss: removing the holder container and recreating the group brings the contour
+# back without touching its bind-mounted data (the marker must survive the recreation).
+marker="$WORK/root/instances/ta2/data/netns-owner-loss.marker"
+mkdir -p "$(dirname "$marker")"
+echo keep > "$marker"
+owner=$(docker compose -f "$WORK/root/instances/ta2/compose.yml" ps -q "netns-ta2")
+[[ -n $owner ]] || fail "slot ta2 has no netns owner container"
+docker rm -f "$owner" >/dev/null
+docker compose -f "$WORK/root/instances/ta2/compose.yml" up -d --force-recreate "netns-ta2" "mediamtx-ta2" >/dev/null
+for _ in $(seq 1 40); do
+  [[ "$(curl -s -o /dev/null -w '%{http_code}' -u "read-ta2:$RD2" "http://127.0.0.1:$A2/v3/config/global/get")" = 200 ]] && break
+  sleep 0.5
+done
+check "recreated netns owner brings the contour's MediaMTX back" test \
+  "$(curl -s -o /dev/null -w '%{http_code}' -u "read-ta2:$RD2" "http://127.0.0.1:$A2/v3/config/global/get")" = 200
+check "recreating the group keeps the slot's data" test "$(cat "$marker")" = keep
+
 # MediaMTX disabled: the named-nodes fixture's west node gets no process, ports or Compose service.
 cat > "$WORK/named.json" <<'EOF'
 { "formatVersion": 1, "installationId": "pc-3", "instances": [

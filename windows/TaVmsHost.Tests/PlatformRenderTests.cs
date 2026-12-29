@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using TaVms.Install;
 
@@ -324,6 +325,51 @@ public sealed class PlatformRenderTests
     Assert.DoesNotContain("golden-", envConf);
     var pgConf = files[$"installations/{plan.InstallationId}/infrastructure/windows/tavms.conf"].Content;
     Assert.Contains($"port = {plan.Resources.Ports["postgres"]}", pgConf);
+  }
+
+  private static int CountOf(string text, string value)
+  {
+    var count = 0;
+    for (var index = text.IndexOf(value, StringComparison.Ordinal); index >= 0;
+         index = text.IndexOf(value, index + value.Length, StringComparison.Ordinal))
+      count++;
+    return count;
+  }
+
+  [Fact]
+  public void Compose_contour_shares_one_netns_and_publishes_only_operator_ports()
+  {
+    var plan = Plan("standalone");
+    var composeFiles = PlatformRenderers.For("compose").Render(plan, Context("compose"))
+      .ToDictionary(f => f.RelativePath);
+    foreach (var instance in plan.Instances)
+    {
+      var compose = composeFiles[ComposeRenderer.InstanceComposePath(instance.Slot)].Content;
+      var netns = ComposeRenderer.NetnsName(instance);
+      Assert.Contains($"  {netns}:", compose);
+      Assert.Contains("    networks: [contour, infra]", compose);
+      Assert.Equal(1, Regex.Matches(compose, @"^    ports:$", RegexOptions.Multiline).Count);
+      var members = instance.Services.Count * 2
+        + (instance.Role == "site" ? 1 : 0)
+        + (instance.Role == "node" && instance.MediaMtx ? 1 : 0)
+        + (instance.Services.Any(s => s.Placement) && instance.Ports.ContainsKey("placement.grpc") ? 1 : 0);
+      Assert.Equal(members, CountOf(compose, $"network_mode: \"service:{netns}\""));
+      // The SQLite resolver is mounted only by this contour's sidecars, never by apps or another slot.
+      Assert.Equal(instance.Services.Count,
+        CountOf(compose, $"instances/{instance.Slot}/dapr:/dapr-state:rw"));
+      Assert.Equal(instance.Services.Count,
+        CountOf(compose, "--dapr-internal-grpc-listen-address"));
+      Assert.DoesNotContain("http://keycloak-", compose);
+      Assert.Equal(instance.Role == "site" ? 1 : 0, CountOf(compose, $"  keycloak-{instance.Slot}:"));
+      Assert.Equal(instance.Role == "node" && instance.MediaMtx ? 1 : 0,
+        CountOf(compose, $"  mediamtx-{instance.Slot}:"));
+    }
+    var site = plan.Instances.Single(i => i.Role == "site");
+    var node = plan.Instances.Single(i => i.Role == "node");
+    var siteCompose = composeFiles[ComposeRenderer.InstanceComposePath(site.Slot)].Content;
+    var nodeCompose = composeFiles[ComposeRenderer.InstanceComposePath(node.Slot)].Content;
+    Assert.DoesNotContain("placement-", siteCompose);
+    Assert.Contains($"placement-{node.Slot}:", nodeCompose);
   }
 
   [Fact]
