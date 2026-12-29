@@ -104,6 +104,8 @@ public static class InstallationApplier
       if (planned.Plan.Legacy)
         throw new ManifestException(
           "the legacy layout is imported for dry-run only in 47a; the working install continues to run through its existing entry points");
+      HostPreflight.Check(planned.Plan, effective, new PreflightOptions(
+        Root: root, CheckPlatformBinaries: false, CheckRootWritable: true));
       installationId = planned.Plan.InstallationId;
       stagingRel = $"installations/{installationId}/staging/{operationId}";
 

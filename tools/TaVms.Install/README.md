@@ -7,9 +7,12 @@ Shared library and CLI for describing, reserving and materializing product insta
 ta-install validate <manifest.json>
 ta-install plan <manifest.json> [--registry <dir>] [--host <name>] [--import-legacy] [--check-host-ports]
 ta-install apply <manifest.json> --root <dir> [--registry <dir>] [--provision] [--no-check-host-ports] [--base-env <file>]
+ta-install preflight <manifest.json> --root <dir>
+                   [--platform compose|systemd|kubernetes|windows] [--install-prefix <dir>]
+                   [--registry <dir>] [--host <name>] [--import-legacy] [--check-host-ports]
 ta-install render <manifest.json> --platform compose|systemd|kubernetes|windows --root <dir>
                    [--out <dir>] [--registry <dir>] [--host <name>] [--base-env <file>] [--assets <dir>]
-                   [--install-prefix <dir>] [--apply] [--validate] [--link-fixture <dir>]
+                   [--install-prefix <dir>] [--apply] [--validate] [--check-host] [--link-fixture <dir>]
 ta-install recover --root <dir> [--registry <dir>]
 ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
 ta-install reserve-instance-ports --ports-file <ports.json> --owner <owner> --apps a,b
@@ -41,6 +44,40 @@ installation before an existing file is replaced. An ambiguous auto-name is refu
 `reserve-instance-ports --udp-ports` reserves fixed adapter UDP ports (BACnet/IP `0xBAC1` =
 47809) per owner in the same registry; block allocation checks both TCP and UDP OS exclusion
 ranges.
+
+## Host preflight
+
+An optional `requirements` object in the manifest declares what the host must have before any
+change (`validate` checks the shape):
+
+```json
+{
+  "formatVersion": 1, "profile": "node",
+  "requirements": {
+    "freeDiskBytes": 1073741824,
+    "executables": ["nft", "bin/extra-tool"],
+    "hardware": ["dri"]
+  }
+}
+```
+
+- `freeDiskBytes`: free space required on the filesystem of `--root`; the check names the
+  existing ancestor checked, available and required bytes and the installation owner.
+- `executables`: a bare command name is looked up in `PATH`; a path is relative to `--root` or
+  absolute. The target must exist and be executable.
+- `hardware`: `dri`/`vaapi`/`qsv` need an accessible Linux `/dev/dri/renderD*`; `nvidia`/`nvenc`
+  accept `/dev/nvidia0` or `nvidia-smi`; `gpu` accepts either; `media-foundation` is Windows-only;
+  a path (absolute or relative to `--root`) requires an existing, read/write-accessible device.
+
+The same checks also verify that the nearest existing ancestor of `--root` is writable. `plan`,
+`apply` and `render` run the manifest requirements before any side effect (for `plan` a disk
+reserve requires `--root`); `apply` also checks root writability before reserving anything.
+`preflight` runs them explicitly without writing, and with `--platform` also checks platform
+binaries: `systemd` verifies the service executables and infrastructure binaries under
+`--install-prefix` (PostgreSQL, RabbitMQ, Dapr, MediaMTX, Keycloak/JRE, `ta-install`,
+`scripts/prepare-databases.sh`); `compose` verifies `docker` in `PATH`. `render --check-host`
+runs the same platform checks before writing. Failures are reported together, each naming the
+installation, service or infrastructure owner.
 
 The default host registry is `%ProgramData%\TreeAlarm\Registry` on Windows and
 `/var/lib/treealarm/registry` on Linux; `TAVMS_REGISTRY_DIR` overrides it for tests and

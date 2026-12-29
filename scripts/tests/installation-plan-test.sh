@@ -210,6 +210,92 @@ check "parallel render leaves one consistent installation" bash -c \
   "test \"\$(jq '.installations | length' '$PREG/registry.json')\" = 1 && \
    test -f \"\$(find '$PROOT/installations' -name manifest.json | head -n1)\""
 
+# Preflight (A5 p.2): disk reserve, executables, hardware and platform binaries.
+PREG="$WORK/reg-preflight"
+PROOT="$WORK/preflight-root"
+cat > "$WORK/pf-missing.json" <<EOF
+{
+  "formatVersion": 1,
+  "installationId": "pc-pf",
+  "profile": "site",
+  "requirements": {
+    "freeDiskBytes": 9223372036854775807,
+    "executables": ["/nonexistent/preflight-tool"],
+    "hardware": ["/nonexistent/preflight-device"]
+  }
+}
+EOF
+set +e
+"${CLI[@]}" preflight "$WORK/pf-missing.json" --root "$PROOT" --registry "$PREG" --host host \
+  > "$WORK/pf-missing.out" 2>&1
+pf_status=$?
+set -e
+check "preflight refuses unmet disk, executable and hardware requirements" test "$pf_status" -ne 0
+check "preflight names the installation owner" grep -q "installation 'pc-pf'" "$WORK/pf-missing.out"
+check "preflight reports the disk shortfall" grep -q "bytes free" "$WORK/pf-missing.out"
+check "preflight names the missing executable" grep -q "/nonexistent/preflight-tool" "$WORK/pf-missing.out"
+check "preflight names the missing hardware" grep -q "/nonexistent/preflight-device" "$WORK/pf-missing.out"
+check "refused preflight creates no root or registry" bash -c \
+  "test ! -e '$PROOT' && test ! -e '$PREG/registry.json'"
+
+cat > "$WORK/pf-ok.json" <<EOF
+{
+  "formatVersion": 1,
+  "installationId": "pc-pf",
+  "profile": "site",
+  "requirements": {
+    "freeDiskBytes": 1,
+    "executables": ["sh"],
+    "hardware": ["$WORK/pf-device"]
+  }
+}
+EOF
+printf 'device\n' > "$WORK/pf-device"
+"${CLI[@]}" preflight "$WORK/pf-ok.json" --root "$PROOT" --registry "$PREG" --host host > "$WORK/pf-ok.out"
+check "preflight accepts met disk, executable and hardware requirements" \
+  grep -q '"ok": true' "$WORK/pf-ok.out"
+check "successful preflight creates no root" test ! -e "$PROOT"
+
+set +e
+"${CLI[@]}" plan "$WORK/pf-ok.json" --registry "$PREG" --host host > "$WORK/pf-plan.out" 2>&1
+pf_plan_status=$?
+"${CLI[@]}" render "$WORK/pf-missing.json" --root "$PROOT" --registry "$PREG" \
+  --host host --platform compose --assets init_files --apply > "$WORK/pf-render.out" 2>&1
+pf_render_status=$?
+"${CLI[@]}" render "$WORK/pf-ok.json" --root "$PROOT" --registry "$PREG" \
+  --host host --platform systemd --install-prefix "$WORK/empty-prefix" --check-host \
+  > "$WORK/pf-systemd-render.out" 2>&1
+pf_systemd_status=$?
+set -e
+check "plan with a disk requirement needs --root" test "$pf_plan_status" -ne 0
+check "plan names the missing --root" grep -q -- "--root is required" "$WORK/pf-plan.out"
+check "render --apply refuses unmet requirements before creating anything" test "$pf_render_status" -ne 0
+check "render refusal names the missing executable" grep -q "/nonexistent/preflight-tool" "$WORK/pf-render.out"
+check "render --check-host checks platform binaries" test "$pf_systemd_status" -ne 0
+check "missing platform binary is named" grep -q "pgsql/bin/postgres" "$WORK/pf-systemd-render.out"
+check "refused render creates no root or registry" bash -c \
+  "test ! -e '$PROOT' && test ! -e '$PREG/registry.json'"
+
+SITE_PREFIX="$WORK/site-prefix"
+for file in \
+  pgsql/bin/postgres pgsql/bin/initdb pgsql/bin/psql pgsql/bin/pg_isready \
+  rabbitmq/sbin/rabbitmq-server dapr/daprd \
+  keycloak/bin/kc.sh jre/bin/java ta-install \
+  dotnet/VmsCfg/VmsCfg dotnet/VmsMap/VmsMap dotnet/VmsUtils/VmsUtils \
+  dotnet/VmsSingleton/VmsSingleton dotnet/VmsPtzTrackingSingleton/VmsPtzTrackingSingleton \
+  dotnet/VmsLogger/VmsLogger dotnet/web_srv.Server/web_srv.Server; do
+  mkdir -p "$SITE_PREFIX/$(dirname "$file")"
+  printf '#!/bin/sh\n' > "$SITE_PREFIX/$file"
+  chmod +x "$SITE_PREFIX/$file"
+done
+mkdir -p "$SITE_PREFIX/scripts"
+printf '#!/bin/sh\n' > "$SITE_PREFIX/scripts/prepare-databases.sh"
+"${CLI[@]}" preflight "$WORK/pf-ok.json" --root "$PROOT" --registry "$PREG" --host host \
+  --platform systemd --install-prefix "$SITE_PREFIX" > "$WORK/pf-systemd.out"
+check "preflight accepts a complete systemd prefix for a site" grep -q '"ok": true' "$WORK/pf-systemd.out"
+check "preflight creates no root or registry" bash -c \
+  "test ! -e '$PROOT' && test ! -e '$PREG/registry.json'"
+
 if [[ $failures -ne 0 ]]; then
   echo "$failures check(s) failed" >&2
   exit 1

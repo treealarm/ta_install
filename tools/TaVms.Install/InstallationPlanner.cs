@@ -169,6 +169,7 @@ public static class InstallationPlanner
       InstallationId = installationId,
       Profile = input.Profile,
       Instances = normalizedInstances,
+      Requirements = input.Requirements,
       Resources = new InstallationResources
       {
         Profile = plan.Profile,

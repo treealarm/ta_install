@@ -26,6 +26,14 @@ public static class ManifestValidation
     if (manifest.InstallationId is { Length: > 0 } installationId)
       Slug.Require(installationId, "installationId");
 
+    if (manifest.Requirements is { } requirements)
+    {
+      if (requirements.FreeDiskBytes is <= 0)
+        throw new ManifestException("requirements.freeDiskBytes must be a positive byte count");
+      ValidateRequirementList(requirements.Executables, "requirements.executables");
+      ValidateRequirementList(requirements.Hardware, "requirements.hardware");
+    }
+
     if (manifest.Instances is { Count: > 0 } instances)
     {
       var names = new HashSet<(string, string)>();
@@ -53,6 +61,16 @@ public static class ManifestValidation
     else if (manifest.Profile is not { Length: > 0 })
     {
       throw new ManifestException("the manifest names neither a profile nor instances");
+    }
+  }
+
+  private static void ValidateRequirementList(List<string>? values, string what)
+  {
+    if (values is null) return;
+    for (var index = 0; index < values.Count; index++)
+    {
+      if (string.IsNullOrWhiteSpace(values[index]))
+        throw new ManifestException($"{what}[{index}] is empty");
     }
   }
 }

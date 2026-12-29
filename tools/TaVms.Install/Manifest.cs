@@ -18,6 +18,19 @@ public sealed class ManifestDocument
 
   /// <summary>Installation-wide resources (the shared local PostgreSQL and RabbitMQ).</summary>
   public InstallationResources? Resources { get; set; }
+
+  /// <summary>Optional host resources the installation needs before any change is made.</summary>
+  public HostRequirements? Requirements { get; set; }
+}
+
+/// <summary>Host requirements checked before any side effect: free disk space on the root's
+/// filesystem, executables (a command name in PATH or a path relative to the root) and hardware
+/// capabilities (dri, vaapi, qsv, nvidia, gpu, media-foundation, or a device path).</summary>
+public sealed class HostRequirements
+{
+  public long? FreeDiskBytes { get; set; }
+  public List<string>? Executables { get; set; }
+  public List<string>? Hardware { get; set; }
 }
 
 /// <summary>One instance in the manifest. On input only Role, LocalName and MediaMtx are read;

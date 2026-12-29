@@ -60,10 +60,15 @@ try
       var registry = HostRegistry.Load(registryDir);
       var hostName = options.GetValueOrDefault("host") ?? Environment.MachineName;
       var legacy = options.ContainsKey("import-legacy") || manifest.Instances?.Any(i => i.Legacy == true) == true;
+      var planRoot = options.TryGetValue("root", out var planRootValue)
+        ? Path.GetFullPath(planRootValue)
+        : null;
       var result = InstallationPlanner.Plan(manifest, registry, new PlannerOptions(
         hostName, LegacyImport: legacy, AllowExistingInstallation: options.ContainsKey("allow-existing"),
         PortPolicy: PortPolicy.FromHost(), CheckHostPorts: options.ContainsKey("check-host-ports"),
-        Root: options.TryGetValue("root", out var planRoot) ? Path.GetFullPath(planRoot) : null));
+        Root: planRoot));
+      HostPreflight.Check(result.Plan, result.Manifest ?? manifest, new PreflightOptions(
+        Root: planRoot, CheckPlatformBinaries: false, CheckRootWritable: false));
       Console.Write(PlanJson.Write(result.Plan));
       return 0;
     }
@@ -117,7 +122,7 @@ try
         throw new ManifestException(
           "usage: ta-install render <manifest.json> --platform compose|systemd|kubernetes|windows --root <dir> " +
           "[--out <dir>] [--registry <dir>] [--host <name>] [--base-env <file>] [--assets <dir>] " +
-          "[--install-prefix <dir>] [--apply] [--check-host-ports] [--link-fixture <dir>]");
+          "[--install-prefix <dir>] [--apply] [--check-host-ports] [--check-host] [--link-fixture <dir>]");
       var platform = options.GetValueOrDefault("platform")
         ?? throw new ManifestException("--platform is required for render: compose, systemd, kubernetes or windows");
       var root = options.TryGetValue("root", out var rootValue)
@@ -141,7 +146,9 @@ try
       var hostName = options.GetValueOrDefault("host") ?? Environment.MachineName;
       var legacyImport = manifest.Instances?.Any(i => i.Legacy == true) == true;
       var checkHostPorts = options.ContainsKey("check-host-ports");
+      var checkHost = options.ContainsKey("check-host");
       var apply = options.ContainsKey("apply");
+      var installPrefix = options.GetValueOrDefault("install-prefix") ?? "/opt/treealarm/vms";
       var store = new SecretStore(root);
       var baseEnv = options.TryGetValue("base-env", out var baseEnvPath) ? ReadEnvFile(baseEnvPath) : null;
       var assetsDir = PlatformRenderers.FindAssetsDir(options.GetValueOrDefault("assets"));
@@ -168,6 +175,9 @@ try
         var dryPlan = InstallationPlanner.Plan(manifest, HostRegistry.Load(registryDir), new PlannerOptions(
           hostName, LegacyImport: legacyImport, AllowExistingInstallation: true,
           PortPolicy: PortPolicy.FromHost(), CheckHostPorts: checkHostPorts, Root: root));
+        HostPreflight.Check(dryPlan.Plan, dryPlan.Manifest ?? manifest, new PreflightOptions(
+          Root: root, Platform: checkHost ? platform : null, InstallPrefix: installPrefix,
+          CheckPlatformBinaries: checkHost, CheckRootWritable: false));
         Console.WriteLine(JsonSerializer.Serialize(new
         {
           platform,
@@ -203,6 +213,9 @@ try
           PortPolicy: PortPolicy.FromHost(),
           CheckHostPorts: checkHostPorts,
           Root: root));
+        HostPreflight.Check(planResult.Plan, current, new PreflightOptions(
+          Root: root, Platform: checkHost ? platform : null, InstallPrefix: installPrefix,
+          CheckPlatformBinaries: checkHost, CheckRootWritable: true));
         if (apply)
         {
           ServiceMaterializer.EnsureSecrets(planResult.Plan, store);
@@ -259,6 +272,45 @@ try
           services = i.Services.Count,
         }),
         files = files.Select(f => f.RelativePath),
+      }, new JsonSerializerOptions { WriteIndented = true }));
+      return 0;
+    }
+
+    case "preflight":
+    {
+      if (positional.Count != 2)
+        throw new ManifestException(
+          "usage: ta-install preflight <manifest.json> --root <dir> [--platform compose|systemd|kubernetes|windows] " +
+          "[--install-prefix <dir>] [--registry <dir>] [--host <name>] [--import-legacy] [--check-host-ports]");
+      var manifest = ManifestReader.ParseFile(positional[1]);
+      ManifestValidation.ValidateDeclaration(manifest);
+      var root = options.TryGetValue("root", out var rootValue)
+        ? InstallationApplier.CanonicalRoot(rootValue)
+        : throw new ManifestException("--root is required for preflight");
+      var platform = options.GetValueOrDefault("platform");
+      if (platform is not null && platform is not ("compose" or "systemd" or "kubernetes" or "windows"))
+        throw new ManifestException(
+          $"unknown platform '{platform}': expected compose, systemd, kubernetes or windows");
+      var registryDir = RegistryDir(options);
+      var registry = HostRegistry.Load(registryDir);
+      var hostName = options.GetValueOrDefault("host") ?? Environment.MachineName;
+      var legacy = options.ContainsKey("import-legacy") ||
+                   manifest.Instances?.Any(i => i.Legacy == true) == true;
+      var planResult = InstallationPlanner.Plan(manifest, registry, new PlannerOptions(
+        hostName, LegacyImport: legacy, AllowExistingInstallation: true,
+        PortPolicy: PortPolicy.FromHost(), CheckHostPorts: options.ContainsKey("check-host-ports"),
+        Root: root));
+      HostPreflight.Check(planResult.Plan, planResult.Manifest, new PreflightOptions(
+        Root: root, Platform: platform,
+        InstallPrefix: options.GetValueOrDefault("install-prefix") ?? "/opt/treealarm/vms",
+        CheckPlatformBinaries: platform is not null, CheckRootWritable: true));
+      Console.WriteLine(JsonSerializer.Serialize(new
+      {
+        ok = true,
+        installationId = planResult.Plan.InstallationId,
+        profile = planResult.Plan.Profile,
+        root,
+        platform,
       }, new JsonSerializerOptions { WriteIndented = true }));
       return 0;
     }
@@ -475,6 +527,10 @@ static void Usage()
                         [--out <dir>] [--apply] [--validate] [--base-env <file>] [--assets <dir>]
                         [--install-prefix <dir>] [--registry <dir>] [--host <name>]
                         [--link-fixture <dir>] (plan 47c test fixture, compose only)
+      ta-install preflight <manifest.json> --root <dir>
+                        [--platform compose|systemd|kubernetes|windows]
+                        [--install-prefix <dir>] [--registry <dir>] [--host <name>]
+                        [--import-legacy] [--check-host-ports]
       ta-install recover --root <dir> [--registry <dir>]
       ta-install backup --root <dir> --installation <id> --target <dir> --period <key>
       ta-install restore --root <dir> --installation <id> --bundle <file> --recovery-key-file <file>
