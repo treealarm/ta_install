@@ -176,8 +176,15 @@ components). Writing requires an active registered installation as described abo
   provisioning.
 - **kubernetes**: one manifest file per namespace with Namespace, Secrets, PVCs, Services,
   Deployments (+ Dapr annotations), Dapr Component CRs, a default-deny NetworkPolicy and explicit
-  allows; `render` validates the rendered structure and fails on duplicate/missing references or
-  a MediaMTX toggle mismatch. `--validate` is accepted for clarity.
+  allows; the Keycloak Deployment mounts its generated realm from the `keycloak-realm` Secret
+  (`secret.secretName`, key `realm.json`). `render` validates the rendered resource graph without
+  a cluster: document shape, duplicates, MediaMTX toggle, and every reference's type, namespace,
+  name and key — Secret/ConfigMap `secretKeyRef`/`configMapKeyRef`/`secretRef`/`configMapRef` and
+  volume sources, PVC claims, volumeMounts and their `subPath` keys, Dapr token-secret annotations
+  and app-id Services, Service selectors and target ports, cluster-local DNS Service/port
+  references and NetworkPolicy namespace/pod selectors. `--validate` is accepted for clarity;
+  `scripts/tests/installation-kubernetes-test.sh` checks the render and imports the rendered
+  realm into Keycloak in an isolated container network.
 - **windows**: `instances/<slot>/windows/instance.json` facts for `TaVmsHost` and the installer
   scripts, `installations/<id>/infrastructure/windows/*` with PostgreSQL config and the RabbitMQ
   `rabbitmq-env-conf.bat` (separate Erlang node name, distribution/EPMD ports, base directory).

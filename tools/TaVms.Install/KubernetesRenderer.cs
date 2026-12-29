@@ -378,8 +378,8 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
                 readOnly: true
             volumes:
             - name: realm
-              configMap:
-                name: keycloak-realm
+              secret:
+                secretName: keycloak-realm
       """.ReplaceLineEndings("\n");
   }
 
@@ -824,127 +824,10 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     ?? throw new ManifestException(
       $"secret '{relativePath}' is missing under {context.Root}: run apply/materialize before rendering Kubernetes Secrets");
 
-  /// <summary>Structural validation of rendered manifests: every document has apiVersion, kind and
-  /// a DNS-label name; namespaced documents carry a namespace; no duplicate object; every
-  /// secretKeyRef/secretRef/claimName points at an object of the same namespace; every namespace
-  /// has a default-deny NetworkPolicy; a slot with mediaMtx disabled renders no MediaMTX objects
-  /// and a mediaMtx-enabled node renders them.</summary>
-  public static IReadOnlyList<string> Validate(IReadOnlyList<RenderedFile> files, InstallationPlan plan)
-  {
-    var errors = new List<string>();
-    var seen = new HashSet<string>(StringComparer.Ordinal);
-    var objects = new List<KubeObject>();
-    foreach (var file in files)
-    {
-      foreach (var raw in file.Content.ReplaceLineEndings("\n").Split("\n---\n"))
-      {
-        var doc = raw.Trim('\n');
-        if (doc.Length == 0) continue;
-        var apiVersion = Field(doc, "apiVersion");
-        var kind = Field(doc, "kind");
-        var name = NestedField(doc, "metadata", "name");
-        var ns = NestedField(doc, "metadata", "namespace");
-        if (apiVersion is null) errors.Add($"{file.RelativePath}: a document has no apiVersion");
-        if (kind is null) { errors.Add($"{file.RelativePath}: a document has no kind"); continue; }
-        if (name is null) { errors.Add($"{file.RelativePath}: {kind} has no metadata.name"); continue; }
-        if (!DnsLabel().IsMatch(name))
-          errors.Add($"{file.RelativePath}: {kind} name '{name}' is not a DNS label");
-        if (kind != "Namespace" && ns is null)
-          errors.Add($"{file.RelativePath}: {kind}/{name} has no namespace");
-        if (ns is not null && !DnsLabel().IsMatch(ns))
-          errors.Add($"{file.RelativePath}: namespace '{ns}' is not a DNS label");
-        var key = $"{kind}/{ns ?? ""}/{name}";
-        if (!seen.Add(key)) errors.Add($"{file.RelativePath}: duplicate {key}");
-        foreach (Match top in TopLevelKeyPattern().Matches(doc))
-        {
-          var topKey = top.Groups[1].Value;
-          if (topKey is not ("apiVersion" or "kind" or "metadata" or "spec" or "type" or "data" or "stringData"))
-            errors.Add($"{file.RelativePath}: {kind}/{name} has a top-level key '{topKey}' outside spec");
-        }
-        objects.Add(new KubeObject(kind, ns ?? "", name, doc));
-      }
-    }
-
-    var secretsByNs = objects.Where(o => o.Kind == "Secret")
-      .GroupBy(o => o.Namespace).ToDictionary(g => g.Key, g => g.Select(o => o.Name).ToHashSet());
-    var pvcsByNs = objects.Where(o => o.Kind == "PersistentVolumeClaim")
-      .GroupBy(o => o.Namespace).ToDictionary(g => g.Key, g => g.Select(o => o.Name).ToHashSet());
-
-    foreach (var obj in objects.Where(o => o.Kind != "Namespace"))
-    {
-      foreach (Match match in SecretRefPattern().Matches(obj.Yaml))
-      {
-        var secretName = match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value;
-        if (!secretsByNs.TryGetValue(obj.Namespace, out var secrets) || !secrets.Contains(secretName))
-          errors.Add($"{obj.Kind}/{obj.Name} references missing Secret '{secretName}' in '{obj.Namespace}'");
-      }
-      foreach (Match match in ClaimPattern().Matches(obj.Yaml))
-      {
-        var claim = match.Groups[1].Value;
-        if (!pvcsByNs.TryGetValue(obj.Namespace, out var pvcs) || !pvcs.Contains(claim))
-          errors.Add($"{obj.Kind}/{obj.Name} references missing PersistentVolumeClaim '{claim}' in '{obj.Namespace}'");
-      }
-    }
-
-    var namespaces = objects.Where(o => o.Kind == "Namespace").Select(o => o.Name).ToHashSet();
-    foreach (var ns in namespaces)
-    {
-      if (!objects.Any(o => o.Namespace == ns && o.Kind == "NetworkPolicy" && o.Name == "default-deny"))
-        errors.Add($"namespace '{ns}' has no default-deny NetworkPolicy");
-    }
-    foreach (var instance in plan.Instances)
-    {
-      var ns = InstanceNamespace(plan, instance);
-      foreach (var kind in new[] { "Namespace", "Secret", "Service", "NetworkPolicy" })
-      {
-        if (!objects.Any(o => o.Kind == kind && (kind == "Namespace" ? o.Name == ns : o.Namespace == ns)))
-          errors.Add($"instance {instance.Key}: namespace '{ns}' renders no {kind}");
-      }
-      if (!objects.Any(o => o.Namespace == ns && o.Kind == "PersistentVolumeClaim"))
-        errors.Add($"instance {instance.Key}: namespace '{ns}' renders no PersistentVolumeClaim");
-      var mediaMtxObjects = objects.Where(o => o.Namespace == ns &&
-        (o.Name.StartsWith($"mediamtx-{instance.Slot}", StringComparison.Ordinal))).ToList();
-      if (instance.MediaMtx && mediaMtxObjects.Count == 0)
-        errors.Add($"instance {instance.Key}: mediaMtx is enabled but no MediaMTX manifest was rendered");
-      if (!instance.MediaMtx && mediaMtxObjects.Count > 0)
-        errors.Add($"instance {instance.Key}: mediaMtx is disabled but MediaMTX manifests were rendered");
-    }
-
-    if (errors.Count > 0)
-      throw new ManifestException("kubernetes manifest validation failed:\n  " + string.Join("\n  ", errors));
-    return errors;
-  }
-
-  private static string? Field(string doc, string name)
-  {
-    var match = Regex.Match(doc, $@"^{Regex.Escape(name)}:[ \t]*(.+?)[ \t]*$", RegexOptions.Multiline);
-    return match.Success ? Unquote(match.Groups[1].Value) : null;
-  }
-
-  private static string? NestedField(string doc, string map, string name)
-  {
-    var match = Regex.Match(doc,
-      $@"^{Regex.Escape(map)}:\r?\n(?:[ \t]+.*\r?\n)*?[ \t]+{Regex.Escape(name)}:[ \t]*(.+?)[ \t]*$",
-      RegexOptions.Multiline);
-    return match.Success ? Unquote(match.Groups[1].Value) : null;
-  }
-
-  private static string Unquote(string value) =>
-    value.Length >= 2 && value[0] == '"' && value[^1] == '"' ? value[1..^1] : value;
-
-  [GeneratedRegex(@"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", RegexOptions.CultureInvariant)]
-  private static partial Regex DnsLabel();
-
-  [GeneratedRegex(@"secretKeyRef:\r?\n\s+name:[ \t]*[""']?([^""'\s]+)|secretRef:\r?\n\s+name:[ \t]*[""']?([^""'\s]+)")]
-  private static partial Regex SecretRefPattern();
-
-  [GeneratedRegex(@"claimName:[ \t]*[""']?([^""'\s]+)")]
-  private static partial Regex ClaimPattern();
-
-  [GeneratedRegex(@"^([A-Za-z][A-Za-z0-9_.-]*):", RegexOptions.Multiline)]
-  private static partial Regex TopLevelKeyPattern();
-
-  private sealed record KubeObject(string Kind, string Namespace, string Name, string Yaml);
+  /// <summary>Structural and reference-graph validation of rendered manifests without a cluster.
+  /// The checks live in <see cref="KubernetesManifestValidator"/>.</summary>
+  public static IReadOnlyList<string> Validate(IReadOnlyList<RenderedFile> files, InstallationPlan plan) =>
+    KubernetesManifestValidator.Validate(files, plan);
 }
 
 /// <summary>Ensures the infrastructure admin secrets Kubernetes manifests carry actually exist
