@@ -126,7 +126,9 @@ for d, dirs, files in os.walk(root):
         dirs[:] = []
         continue
     for f in files:
-        if f.endswith(".env"):
+        if f.endswith(".env") or f == "keycloak-realm.json":
+            # Service env files and the materialized realm import carry resolved secrets by
+            # design; the realm file is owner-only and written under the slot's protected config.
             continue
         p = os.path.join(d, f)
         try:
