@@ -28,6 +28,17 @@ PKG=windows/installer/Package/Package.wxs
 check "no shared MajorUpgrade in Package.wxs" lacks "<MajorUpgrade" "$PKG"
 check "manual Upgrade/RemoveExistingProducts replaces MajorUpgrade" bash -c \
   "grep -q '<Upgrade ' '$PKG' && grep -q '<RemoveExistingProducts' '$PKG'"
+check "old-version detection covers the 0.x releases" python3 - <<'PY'
+import xml.etree.ElementTree as ET
+root = ET.parse("windows/installer/Package/Package.wxs").getroot()
+versions = [e for e in root.iter() if e.tag.endswith("UpgradeVersion") and e.get("Property") == "OLDERVERSIONDETECTED"]
+assert len(versions) == 1, versions
+v = versions[0]
+minimum = tuple(int(x) for x in v.get("Minimum").split("."))
+assert minimum <= (0, 1, 0), f"Minimum {v.get('Minimum')} does not cover 0.1.x releases"
+assert v.get("IncludeMinimum") == "yes" and v.get("IncludeMaximum") == "yes"
+assert v.get("Maximum") == "$(var.ProductVersion)"
+PY
 check "upgrades remove the old product regardless of slot mode" bash -c \
   "grep -q '<RemoveExistingProducts After=\"InstallInitialize\" Condition=\"OLDERVERSIONDETECTED AND NOT REMOVE\"' '$PKG' && ! grep -q 'RemoveExistingProducts.*NOT TAVMSSLOT' '$PKG'"
 check "slot properties are declared and secure" bash -c \

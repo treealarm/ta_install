@@ -31,7 +31,11 @@
          time. Same-version upgrades are allowed so two CI builds of one version replace each other. -->
     <Upgrade Id="B123BB74-D5F9-40DC-9EC2-AF3F5467A6C6">
       <UpgradeVersion Minimum="$(var.ProductVersion)" IncludeMinimum="no" OnlyDetect="yes" Property="NEWVERSIONDETECTED" />
-      <UpgradeVersion Minimum="1.0.0" Maximum="$(var.ProductVersion)" IncludeMinimum="yes" IncludeMaximum="yes" Property="OLDERVERSIONDETECTED" />
+      <!-- Minimum must include the 0.x releases: 1.0.0 made OLDERVERSIONDETECTED false for every
+           0.1.x upgrade, so the old product was not removed inside this transaction, the running
+           stack kept its files open (a restart was demanded) and the old bundle's uninstall then
+           stopped and removed the services the new version had just installed. -->
+      <UpgradeVersion Minimum="0.0.0" Maximum="$(var.ProductVersion)" IncludeMinimum="yes" IncludeMaximum="yes" Property="OLDERVERSIONDETECTED" />
     </Upgrade>
     <Launch Condition="NOT NEWVERSIONDETECTED"
             Message="A newer version of TreeAlarm VMS is already installed." />
