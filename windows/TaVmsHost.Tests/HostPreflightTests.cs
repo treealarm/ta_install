@@ -6,8 +6,11 @@ public sealed class HostPreflightTests : IDisposable
 {
   private const string HostName = "pc-01";
   private const string InstallationId = "pc-1";
-  private const string RootPath = "/preflight/root";
-  private const string ParentPath = "/preflight";
+  // Preflight canonicalizes paths with the host OS rules, which the analyzer stays on even when
+  // FakeHost simulates Linux, so the fixture root has to be a valid path on the test host.
+  private static readonly string ParentPath =
+    OperatingSystem.IsWindows() ? @"C:\preflight" : "/preflight";
+  private static readonly string RootPath = Path.Combine(ParentPath, "root");
   private const long FreeBytesOnParent = 1024;
   private const string Prefix = "/opt/treealarm/vms";
   private readonly string _work = Directory.CreateTempSubdirectory("tavms-preflight").FullName;
@@ -97,19 +100,23 @@ public sealed class HostPreflightTests : IDisposable
           "executables": ["tool", "bin/helper", "/opt/fixed/runner"]
         } }
       """);
-    var host = new FakeHost { Paths = { "/usr/bin", "/opt/bin" } };
+    var pathDir = OperatingSystem.IsWindows() ? @"C:\tools\bin" : "/usr/bin";
+    var optBin = OperatingSystem.IsWindows() ? @"C:\opt\bin" : "/opt/bin";
+    var fixedRunner = Path.GetFullPath("/opt/fixed/runner");
+    var tool = Path.Combine(optBin, "tool");
+    var host = new FakeHost { Paths = { pathDir, optBin } };
     var error = Refused(plan, manifest, new PreflightOptions(Root: RootPath), host);
     Assert.Contains("'tool'", error.Message);
     Assert.Contains("bin/helper", error.Message);
     Assert.Contains("/opt/fixed/runner", error.Message);
 
-    host.Executables.Add("/opt/bin/tool");
-    host.Executables.Add($"{RootPath}/bin/helper");
-    host.Executables.Add("/opt/fixed/runner");
+    host.Executables.Add(tool);
+    host.Executables.Add(Path.Combine(RootPath, "bin", "helper"));
+    host.Executables.Add(fixedRunner);
     HostPreflight.Check(plan, manifest, new PreflightOptions(Root: RootPath), host);
 
-    host.Executables.Remove("/opt/bin/tool");
-    host.Files.Add("/opt/bin/tool");
+    host.Executables.Remove(tool);
+    host.Files.Add(tool);
     var notExecutable = Refused(plan, manifest, new PreflightOptions(Root: RootPath), host);
     Assert.Contains("'tool'", notExecutable.Message);
   }
@@ -128,15 +135,17 @@ public sealed class HostPreflightTests : IDisposable
     Assert.Contains("'nvidia'", missing.Message);
     Assert.Contains("/dev/fake/encoder", missing.Message);
 
+    var binDir = OperatingSystem.IsWindows() ? @"C:\tools\bin" : "/usr/local/bin";
+    var devicePath = Path.GetFullPath("/dev/fake/encoder");
     host.Entries["/dev/dri"] = ["/dev/dri/renderD128"];
     host.Accessible.Add("/dev/dri/renderD128");
-    host.Paths.Add("/usr/local/bin");
-    host.Executables.Add("/usr/local/bin/nvidia-smi");
-    host.Files.Add("/dev/fake/encoder");
-    host.Accessible.Add("/dev/fake/encoder");
+    host.Paths.Add(binDir);
+    host.Executables.Add(Path.Combine(binDir, "nvidia-smi"));
+    host.Files.Add(devicePath);
+    host.Accessible.Add(devicePath);
     HostPreflight.Check(plan, manifest, new PreflightOptions(Root: RootPath), host);
 
-    host.Accessible.Remove("/dev/fake/encoder");
+    host.Accessible.Remove(devicePath);
     var denied = Refused(plan, manifest, new PreflightOptions(Root: RootPath), host);
     Assert.Contains("not accessible read/write", denied.Message);
 
@@ -263,8 +272,9 @@ public sealed class HostPreflightTests : IDisposable
     var options = new PreflightOptions(Root: RootPath, Platform: "compose",
       CheckRootWritable: true);
     Assert.Contains("docker", Refused(plan, manifest, options, host).Message);
-    host.Paths.Add("/usr/bin");
-    host.Executables.Add("/usr/bin/docker");
+    var pathDir = OperatingSystem.IsWindows() ? @"C:\tools\bin" : "/usr/bin";
+    host.Paths.Add(pathDir);
+    host.Executables.Add(Path.Combine(pathDir, "docker"));
     HostPreflight.Check(plan, manifest, options, host);
     HostPreflight.Check(plan, manifest,
       new PreflightOptions(Root: RootPath, Platform: "kubernetes"), new FakeHost());

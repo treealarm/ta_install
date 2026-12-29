@@ -380,7 +380,7 @@ public static class ServiceMaterializer
       if (!instance.Paths.TryGetValue("storage", out var storage))
         throw new ManifestException($"instance '{instance.Key}' has no storage path for roitrc");
       env["ROI_ALLOWED_ROOTS"] =
-        root.TrimEnd('/', '\\') + "/" + storage.Replace('\\', '/').TrimStart('/');
+        root.Replace('\\', '/').TrimEnd('/') + "/" + storage.Replace('\\', '/').TrimStart('/');
     }
     if (service.Key == "analytics-worker")
     {
