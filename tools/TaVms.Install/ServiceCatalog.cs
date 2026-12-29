@@ -45,6 +45,9 @@ internal static class ServiceCatalog
     new("vmsanalytics", "node", "pair:analytics", "grpc", NeedsStorage: true),
     new("roitrc", "node", "suffix:roitrc", "grpc", NeedsStorage: true),
     new("analytics-worker", "node", "suffix:analytics-worker", "grpc", NeedsData: false),
+    // Each contour has its own singleton: on a Node it hosts the NodeLink module and, from 47e,
+    // the local timers; on a Site the SiteLink module and the store-wide coordination.
+    new("vmssingleton", "node", "fixed:vmssingleton", "grpc"),
     // Pre-47a joined nodes ran their own web under the node suffix; kept only when importing
     // that layout, never part of a new Node profile (47b).
     new("web-vms", "node", "suffix:web-vms", "http", NeedsExports: true, LegacyOnly: true),
@@ -111,6 +114,10 @@ internal static class ResourcePlanner
   // Within an instance block, after the media ports.
   public const int PlacementHealthzOffset = InstanceInfraOffset + 8;
   public const int PlacementMetricsOffset = InstanceInfraOffset + 9;
+
+  // The SiteLink/NodeLink loopback listener and the published L4 forwarder in front of it.
+  public const int LinkOffset = InstanceInfraOffset + 10;
+  public const int LinkForwardOffset = InstanceInfraOffset + 11;
 
   // Within the installation-wide infrastructure block.
   public const int InfrastructurePostgres = 0;

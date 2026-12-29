@@ -25,6 +25,9 @@ public sealed class RenderContext
   /// and app ids, passed to each service through its own environment file.</summary>
   public IReadOnlyDictionary<string, string>? BaseEnv { get; init; }
 
+  /// <summary>The 47c test fixture for the mTLS link entry, or null when the link is disabled.</summary>
+  public LinkFixture? LinkFixture { get; init; }
+
   public string Absolute(string relativePath) =>
     Root.TrimEnd('/') + "/" + relativePath.Replace('\\', '/').TrimStart('/');
 

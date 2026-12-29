@@ -18,6 +18,8 @@ public sealed class ComposeRenderer : IPlatformRenderer
   // A tiny process whose only job is to hold the contour's single network namespace; every
   // other container of the slot shares it with network_mode: service:<netns>.
   private const string NetnsImage = "alpine:latest";
+  // Raw L4 TCP forwarder inside the contour netns; it never terminates TLS.
+  private const string SocatImage = "alpine/socat:latest";
 
   public string Platform => "compose";
 
@@ -133,7 +135,7 @@ public sealed class ComposeRenderer : IPlatformRenderer
       "services:",
     };
 
-    RenderNetns(lines, instance);
+    RenderNetns(lines, instance, context);
 
     foreach (var service in instance.Services)
     {
@@ -147,6 +149,8 @@ public sealed class ComposeRenderer : IPlatformRenderer
       RenderMediaMtx(lines, instance, context);
     if (instance.Services.Any(s => s.Placement) && instance.Ports.TryGetValue("placement.grpc", out var placementPort))
       RenderPlacement(lines, instance, placementPort);
+    if (context.LinkFixture is not null)
+      RenderLinkForwarder(lines, instance);
 
     lines.Add("networks:");
     lines.Add("  contour:");
@@ -164,8 +168,10 @@ public sealed class ComposeRenderer : IPlatformRenderer
   // resolver works; the namespace itself is held by this stable container for the group's lifetime.
   // If it is lost the group is recreated (docker compose up -d --force-recreate), never the data:
   // all state lives in bind mounts outside the containers. Only the operator-facing ports are
-  // published, and only on the host loopback; internal Dapr and app ports stay unpublished.
-  private static void RenderNetns(List<string> lines, InstanceStatePlan instance)
+  // published, and only on the host loopback; internal Dapr and app ports stay unpublished. With
+  // a link fixture the published L4 forwarder port is exposed for LAN reachability because the
+  // loopback link listener cannot be reached by Docker's DNAT; it carries only mTLS bytes.
+  private static void RenderNetns(List<string> lines, InstanceStatePlan instance, RenderContext context)
   {
     var ports = new List<string>();
     foreach (var service in instance.Services)
@@ -175,6 +181,11 @@ public sealed class ComposeRenderer : IPlatformRenderer
     }
     if (instance.Role == "site" && instance.Ports.TryGetValue("keycloak.http", out var keycloakPort))
       ports.Add($"127.0.0.1:{keycloakPort}:{keycloakPort}");
+    if (context.LinkFixture is not null)
+    {
+      var forwardPort = instance.Ports["vmssingleton.link-forward"];
+      ports.Add($"0.0.0.0:{forwardPort}:{forwardPort}");
+    }
     if (instance.Role == "node" && instance.MediaMtx)
     {
       ports.Add($"127.0.0.1:{instance.Ports["mediamtx.rtsp"]}:8554");
@@ -214,7 +225,17 @@ public sealed class ComposeRenderer : IPlatformRenderer
     lines.Add("    env_file:");
     lines.Add($"      - {PlatformRenderers.Quote(context.Absolute(instance.Paths["config"] + $"/{service.Key}.env"))}");
     lines.Add("    environment:");
-    var env = AppEnvironmentOverrides(plan, instance, service, mounts);
+    if (context.LinkFixture is not null && service.Key == "vmssingleton")
+    {
+      mounts.Add(new MountSpec
+      {
+        Service = service.Key,
+        Source = LinkFixtureMaterializer.SecretDirectory(instance),
+        Target = "/run/secrets/link",
+        Mode = "ro",
+      });
+    }
+    var env = AppEnvironmentOverrides(plan, instance, service, mounts, context);
     foreach (var (key, value) in env)
       lines.Add($"      {key}: {PlatformRenderers.Quote(value)}");
 
@@ -234,7 +255,8 @@ public sealed class ComposeRenderer : IPlatformRenderer
   }
 
   private static SortedDictionary<string, string> AppEnvironmentOverrides(
-    InstallationPlan plan, InstanceStatePlan instance, PlannedService service, IReadOnlyList<MountSpec> mounts)
+    InstallationPlan plan, InstanceStatePlan instance, PlannedService service,
+    IReadOnlyList<MountSpec> mounts, RenderContext context)
   {
     var env = new SortedDictionary<string, string>(StringComparer.Ordinal)
     {
@@ -251,6 +273,16 @@ public sealed class ComposeRenderer : IPlatformRenderer
     };
     if (service.Key == "roitrc")
       env["ROI_ALLOWED_ROOTS"] = ContainerRoot;
+    if (context.LinkFixture is not null && service.Key == "vmssingleton")
+    {
+      var entry = context.LinkFixture.Require(instance);
+      env["VMS_LINK_PORT"] = instance.Ports["vmssingleton.link"].ToString();
+      env["VMS_LINK_IDENTITY"] = entry.Identity;
+      env["VMS_LINK_TLS_CERT"] = $"/run/secrets/link/{LinkFixtureMaterializer.CertFile}";
+      env["VMS_LINK_TLS_KEY"] = $"/run/secrets/link/{LinkFixtureMaterializer.KeyFile}";
+      env["VMS_LINK_TLS_CA"] = $"/run/secrets/link/{LinkFixtureMaterializer.CaFile}";
+      env["VMS_LINK_MEMBERSHIP_FILE"] = $"/run/secrets/link/{LinkFixtureMaterializer.MembershipFile}";
+    }
 
     var dbKeys = ServiceMaterializer.DatabaseKeysFor(service.Key)
       .Where(instance.Databases.ContainsKey).ToList();
@@ -317,6 +349,26 @@ public sealed class ComposeRenderer : IPlatformRenderer
     lines.Add("    depends_on:");
     lines.Add($"      - {NetnsName(instance)}");
     lines.Add($"      - {service.Key}");
+  }
+
+  // The link listener binds loopback only; Docker's published-port DNAT cannot reach it. This
+  // container shares the contour netns, accepts raw TCP on the published port and relays it to the
+  // loopback listener without terminating or inspecting TLS.
+  private static void RenderLinkForwarder(List<string> lines, InstanceStatePlan instance)
+  {
+    var forwardPort = instance.Ports["vmssingleton.link-forward"];
+    var linkPort = instance.Ports["vmssingleton.link"];
+    var name = $"link-forward-{instance.Slot}";
+    lines.Add($"  {name}:");
+    lines.Add($"    image: {SocatImage}");
+    lines.Add("    restart: unless-stopped");
+    lines.Add("    logging: *logging");
+    lines.Add("    command:");
+    lines.Add($"      - {PlatformRenderers.Quote($"TCP-LISTEN:{forwardPort},fork,reuseaddr")}");
+    lines.Add($"      - {PlatformRenderers.Quote($"TCP:127.0.0.1:{linkPort}")}");
+    lines.Add($"    network_mode: \"service:{NetnsName(instance)}\"");
+    lines.Add("    depends_on:");
+    lines.Add($"      - {NetnsName(instance)}");
   }
 
   private static void RenderKeycloak(

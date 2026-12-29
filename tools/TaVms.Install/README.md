@@ -9,7 +9,7 @@ ta-install plan <manifest.json> [--registry <dir>] [--host <name>] [--import-leg
 ta-install apply <manifest.json> --root <dir> [--registry <dir>] [--provision] [--no-check-host-ports] [--base-env <file>]
 ta-install render <manifest.json> --platform compose|systemd|kubernetes|windows --root <dir>
                    [--out <dir>] [--registry <dir>] [--host <name>] [--base-env <file>] [--assets <dir>]
-                   [--install-prefix <dir>] [--apply] [--validate]
+                   [--install-prefix <dir>] [--apply] [--validate] [--link-fixture <dir>]
 ta-install recover --root <dir> [--registry <dir>]
 ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
 ta-install reserve-instance-ports --ports-file <ports.json> --owner <owner> --apps a,b
@@ -41,8 +41,10 @@ components):
   one stable `netns-<slot>` container holds a single isolated network namespace shared by every
   app, Dapr sidecar, placement, Keycloak and MediaMTX of the slot via `network_mode: service:netns-<slot>`,
   so the contour's loopback SQLite resolver and internal ports stay private; only the web, Keycloak
-  and MediaMTX ports are published on host loopback). `--apply` writes the infrastructure env files and the container-side Dapr
-  components/config.
+  and MediaMTX ports are published on host loopback; a link fixture additionally publishes the
+  mTLS link forwarder port as described below). Both site and node profiles include one
+  `vmssingleton` service per contour. `--apply` writes the infrastructure env files and the
+  container-side Dapr components/config.
 - **systemd**: per-slot target and one service per app, sidecar, placement, Keycloak, MediaMTX,
   a one-shot `db-prepare` unit running the same `scripts/prepare-databases.sh` with the slot's
   complete per-database blocks from the manifest (strict mode, no shared fallback), and the slot's
@@ -55,6 +57,38 @@ components):
 - **windows**: `instances/<slot>/windows/instance.json` facts for `TaVmsHost` and the installer
   scripts, `installations/<id>/infrastructure/windows/*` with PostgreSQL config and the RabbitMQ
   `rabbitmq-env-conf.bat` (separate Erlang node name, distribution/EPMD ports, base directory).
+
+## SiteLink/NodeLink test fixture (plan 47c)
+
+The planner always reserves two ports per site/node instance inside its block:
+`vmssingleton.link` is the separate loopback mTLS listener of `VmsSingleton` and
+`vmssingleton.link-forward` is the published L4 entry in front of it. They stay unused unless the
+link fixture is rendered, so a default installation keeps the link disabled.
+
+`render --platform compose --link-fixture <dir>` enables the 47c test transport. The fixture
+directory is a pre-created test PKI and membership record (47h replaces it with product bootstrap
+and the VmsCfg membership API):
+
+```json
+{
+  "ca": "ca.crt",
+  "membership": "membership.json",
+  "instances": {
+    "site/main": { "identity": "site:main", "cert": "site.crt", "key": "site.key" },
+    "node/main": { "identity": "node:main", "cert": "node.crt", "key": "node.key" }
+  }
+}
+```
+
+Every site/node instance must have an entry keyed `<role>/<localName>`. With `--apply` the CA,
+membership JSON, certificate and key are copied into `instances/<slot>/secrets/link/` with
+owner-only permissions. The Compose renderer then adds the `VMS_LINK_*` environment and a
+read-only `/run/secrets/link` mount to that contour's `vmssingleton`, publishes
+`0.0.0.0:<link-forward>:<link-forward>` on the netns owner, and runs `link-forward-<slot>`
+(`alpine/socat:latest`) inside the same netns to relay raw TCP from the published port to
+`127.0.0.1:<vmssingleton.link>` without terminating TLS. The other platforms refuse the fixture.
+`scripts/tests/installation-link-compose-test.sh` renders it and proves raw bytes pass through the
+live forwarder while the loopback listener stays unpublished.
 
 Renderer assets (`keycloak/realm.json`, `config/mediamtx.yml`) are read from `--assets`, or
 `TAVMS_INSTALL_ASSETS`, or an `init_files` directory found above the working directory. The

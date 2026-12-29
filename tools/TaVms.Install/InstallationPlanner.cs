@@ -487,6 +487,10 @@ public static class InstallationPlanner
       requiredOffsets.Add((ResourcePlanner.MetricsOffset + i, false));
     }
     if (role == "site") requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset, false)); // keycloak
+    // Reserved for both site and node contours: the loopback mTLS listener and the published
+    // L4 forwarder in the contour netns. They stay unused while the link fixture is not rendered.
+    requiredOffsets.Add((ResourcePlanner.LinkOffset, false));
+    requiredOffsets.Add((ResourcePlanner.LinkForwardOffset, false));
     if (hasPlacement)
     {
       requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 1, false)); // placement grpc
@@ -516,6 +520,8 @@ public static class InstallationPlanner
       ports[$"{s.Key}.metrics"] = blockBase + ResourcePlanner.MetricsOffset + i;
     }
     if (role == "site") ports["keycloak.http"] = blockBase + ResourcePlanner.InstanceInfraOffset;
+    ports["vmssingleton.link"] = blockBase + ResourcePlanner.LinkOffset;
+    ports["vmssingleton.link-forward"] = blockBase + ResourcePlanner.LinkForwardOffset;
     if (hasPlacement)
     {
       ports["placement.grpc"] = blockBase + ResourcePlanner.InstanceInfraOffset + 1;
