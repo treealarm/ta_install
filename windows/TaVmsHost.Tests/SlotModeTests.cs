@@ -52,6 +52,9 @@ public sealed class SlotModeTests : IDisposable
     throw new DirectoryNotFoundException("init_files not found");
   }
 
+  private string UnderRoot(string relative) =>
+    Path.Combine(_root, relative.Replace('/', Path.DirectorySeparatorChar));
+
   private StackConfig Load(string slot) => StackConfig.LoadSlot(_install.Home, _root, "pc-1", slot, _registry);
 
   private static string ReadSecret(StackConfig config, string fileName) =>
@@ -117,7 +120,7 @@ public sealed class SlotModeTests : IDisposable
     var app = site.App(vmscfg);
     Assert.Equal(sitePlan.Ports["vmscfg.app"].ToString(), app.Env["CFG_VMS_PORT"]);
     Assert.Equal(sitePlan.Ports["vmscfg.dapr-grpc"].ToString(), app.Env["DAPR_GRPC_PORT"]);
-    Assert.Equal(Path.Combine(_root, sitePlan.Paths["logs"]), app.Env["VMS_LOG_PATH"]);
+    Assert.Equal(UnderRoot(sitePlan.Paths["logs"]), app.Env["VMS_LOG_PATH"]);
     Assert.Equal("pc-1", app.Env["TAVMS_INSTALLATION_ID"]);
     Assert.Contains("POSTGRES_CFG_PASSWORD", app.Env.Keys);
     Assert.Equal("statestore", app.Env["DAPR_STATE_STORE_NAME"]);
@@ -137,7 +140,7 @@ public sealed class SlotModeTests : IDisposable
     var sidecar = site.Sidecar(vmscfg);
     Assert.Equal(cfgToken, sidecar.Env["DAPR_API_TOKEN"]);
     Assert.Equal(app.Env["APP_API_TOKEN"], sidecar.Env["APP_API_TOKEN"]);
-    Assert.Contains(Path.Combine(_root, sitePlan.Paths["components"]), sidecar.Args);
+    Assert.Contains(UnderRoot(sitePlan.Paths["components"]), sidecar.Args);
     Assert.Contains(sidecar.Args, a => a.StartsWith(Path.Combine(_root, "instances", sitePlan.Slot, "dapr"), StringComparison.Ordinal));
     Assert.DoesNotContain("--enable-mtls", sidecar.Args);
     Assert.Contains(sitePlan.Ports["vmscfg.dapr-grpc"].ToString(), sidecar.Args);
@@ -159,7 +162,7 @@ public sealed class SlotModeTests : IDisposable
     var plan = ApplyStandalone();
     var nodePlan = plan.Instances.Single(i => i.Role == "node");
     var node = Load(nodePlan.Slot);
-    Assert.Equal(Path.Combine(_root, nodePlan.Paths["root"]), node.Data);
+    Assert.Equal(UnderRoot(nodePlan.Paths["root"]), node.Data);
 
     var vmsfs = node.Manifest.Apps.Single(a => a.AppId == "vmsfs");
     var app = node.App(vmsfs);

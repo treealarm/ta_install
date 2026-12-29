@@ -15,6 +15,7 @@ public sealed class PlatformRenderTests
   private static readonly JsonSerializerOptions GoldenJson = new()
   {
     WriteIndented = true,
+    NewLine = "\n",
     Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
   };
 
@@ -60,7 +61,7 @@ public sealed class PlatformRenderTests
   public void Renderer_matches_its_golden_fixture(string platform, string fixture)
   {
     var files = RenderGolden(platform, Plan(fixture));
-    var expected = File.ReadAllText(Path.Combine(RenderGoldens, $"{platform}-{fixture}.json"));
+    var expected = File.ReadAllText(Path.Combine(RenderGoldens, $"{platform}-{fixture}.json")).ReplaceLineEndings("\n");
     var actual = JsonSerializer.Serialize(files, GoldenJson) + "\n";
     Assert.Equal(expected, actual);
   }
@@ -82,7 +83,7 @@ public sealed class PlatformRenderTests
       Assert.DoesNotContain("\"value\": \"admin\"", realm);
       Assert.Contains(PlatformRenderers.RealmAdminPasswordPlaceholder, realm);
       var mediamtx = files.Single(f => f.RelativePath == $"instances/{node.Slot}/config/mediamtx.yml").Content;
-      Assert.Equal(File.ReadAllText(Path.Combine(RepoRoot, "init_files", "config", "mediamtx.yml")), mediamtx);
+      Assert.Equal(File.ReadAllText(Path.Combine(RepoRoot, "init_files", "config", "mediamtx.yml")).ReplaceLineEndings("\n"), mediamtx);
       foreach (var file in files)
         Assert.DoesNotContain("golden-", file.Content);
     }

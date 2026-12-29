@@ -323,7 +323,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
       sb.AppendLine("        persistentVolumeClaim:");
       sb.AppendLine($"          claimName: {claim}");
     }
-    return sb.ToString().TrimEnd('\n');
+    return sb.ToString().ReplaceLineEndings("\n").TrimEnd('\n');
   }
 
   private static string RenderAppService(InstanceStatePlan instance, PlannedService service, string ns)
@@ -434,7 +434,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     sb.AppendLine("      - name: config");
     sb.AppendLine("        configMap:");
     sb.AppendLine($"          name: mediamtx-{slot}-config");
-    return sb.ToString().TrimEnd('\n');
+    return sb.ToString().ReplaceLineEndings("\n").TrimEnd('\n');
   }
 
   private static string RenderMediaMtxService(InstanceStatePlan instance, string ns)
@@ -470,7 +470,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
       sb.AppendLine($"    targetPort: {port}");
       sb.AppendLine($"    protocol: {protocol}");
     }
-    return sb.ToString().TrimEnd('\n');
+    return sb.ToString().ReplaceLineEndings("\n").TrimEnd('\n');
   }
 
   private static string RenderPlacementDeployment(InstanceStatePlan instance, string ns)
@@ -516,7 +516,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     sb.AppendLine($"          containerPort: {instance.Ports["placement.healthz"]}");
     sb.AppendLine("        - name: metrics");
     sb.AppendLine($"          containerPort: {instance.Ports["placement.metrics"]}");
-    return sb.ToString().TrimEnd('\n');
+    return sb.ToString().ReplaceLineEndings("\n").TrimEnd('\n');
   }
 
   private static IEnumerable<string> RenderNetworkPolicies(
@@ -636,7 +636,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     sb.AppendLine($"    treealarm.dev/installation: {installationId}");
     sb.AppendLine($"    treealarm.dev/tier: {tier}");
     if (slot is not null) sb.AppendLine($"    treealarm.dev/slot: {slot}");
-    return sb.ToString().TrimEnd('\n');
+    return sb.ToString().ReplaceLineEndings("\n").TrimEnd('\n');
   }
 
   private static string SecretDoc(string ns, string name, SortedDictionary<string, string> values)
@@ -653,7 +653,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     sb.AppendLine("data:");
     foreach (var (key, value) in values)
       sb.AppendLine($"  {key}: {Convert.ToBase64String(Encoding.UTF8.GetBytes(value))}");
-    return sb.ToString().TrimEnd('\n');
+    return sb.ToString().ReplaceLineEndings("\n").TrimEnd('\n');
   }
 
   private static string ConfigMapDoc(string ns, string name, string key, string content)
@@ -703,7 +703,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
       sb.AppendLine($"    targetPort: {port}");
       sb.AppendLine($"    protocol: {protocol}");
     }
-    return sb.ToString().TrimEnd('\n');
+    return sb.ToString().ReplaceLineEndings("\n").TrimEnd('\n');
   }
 
   private static string DeploymentDoc(
@@ -780,7 +780,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
       sb.AppendLine("        persistentVolumeClaim:");
       sb.AppendLine($"          claimName: {volume}");
     }
-    return sb.ToString().TrimEnd('\n');
+    return sb.ToString().ReplaceLineEndings("\n").TrimEnd('\n');
   }
 
   private static string NetworkPolicyDoc(string ns, string name, string? podSelector, IReadOnlyList<string> body)
@@ -799,7 +799,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
       sb.AppendLine($"    matchLabels: {{ {podSelector} }}");
     }
     foreach (var line in body) sb.AppendLine("  " + line);
-    return sb.ToString().TrimEnd('\n');
+    return sb.ToString().ReplaceLineEndings("\n").TrimEnd('\n');
   }
 
   private static string RenderStateStoreYamlDoc(string? yaml) =>
@@ -832,7 +832,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     var objects = new List<KubeObject>();
     foreach (var file in files)
     {
-      foreach (var raw in file.Content.Split("\n---\n"))
+      foreach (var raw in file.Content.ReplaceLineEndings("\n").Split("\n---\n"))
       {
         var doc = raw.Trim('\n');
         if (doc.Length == 0) continue;

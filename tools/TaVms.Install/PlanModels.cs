@@ -72,6 +72,7 @@ public static class PlanJson
   {
     PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
     WriteIndented = true,
+    NewLine = "\n",
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
   };

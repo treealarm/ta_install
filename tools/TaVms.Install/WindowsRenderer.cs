@@ -150,6 +150,7 @@ public sealed class WindowsRenderer : IPlatformRenderer
   private static readonly JsonSerializerOptions JsonOptions = new()
   {
     WriteIndented = true,
+    NewLine = "\n",
     Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
   };
 
