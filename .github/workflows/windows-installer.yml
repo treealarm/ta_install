@@ -123,7 +123,8 @@ jobs:
             -ArgumentList '/quiet', '/norestart', '/log', "$env:RUNNER_TEMP\setup.log"
           $null = $setup.Handle # keeps the exit code readable after the process is gone
           $setup.WaitForExit()
-          if ($setup.ExitCode -ne 0) { throw "setup exited with $($setup.ExitCode)" }
+          # 3010 means installed and a restart is pending; the services do not need that restart.
+          if ($setup.ExitCode -notin 0, 3010) { throw "setup exited with $($setup.ExitCode)" }
           Get-Service TaVmsHost, TaVms.Postgres, TaVms.RabbitMQ | Format-Table Name, Status, StartType
           # One entry in Apps and Features, the bundle's: the MSI and the runtimes it chained are
           # its packages, not products of their own to the user.
@@ -193,7 +194,8 @@ jobs:
             -ArgumentList '/uninstall', '/quiet', '/norestart', '/log', "$env:RUNNER_TEMP\uninstall.log"
           $null = $u.Handle
           $u.WaitForExit()
-          if ($u.ExitCode -ne 0) { throw "uninstall exited with $($u.ExitCode)" }
+          # 3010 means removed and a restart is pending; treat it as the uninstall success it is.
+          if ($u.ExitCode -notin 0, 3010) { throw "uninstall exited with $($u.ExitCode)" }
           $left = Get-Service TaVmsHost, TaVms.Postgres, TaVms.RabbitMQ -ErrorAction SilentlyContinue
           if ($left) { throw "services left behind: $($left.Name -join ', ')" }
           if (Test-Path 'C:\Program Files\TreeAlarm VMS') {
@@ -264,7 +266,8 @@ jobs:
           $setup = Start-Process $old -PassThru -ArgumentList $arguments
           $null = $setup.Handle
           $setup.WaitForExit()
-          if ($setup.ExitCode -ne 0) { throw "$tag setup exited with $($setup.ExitCode)" }
+          # The previous release may itself ask for a restart (3010); it is still a successful install.
+          if ($setup.ExitCode -notin 0, 3010) { throw "$tag setup exited with $($setup.ExitCode)" }
           Copy-Item 'C:\ProgramData\TreeAlarm\VMS\config\site.env' "$env:RUNNER_TEMP\site.env.before"
 
       - name: Upgrade
@@ -274,7 +277,8 @@ jobs:
             -ArgumentList '/quiet', '/norestart', '/log', "$env:RUNNER_TEMP\setup.log"
           $null = $setup.Handle
           $setup.WaitForExit()
-          if ($setup.ExitCode -ne 0) { throw "the upgrade exited with $($setup.ExitCode)" }
+          # 3010 means upgraded and a restart is pending; the services do not need that restart.
+          if ($setup.ExitCode -notin 0, 3010) { throw "the upgrade exited with $($setup.ExitCode)" }
 
           $services = Get-Service TaVmsHost, TaVms.Postgres, TaVms.RabbitMQ
           $services | Format-Table Name, Status
@@ -366,7 +370,8 @@ jobs:
             -ArgumentList '/quiet', '/norestart', '/log', "$env:RUNNER_TEMP\old-setup.log", 'Role=core', "Address=$address"
           $null = $setup.Handle
           $setup.WaitForExit()
-          if ($setup.ExitCode -ne 0) { throw "$tag setup exited with $($setup.ExitCode)" }
+          # The previous release may itself ask for a restart (3010); it is still a successful install.
+          if ($setup.ExitCode -notin 0, 3010) { throw "$tag setup exited with $($setup.ExitCode)" }
           $hostExe = 'C:\Program Files\TreeAlarm VMS\host\TaVmsHost.exe'
           if ((& $hostExe env TAVMS_ROLE) -ne 'core') { throw 'the release did not make a core' }
           Copy-Item 'C:\ProgramData\TreeAlarm\VMS\config\site.env' "$env:RUNNER_TEMP\site.env.before"
@@ -378,7 +383,8 @@ jobs:
             -ArgumentList '/quiet', '/norestart', '/log', "$env:RUNNER_TEMP\setup.log"
           $null = $setup.Handle
           $setup.WaitForExit()
-          if ($setup.ExitCode -ne 0) { throw "the upgrade exited with $($setup.ExitCode)" }
+          # 3010 means upgraded and a restart is pending; the services do not need that restart.
+          if ($setup.ExitCode -notin 0, 3010) { throw "the upgrade exited with $($setup.ExitCode)" }
           $services = Get-Service TaVmsHost, TaVms.Postgres, TaVms.RabbitMQ
           $services | Format-Table Name, Status
           if ($services | Where-Object Status -ne 'Running') { throw 'a service is not running after the upgrade' }
@@ -496,7 +502,8 @@ jobs:
             -ArgumentList '/quiet', '/norestart', '/log', "$env:RUNNER_TEMP\setup.log", 'Role=core', "Address=$address"
           $null = $setup.Handle
           $setup.WaitForExit()
-          if ($setup.ExitCode -ne 0) { throw "setup exited with $($setup.ExitCode)" }
+          # 3010 means installed and a restart is pending; the services do not need that restart.
+          if ($setup.ExitCode -notin 0, 3010) { throw "setup exited with $($setup.ExitCode)" }
 
       - name: Check the core
         timeout-minutes: 10
