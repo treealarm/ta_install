@@ -178,8 +178,9 @@ public sealed class InstallationRuntimeTests : IDisposable
     Assert.Equal(node.Ports[$"{RoiKey}.app"].ToString(), ReadEnvLine(roiPath, RoiPortKey));
     Assert.Equal(Loopback, ReadEnvLine(roiPath, RoiBindKey));
     var storage = root.Replace('\\', '/') + "/" + node.Paths["storage"];
-    Assert.Equal(storage, ReadEnvLine(roiPath, RoiRootsKey));
-    Assert.StartsWith("/", ReadEnvLine(roiPath, RoiRootsKey));
+    var allowedRoots = ReadEnvLine(roiPath, RoiRootsKey);
+    Assert.Equal(storage, allowedRoots);
+    Assert.True(Path.IsPathRooted(allowedRoots));
     Assert.DoesNotContain("/instances/" + result.Plan.Instances.Single(i => i.Role == "site").Slot + "/",
       ReadEnvLine(roiPath, RoiRootsKey));
 
