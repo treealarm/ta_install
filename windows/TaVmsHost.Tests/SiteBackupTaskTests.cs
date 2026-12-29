@@ -11,9 +11,13 @@ namespace TaVmsHost.Tests;
 /// Live export/restore against a real PostgreSQL. Needs TAVMS_BACKUP_TEST_ADMIN_DSN pointing at an
 /// administrative connection to a scratch server (database postgres); skipped otherwise.
 /// </summary>
+[Collection("BackupStaticHooks")]
 public sealed class SiteBackupTaskTests : IDisposable
 {
   private const string AdminDsnVariable = "TAVMS_BACKUP_TEST_ADMIN_DSN";
+  private const string BarrierAttempt = "44444444-4444-4444-4444-444444444444";
+  private const string BundleVersion = "1";
+  private static BackupBarrierProof Barrier() => new(BarrierAttempt, 1);
   private static readonly string? AdminDsn = Environment.GetEnvironmentVariable(AdminDsnVariable);
   private readonly string _work = Directory.CreateTempSubdirectory("tavms-site-backup").FullName;
   private readonly List<string> _databases = [];
@@ -203,6 +207,33 @@ public sealed class SiteBackupTaskTests : IDisposable
   }
 
   [Fact]
+  public void Verify_target_refuses_a_target_without_enough_free_space()
+  {
+    var root = Path.Combine(_work, "space-root");
+    var registry = Path.Combine(_work, "space-registry");
+    InstallationApplier.Apply(
+      ManifestReader.Parse("""{ "formatVersion": 1, "installationId": "space-site", "profile": "site" }"""),
+      new ApplyOptions(registry, root, "host-space", CheckHostPorts: false, Environment: _ => null));
+    var target = Path.Combine(_work, "space-target");
+    SiteBackupTask.AvailableFreeBytesOverride = _ => 1024;
+    try
+    {
+      var refused = SiteBackupTask.VerifyTarget(root, "space-site", target, _ => null);
+      Assert.False(refused.Ok);
+      Assert.Contains("free space", refused.Error);
+      Assert.False(Directory.Exists(target));
+    }
+    finally
+    {
+      SiteBackupTask.AvailableFreeBytesOverride = null;
+    }
+    var ok = SiteBackupTask.VerifyTarget(root, "space-site", target, _ => null);
+    Assert.True(ok.Ok, ok.Error);
+    Assert.True(Directory.Exists(target));
+    Assert.Empty(Directory.GetFiles(target));
+  }
+
+  [Fact]
   public void Cli_verify_target_and_backup_return_one_json_line_with_clear_errors_without_an_env_delegate()
   {
     var root = Path.Combine(_work, "cli-root");
@@ -246,7 +277,8 @@ public sealed class SiteBackupTaskTests : IDisposable
       foreach (var command in new[]
       {
         new[] { "verify-target", "--root", root, "--installation", "cli-site", "--target", target },
-        new[] { "backup", "--root", root, "--installation", "cli-site", "--target", target, "--period", "cli-1" },
+        new[] { "backup", "--root", root, "--installation", "cli-site", "--target", target, "--period", "cli-1",
+          "--attempt", BarrierAttempt, "--barrier-version", BundleVersion },
       })
       {
         var missing = RunCli(command);
@@ -352,9 +384,29 @@ public sealed class SiteBackupTaskTests : IDisposable
       """);
 
     var targetDir = Path.Combine(_work, "backups");
-    var backup = SiteBackupTask.Backup(srcRoot, "src-site", targetDir, "p7-42", Env);
+    // A realm write racing the export: the task's PostgreSQL snapshot keeps the dump and its
+    // summary at the same point, so the live write is absent from the bundle and restore matches.
+    SiteBackupTask.OnAfterDatabaseDump = dbKey =>
+    {
+      if (dbKey != "keycloak") return;
+      var liveKeycloak = ConnectionString(srcRoot, srcSite, "keycloak", port);
+      Execute(liveKeycloak,
+        "INSERT INTO user_entity VALUES ('u-concurrent', 'realm-1', 'concurrent');");
+    };
+    BackupCommandResult backup;
+    try
+    {
+      backup = SiteBackupTask.Backup(srcRoot, "src-site", targetDir, "p7-42", Env, Barrier());
+    }
+    finally
+    {
+      SiteBackupTask.OnAfterDatabaseDump = null;
+    }
     Assert.True(backup.Ok, backup.Error);
     Assert.True(File.Exists(backup.BundlePath));
+    Assert.Equal(2L, QueryLong(ConnectionString(srcRoot, srcSite, "keycloak", port),
+      "SELECT count(*) FROM user_entity;"));
+    var backupBytesBeforeRetry = File.ReadAllBytes(backup.BundlePath);
     var raw = Encoding.Latin1.GetString(File.ReadAllBytes(backup.BundlePath));
     Assert.DoesNotContain("CREATE TABLE deployment", raw);
     Assert.DoesNotContain(SiteId, raw.Length > 0 ? raw[(Math.Min(raw.Length, 200))..] : raw);
@@ -377,6 +429,13 @@ public sealed class SiteBackupTaskTests : IDisposable
     Assert.Contains(content.Manifest.Parts, p => p.Kind == "secret" && p.Name.Contains("db-cfg.password"));
     Assert.DoesNotContain(content.Manifest.Parts, p => p.Name.EndsWith("backup-recovery.key", StringComparison.Ordinal));
     Assert.Contains(content.Manifest.RecoveryJournal, e => e.Action == "bundle-created" && e.Success);
+    Assert.True(content.Manifest.Consistency.BarrierConfirmed);
+    Assert.Equal(BarrierAttempt, content.Manifest.Consistency.BarrierAttemptId);
+    Assert.Equal(1UL, content.Manifest.Consistency.BarrierVersion);
+    using (var verificationJson = JsonDocument.Parse(content.Parts["metadata/verification.json"]))
+    {
+      Assert.Equal(1L, verificationJson.RootElement.GetProperty("realm").GetProperty("users").GetInt64());
+    }
 
     // The real CLI process (no injected environment delegate) produces the same JSON contract
     // and its bundle can be read back; a second period leaves the first bundle untouched.
@@ -384,8 +443,21 @@ public sealed class SiteBackupTaskTests : IDisposable
     ExtraCliEnv["TAVMS_BACKUP_POSTGRES_PORT"] = port.ToString();
     try
     {
+      // A new process retrying the same period finds and verifies the published bundle instead
+      // of writing a second file, and registers its path without touching it.
+      var retryRun = RunCli("backup", "--root", srcRoot, "--installation", "src-site",
+        "--target", targetDir, "--period", "p7-42", "--attempt", Guid.NewGuid().ToString(),
+        "--barrier-version", BundleVersion);
+      Assert.Equal(0, retryRun.ExitCode);
+      var retryJson = ReadSingleJsonLine(retryRun);
+      Assert.True(retryJson.GetProperty("ok").GetBoolean(), retryJson.ToString());
+      Assert.Equal(backup.BundlePath, retryJson.GetProperty("bundlePath").GetString());
+      Assert.Equal(backupBytesBeforeRetry, File.ReadAllBytes(backup.BundlePath));
+      Assert.Single(Directory.GetFiles(targetDir, $"site-{SiteId}-p7-42.tvmb"));
+
       var cliRun = RunCli("backup", "--root", srcRoot, "--installation", "src-site",
-        "--target", targetDir, "--period", "p7-43");
+        "--target", targetDir, "--period", "p7-43", "--attempt", Guid.NewGuid().ToString(),
+        "--barrier-version", BundleVersion);
       Assert.Equal(0, cliRun.ExitCode);
       var cliJson = ReadSingleJsonLine(cliRun);
       Assert.True(cliJson.GetProperty("ok").GetBoolean(), cliJson.ToString());
@@ -404,10 +476,74 @@ public sealed class SiteBackupTaskTests : IDisposable
       ExtraCliEnv.Remove("TAVMS_BACKUP_POSTGRES_PORT");
     }
 
+    // A damaged file or a bundle belonging to another period in the publication slot is refused
+    // and left untouched instead of being overwritten.
+    var damagedPath = Path.Combine(targetDir, $"site-{SiteId}-p7-45.tvmb");
+    File.WriteAllText(damagedPath, "not a bundle");
+    var damagedBytes = File.ReadAllBytes(damagedPath);
+    var damaged = SiteBackupTask.Backup(srcRoot, "src-site", targetDir, "p7-45", Env, Barrier());
+    Assert.False(damaged.Ok);
+    Assert.Contains("existing bundle", damaged.Error);
+    Assert.Equal(damagedBytes, File.ReadAllBytes(damagedPath));
+    File.Delete(damagedPath);
+
+    var foreignPath = Path.Combine(targetDir, $"site-{SiteId}-p7-46.tvmb");
+    File.Copy(backup.BundlePath, foreignPath);
+    var foreignBytes = File.ReadAllBytes(foreignPath);
+    var foreign = SiteBackupTask.Backup(srcRoot, "src-site", targetDir, "p7-46", Env, Barrier());
+    Assert.False(foreign.Ok);
+    Assert.Contains("existing bundle", foreign.Error);
+    Assert.Equal(foreignBytes, File.ReadAllBytes(foreignPath));
+    File.Delete(foreignPath);
+
+    // ENOSPC while writing the bundle removes only this attempt's temporary file and work dir;
+    // the previous successful period stays byte-identical.
+    var originalTempFactory = BackupBundle.TempStreamFactory;
+    BackupBundle.TempStreamFactory = path => new FailingWriteStream(
+      new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None), 1024);
+    try
+    {
+      var full = SiteBackupTask.Backup(srcRoot, "src-site", targetDir, "p7-47", Env, Barrier());
+      Assert.False(full.Ok);
+      Assert.Contains("No space left on device", full.Error);
+    }
+    finally
+    {
+      BackupBundle.TempStreamFactory = originalTempFactory;
+    }
+    Assert.Equal(backupBytesBeforeRetry, File.ReadAllBytes(backup.BundlePath));
+    Assert.False(File.Exists(Path.Combine(targetDir, $"site-{SiteId}-p7-47.tvmb")));
+    Assert.Empty(Directory.GetFiles(targetDir, "*.tmp"));
+    Assert.Empty(Directory.GetDirectories(targetDir, ".tavms-backup-work-*"));
+
+    // Cancellation during the export cleans the attempt's own work directory and publishes nothing.
+    using (var cancel = new CancellationTokenSource())
+    {
+      SiteBackupTask.OnAfterDatabaseDump = dbKey =>
+      {
+        if (dbKey == "cfg") cancel.Cancel();
+      };
+      try
+      {
+        var cancelled = SiteBackupTask.Backup(srcRoot, "src-site", targetDir, "p7-48", Env, Barrier(),
+          cancel.Token);
+        Assert.False(cancelled.Ok);
+        Assert.Contains("cancel", cancelled.Error);
+      }
+      finally
+      {
+        SiteBackupTask.OnAfterDatabaseDump = null;
+      }
+    }
+    Assert.Equal(backupBytesBeforeRetry, File.ReadAllBytes(backup.BundlePath));
+    Assert.False(File.Exists(Path.Combine(targetDir, $"site-{SiteId}-p7-48.tvmb")));
+    Assert.Empty(Directory.GetFiles(targetDir, "*.tmp"));
+    Assert.Empty(Directory.GetDirectories(targetDir, ".tavms-backup-work-*"));
+
     // A Keycloak database without the expected realm is an error, never a valid zero summary.
     var srcKeycloak = ConnectionString(srcRoot, srcSite, "keycloak", port);
     Execute(srcKeycloak, "UPDATE realm SET name = 'another-realm';");
-    var missingRealm = SiteBackupTask.Backup(srcRoot, "src-site", targetDir, "p7-44", Env);
+    var missingRealm = SiteBackupTask.Backup(srcRoot, "src-site", targetDir, "p7-44", Env, Barrier());
     Assert.False(missingRealm.Ok);
     Assert.Contains("realm", missingRealm.Error);
     Assert.Contains(RealmName, missingRealm.Error);
@@ -517,5 +653,30 @@ public sealed class SiteBackupTaskTests : IDisposable
     Assert.True(File.Exists(mismatch.JournalPath));
     var journal = File.ReadAllText(mismatch.JournalPath);
     Assert.Contains("\"success\": false", journal);
+  }
+
+  private sealed class FailingWriteStream(Stream inner, long failAfter) : Stream
+  {
+    private long _written;
+    public override bool CanRead => false;
+    public override bool CanSeek => false;
+    public override bool CanWrite => true;
+    public override long Length => inner.Length;
+    public override long Position { get => inner.Position; set => throw new NotSupportedException(); }
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => inner.SetLength(value);
+    public override void Flush() => inner.Flush();
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+      if (_written + count > failAfter) throw new IOException("No space left on device (ENOSPC)");
+      inner.Write(buffer, offset, count);
+      _written += count;
+    }
+    protected override void Dispose(bool disposing)
+    {
+      if (disposing) inner.Dispose();
+      base.Dispose(disposing);
+    }
   }
 }

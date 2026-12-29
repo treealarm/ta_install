@@ -83,6 +83,23 @@ public sealed class BackupTaskSpoolTests : IDisposable
     Assert.False(missingPeriod.Ok);
     Assert.Contains("--period", missingPeriod.Error);
 
+    var missingAttempt = BackupTaskSpool.Dispatch(spool,
+      ["backup", "--root", "/srv", "--installation", InstallationId, "--target", target, "--period", "p1"]);
+    Assert.False(missingAttempt.Ok);
+    Assert.Contains("--attempt", missingAttempt.Error);
+
+    var missingBarrier = BackupTaskSpool.Dispatch(spool,
+      ["backup", "--root", "/srv", "--installation", InstallationId, "--target", target,
+        "--period", "p1", "--attempt", "77777777-7777-7777-7777-777777777777"]);
+    Assert.False(missingBarrier.Ok);
+    Assert.Contains("--barrier-version", missingBarrier.Error);
+
+    var barrierOnVerify = BackupTaskSpool.Dispatch(spool,
+      ["verify-target", "--root", "/srv", "--installation", InstallationId, "--target", target,
+        "--attempt", "77777777-7777-7777-7777-777777777777", "--barrier-version", "1"]);
+    Assert.False(barrierOnVerify.Ok);
+    Assert.Contains("only valid for backup", barrierOnVerify.Error);
+
     var unknownOption = BackupTaskSpool.Dispatch(spool,
       ["verify-target", "--root", "/srv", "--installation", InstallationId, "--target", target, "--secret", "x"]);
     Assert.False(unknownOption.Ok);

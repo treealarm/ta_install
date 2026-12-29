@@ -6,8 +6,10 @@ using TaVms.Install;
 
 namespace TaVmsHost.Tests;
 
+[Collection("BackupStaticHooks")]
 public sealed class BackupBundleTests : IDisposable
 {
+  private const string BarrierAttempt = "33333333-3333-3333-3333-333333333333";
   private readonly string _work = Directory.CreateTempSubdirectory("tavms-bundle").FullName;
 
   public void Dispose()
@@ -29,6 +31,9 @@ public sealed class BackupBundleTests : IDisposable
     Consistency = new BackupConsistencyMarks
     {
       Complete = complete,
+      BarrierConfirmed = true,
+      BarrierAttemptId = BarrierAttempt,
+      BarrierVersion = 1,
       StartedAtUtc = new DateTime(2026, 12, 28, 9, 59, 0, DateTimeKind.Utc),
       FinishedAtUtc = new DateTime(2026, 12, 28, 10, 0, 0, DateTimeKind.Utc),
     },
@@ -156,5 +161,95 @@ public sealed class BackupBundleTests : IDisposable
     Assert.Throws<InvalidDataException>(() => BackupBundle.Read(path, serviceSecret));
     var content = BackupBundle.Read(path, key);
     Assert.True(content.Parts.ContainsKey("secrets/db-cfg.password"));
+  }
+
+  [Fact]
+  public void A_bundle_without_a_confirmed_barrier_is_never_written_as_consistent()
+  {
+    var manifest = Manifest();
+    manifest.Consistency.BarrierConfirmed = false;
+    var ex = Assert.Throws<ManifestException>(() =>
+      BackupBundle.Write(Path.Combine(_work, "unproven.tvmb"), Key(), manifest,
+        [new BackupInputPart("metadata/a.json", "metadata", null, [1])]));
+    Assert.Contains("confirmed maintenance barrier", ex.Message);
+    Assert.False(File.Exists(Path.Combine(_work, "unproven.tvmb")));
+  }
+
+  private sealed class FailingStream(Stream inner, long failAfter) : Stream
+  {
+    private long _written;
+    public override bool CanRead => false;
+    public override bool CanSeek => false;
+    public override bool CanWrite => true;
+    public override long Length => inner.Length;
+    public override long Position { get => inner.Position; set => throw new NotSupportedException(); }
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => inner.SetLength(value);
+    public override void Flush() => inner.Flush();
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+      if (_written + count > failAfter) throw new IOException("No space left on device (ENOSPC)");
+      inner.Write(buffer, offset, count);
+      _written += count;
+    }
+    protected override void Dispose(bool disposing)
+    {
+      if (disposing) inner.Dispose();
+      base.Dispose(disposing);
+    }
+  }
+
+  [Fact]
+  public void A_failed_bundle_write_cleans_its_own_temporary_file_and_keeps_the_previous_bundle()
+  {
+    var key = Key();
+    var previousPath = Path.Combine(_work, "site-old.tvmb");
+    BackupBundle.Write(previousPath, key, Manifest(),
+      [new BackupInputPart("metadata/a.json", "metadata", null, [1])]);
+    var previousBytes = File.ReadAllBytes(previousPath);
+    var newPath = Path.Combine(_work, "site-new.tvmb");
+    var originalFactory = BackupBundle.TempStreamFactory;
+    BackupBundle.TempStreamFactory = path => new FailingStream(
+      new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None), 256 * 1024);
+    try
+    {
+      var ex = Assert.Throws<IOException>(() =>
+        BackupBundle.Write(newPath, key, Manifest(),
+          [new BackupInputPart("db/cfg.sql", "database", "cfg", new byte[1024 * 1024])]));
+      Assert.Contains("No space left on device", ex.Message);
+    }
+    finally
+    {
+      BackupBundle.TempStreamFactory = originalFactory;
+    }
+    Assert.False(File.Exists(newPath));
+    Assert.Equal(previousBytes, File.ReadAllBytes(previousPath));
+    Assert.Equal([Path.GetFileName(previousPath)],
+      Directory.GetFiles(_work).Select(Path.GetFileName).ToArray());
+  }
+
+  [Fact]
+  public void A_bundle_over_two_gigabytes_streams_in_both_directions_with_bounded_memory()
+  {
+    const long PartSize = 2_150_000_000L;
+    var key = Key();
+    var bigPart = Path.Combine(_work, "big.sql");
+    using (var source = new FileStream(bigPart, FileMode.CreateNew, FileAccess.Write))
+      source.SetLength(PartSize);
+    var bundlePath = Path.Combine(_work, "big.tvmb");
+    var before = GC.GetAllocatedBytesForCurrentThread();
+    BackupBundle.Write(bundlePath, key, Manifest(),
+      [BackupInputPart.FromFile("db/big.sql", "database", "big", bigPart)]);
+    using (var reader = BackupBundleReader.Open(bundlePath, key))
+    {
+      Assert.Equal(PartSize, reader.Manifest.Parts.Single().Size);
+      Assert.True(reader.Manifest.Parts.Single().Size > int.MaxValue);
+      reader.ValidateAll();
+    }
+    var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+    Assert.True(new FileInfo(bundlePath).Length > int.MaxValue);
+    Assert.True(allocated < 64L * 1024 * 1024,
+      $"streaming a {PartSize}-byte bundle allocated {allocated} bytes on the test thread");
   }
 }

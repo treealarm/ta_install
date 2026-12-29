@@ -15,9 +15,10 @@ ta-install render <manifest.json> --platform compose|systemd|kubernetes|windows 
                    [--install-prefix <dir>] [--apply] [--validate] [--check-host] [--link-fixture <dir>]
 ta-install recover --root <dir> [--registry <dir>]
 ta-install backup --root <dir> --installation <id> --target <dir> --period <key>
+                  --attempt <id> --barrier-version <n>
 ta-install verify-target --root <dir> --installation <id> --target <dir>
 ta-install restore --root <dir> --installation <id> --bundle <file> --recovery-key-file <file>
-ta-install dispatch --spool <dir> -- backup|verify-target --root <dir> --installation <id> --target <dir> [--period <key>]
+ta-install dispatch --spool <dir> -- backup|verify-target --root <dir> --installation <id> --target <dir> [--period <key> --attempt <id> --barrier-version <n>]
 ta-install task-runner --root <dir> --installation <id> --spool <dir>
 ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
 ta-install reserve-instance-ports --ports-file <ports.json> --owner <owner> --apps a,b
@@ -206,6 +207,24 @@ components). Writing requires an active registered installation as described abo
 - **windows**: `instances/<slot>/windows/instance.json` facts for `TaVmsHost` and the installer
   scripts, `installations/<id>/infrastructure/windows/*` with PostgreSQL config and the RabbitMQ
   `rabbitmq-env-conf.bat` (separate Erlang node name, distribution/EPMD ports, base directory).
+
+## Site backup task (plan 47b)
+
+`ta-install backup` exports every Site database (`pg_dump --format=plain`) with each dump and its
+schema/realm/verification summary read from one exported PostgreSQL snapshot (`pg_export_snapshot`
+held open until `pg_dump --snapshot` finishes), so the database part and its metadata describe the
+same moment. A bundle is marked consistent only with the scheduler's confirmed maintenance barrier
+proof (`--attempt <uuid> --barrier-version <n>`); without it the task refuses to write a successful
+bundle. The publication key is `(site_id, periodKey)` (`site-<site_id>-<period_key>.tvmb`): parts
+are written to this attempt's `.tmp` file, verified read-back, then moved atomically; a retry
+verifies and reuses an existing bundle of the same Site/period without overwriting it, while a
+damaged or foreign file in that slot is refused. The bundle format v1 is streamed in both
+directions through bounded chunk buffers (parts over 2 GiB are supported without holding them in
+memory), and `restore` verifies the whole bundle before touching the target. `verify-target`
+checks the task's rights, the recovery key and database secret references, writability, and free
+space for the estimated export before the maintenance pause starts. A failed, cancelled or
+out-of-space export removes only its own temporary work directory and `.tmp` bundle and leaves
+previous periods untouched.
 
 ## SiteLink/NodeLink test fixture (plan 47c)
 

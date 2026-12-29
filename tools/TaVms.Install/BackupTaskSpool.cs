@@ -26,8 +26,17 @@ public static class BackupTaskSpool
     WriteIndented = false,
   };
 
-  private sealed record Request(
-    string Id, string Command, string Root, string InstallationId, string Target, string PeriodKey);
+  private sealed class Request
+  {
+    public string Id { get; set; } = "";
+    public string Command { get; set; } = "";
+    public string Root { get; set; } = "";
+    public string InstallationId { get; set; } = "";
+    public string Target { get; set; } = "";
+    public string PeriodKey { get; set; } = "";
+    public string AttemptId { get; set; } = "";
+    public ulong BarrierVersion { get; set; }
+  }
 
   /// <summary>
   /// Runs in the slot user's process: turns one task command line into a request file and waits
@@ -37,7 +46,7 @@ public static class BackupTaskSpool
   public static BackupTaskResult Dispatch(string spoolDirectory, IReadOnlyList<string> arguments)
   {
     if (arguments.Count == 0)
-      return new BackupTaskResult(false, "", "usage: ta-install dispatch --spool <dir> -- backup|verify-target --root <dir> --installation <id> --target <dir> [--period <key>]");
+      return new BackupTaskResult(false, "", "usage: ta-install dispatch --spool <dir> -- backup|verify-target --root <dir> --installation <id> --target <dir> [--period <key> --attempt <id> --barrier-version <n>]");
     var command = arguments[0];
     if (command is not (CommandBackup or CommandVerifyTarget))
       return new BackupTaskResult(false, "", $"unsupported backup task command '{command}'");
@@ -51,11 +60,27 @@ public static class BackupTaskSpool
     if (Required(options.Values, "target") is not { } target)
       return Failure("--target is required");
     var period = "";
+    var attempt = "";
+    ulong barrierVersion = 0;
     if (command == CommandBackup)
     {
       if (Required(options.Values, "period") is not { } requiredPeriod)
         return Failure("--period is required");
       period = requiredPeriod;
+      if (Required(options.Values, "attempt") is not { } requiredAttempt)
+        return Failure("--attempt is required");
+      if (!Guid.TryParse(requiredAttempt, out var parsedAttempt) || parsedAttempt == Guid.Empty)
+        return Failure("--attempt must be a non-empty UUID");
+      attempt = parsedAttempt.ToString();
+      if (Required(options.Values, "barrier-version") is not { } requiredVersion)
+        return Failure("--barrier-version is required");
+      if (!ulong.TryParse(requiredVersion, System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture, out barrierVersion) || barrierVersion == 0)
+        return Failure("--barrier-version must be a positive integer");
+    }
+    else if (options.Values.ContainsKey("attempt") || options.Values.ContainsKey("barrier-version"))
+    {
+      return Failure("--attempt and --barrier-version are only valid for backup");
     }
 
     var fullSpool = Path.GetFullPath(spoolDirectory);
@@ -66,8 +91,17 @@ public static class BackupTaskSpool
     var temporaryPath = Path.Combine(fullSpool, $".{RequestPathName(id)}.{Environment.ProcessId}.tmp");
     try
     {
-      File.WriteAllText(temporaryPath, JsonSerializer.Serialize(
-        new Request(id, command, Path.GetFullPath(root), installation, target, period), Json));
+      File.WriteAllText(temporaryPath, JsonSerializer.Serialize(new Request
+      {
+        Id = id,
+        Command = command,
+        Root = Path.GetFullPath(root),
+        InstallationId = installation,
+        Target = target,
+        PeriodKey = period,
+        AttemptId = attempt,
+        BarrierVersion = barrierVersion,
+      }, Json));
       SetMode(temporaryPath, ownerReadWrite: true, groupRead: true);
       File.Move(temporaryPath, requestPath, overwrite: false);
     }
@@ -158,7 +192,12 @@ public static class BackupTaskSpool
         throw new InvalidDataException("request is for another installation");
       if (request.Command == CommandBackup)
       {
-        var outcome = SiteBackupTask.Backup(root, installationId, request.Target, request.PeriodKey, env);
+        if (!Guid.TryParse(request.AttemptId, out var attemptId) || attemptId == Guid.Empty)
+          throw new InvalidDataException("backup task request has no valid attempt id");
+        if (request.BarrierVersion == 0)
+          throw new InvalidDataException("backup task request has no barrier version");
+        var outcome = SiteBackupTask.Backup(root, installationId, request.Target, request.PeriodKey, env,
+          new BackupBarrierProof(attemptId.ToString(), request.BarrierVersion));
         result = new BackupTaskResult(outcome.Ok, outcome.BundlePath, outcome.Error);
       }
       else if (request.Command == CommandVerifyTarget)
@@ -255,7 +294,7 @@ public static class BackupTaskSpool
         value = arguments[++i];
       else
         return new ParsedOptions(values, $"option '{arg}' requires a value");
-      if (key is not ("root" or "installation" or "target" or "period"))
+      if (key is not ("root" or "installation" or "target" or "period" or "attempt" or "barrier-version"))
         return new ParsedOptions(values, $"unsupported option '{arg}'");
       values[key] = value;
     }

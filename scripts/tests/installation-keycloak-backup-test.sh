@@ -225,8 +225,9 @@ SOURCE_LOGIN=$(token "$KCPORT1" "$REALM" "$CLIENT" "$USER_NAME" "$USER_PASSWORD"
 SOURCE_KID=$(jwt_kid "$SOURCE_LOGIN")
 ok "created user $USER_NAME with role $ROLE_NAME and logged in before the backup"
 
-# Quiesce Keycloak before the export (Keycloak realm consistency is R5's subject; snapshot
-# consistency with concurrent realm changes is R6).
+# Quiesce Keycloak before the export (the backup task reads the realm dump and its summary from
+# the same PostgreSQL snapshot; a consistent snapshot under concurrent writes is covered by
+# SiteBackupTaskTests).
 docker stop "$KC1" >/dev/null
 SOURCE_KEY_HASH=$(key_hash "$PG1" "$KC_DB")
 SOURCE_CREDENTIAL_HASH=$(credential_hash "$PG1" "$KC_DB")
@@ -234,7 +235,8 @@ SOURCE_CREDENTIAL_HASH=$(credential_hash "$PG1" "$KC_DB")
 
 TAVMS_BACKUP_POSTGRES_HOST=127.0.0.1 TAVMS_BACKUP_POSTGRES_PORT=$PORT1 \
   "${CLI[@]}" backup --root "$WORK/src-root" --installation kc-site \
-    --target "$WORK/backups" --period kc-1 > "$WORK/backup.json" || {
+    --target "$WORK/backups" --period kc-1 \
+    --attempt 55555555-5555-5555-5555-555555555555 --barrier-version 1 > "$WORK/backup.json" || {
       cat "$WORK/backup.json" >&2; fail "backup of the real Keycloak realm failed"; }
 BUNDLE=$(jq -r '.bundlePath' "$WORK/backup.json")
 [[ $(jq -r '.ok' "$WORK/backup.json") == true && -f $BUNDLE ]] || fail "backup did not produce a bundle"
