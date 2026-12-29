@@ -136,6 +136,32 @@ public sealed class SiteBackupTaskTests : IDisposable
   private static long QueryLong(string dsn, string sql) => long.Parse(QueryString(dsn, sql));
 
   [Fact]
+  public void Verify_target_checks_the_manifest_recovery_key_and_target_with_the_tasks_own_paths()
+  {
+    var root = Path.Combine(_work, "verify-root");
+    var registry = Path.Combine(_work, "verify-registry");
+    InstallationApplier.Apply(
+      ManifestReader.Parse("""{ "formatVersion": 1, "installationId": "verify-site", "profile": "site" }"""),
+      new ApplyOptions(registry, root, "host-v", CheckHostPorts: false, Environment: _ => null));
+
+    var target = Path.Combine(_work, "verify-target");
+    var ok = SiteBackupTask.VerifyTarget(root, "verify-site", target, _ => null);
+    Assert.True(ok.Ok, ok.Error);
+    Assert.True(Directory.Exists(target));
+    Assert.Empty(Directory.GetFiles(target));
+
+    Assert.False(SiteBackupTask.VerifyTarget(root, "verify-site", "relative/target", _ => null).Ok);
+    var file = Path.Combine(_work, "not-a-dir");
+    File.WriteAllText(file, "x");
+    var fileCheck = SiteBackupTask.VerifyTarget(root, "verify-site", file, _ => null);
+    Assert.False(fileCheck.Ok);
+    Assert.Contains("file", fileCheck.Error);
+    var missing = SiteBackupTask.VerifyTarget(root, "missing-site", target, _ => null);
+    Assert.False(missing.Ok);
+    Assert.Contains("manifest", missing.Error);
+  }
+
+  [Fact]
   public void Site_backup_exports_an_encrypted_bundle_and_restore_verifies_tree_rights_realm_and_site_id()
   {
     if (string.IsNullOrWhiteSpace(AdminDsn))

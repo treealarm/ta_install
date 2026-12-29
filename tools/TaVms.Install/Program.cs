@@ -340,6 +340,24 @@ try
       return result.Ok ? 0 : 1;
     }
 
+    case "verify-target":
+    {
+      var root = options.TryGetValue("root", out var rootValue)
+        ? Path.GetFullPath(rootValue)
+        : throw new ManifestException("--root is required for verify-target");
+      var installation = options.GetValueOrDefault("installation")
+        ?? throw new ManifestException("--installation is required for verify-target");
+      var target = options.GetValueOrDefault("target")
+        ?? throw new ManifestException("--target is required for verify-target");
+      var result = SiteBackupTask.VerifyTarget(root, installation, target);
+      Console.WriteLine(JsonSerializer.Serialize(new
+      {
+        ok = result.Ok,
+        error = result.Error,
+      }, new JsonSerializerOptions { WriteIndented = false }));
+      return result.Ok ? 0 : 1;
+    }
+
     case "restore":
     {
       var root = options.TryGetValue("root", out var rootValue)
@@ -668,6 +686,7 @@ static void Usage()
                         [--import-legacy] [--check-host-ports]
       ta-install recover --root <dir> [--registry <dir>]
       ta-install backup --root <dir> --installation <id> --target <dir> --period <key>
+      ta-install verify-target --root <dir> --installation <id> --target <dir>
       ta-install restore --root <dir> --installation <id> --bundle <file> --recovery-key-file <file>
       ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
                                 [--media-mtx true|false | --no-mediamtx] [--output <manifest.json>]

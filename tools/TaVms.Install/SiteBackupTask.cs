@@ -7,6 +7,7 @@ using Npgsql;
 namespace TaVms.Install;
 
 public sealed record BackupCommandResult(bool Ok, string BundlePath, string Error);
+public sealed record VerifyTargetCommandResult(bool Ok, string Error);
 public sealed record RestoreCommandResult(bool Ok, bool Verified, string Error, string SiteId, string JournalPath);
 
 /// <summary>
@@ -344,6 +345,51 @@ public static class SiteBackupTask
     catch (Exception ex) when (ex is ManifestException or IOException or UnauthorizedAccessException or NpgsqlException or InvalidDataException)
     {
       return new RestoreCommandResult(false, false, ex.Message, "", journalPath);
+    }
+  }
+
+  /// <summary>
+  /// Checks a candidate backup target with this task's own rights and paths: the installation
+  /// manifest and recovery key must be readable, the target must be an absolute writable
+  /// directory (probed with a file that is removed again). Never touches the target's contents.
+  /// </summary>
+  public static VerifyTargetCommandResult VerifyTarget(
+    string root, string installationId, string target, Func<string, string?>? environment = null)
+  {
+    var env = environment ?? Environment.GetEnvironmentVariable;
+    try
+    {
+      var fullRoot = Path.GetFullPath(root);
+      var (_, site) = LoadSite(fullRoot, installationId);
+      if (site.Legacy == true)
+        return new VerifyTargetCommandResult(false, "legacy imported layouts are backed up only after their explicit cutover");
+      var resources = site.Resources ?? throw new ManifestException("site instance has no resources");
+      var refs = resources.SecretRefs ?? site.SecretRefs ?? [];
+      var store = new SecretStore(fullRoot);
+      _ = ReadRecoveryKey(fullRoot, refs, store, environment);
+      _ = ResolveDatabases(resources, refs, store);
+      if (string.IsNullOrWhiteSpace(target))
+        return new VerifyTargetCommandResult(false, "target path is empty");
+      if (!Path.IsPathFullyQualified(target))
+        return new VerifyTargetCommandResult(false, $"target '{target}' is not an absolute path");
+      if (File.Exists(target))
+        return new VerifyTargetCommandResult(false, $"target '{target}' names a file, not a directory");
+      try
+      {
+        Directory.CreateDirectory(target);
+        var probe = Path.Combine(target, $".tavms-backup-verify-{Guid.NewGuid():N}");
+        File.WriteAllText(probe, "ok");
+        File.Delete(probe);
+      }
+      catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+      {
+        return new VerifyTargetCommandResult(false, $"target '{target}' is not writable: {ex.Message}");
+      }
+      return new VerifyTargetCommandResult(true, "");
+    }
+    catch (Exception ex) when (ex is ManifestException or IOException or UnauthorizedAccessException or InvalidDataException)
+    {
+      return new VerifyTargetCommandResult(false, ex.Message);
     }
   }
 
