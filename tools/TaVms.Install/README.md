@@ -45,6 +45,33 @@ installation before an existing file is replaced. An ambiguous auto-name is refu
 47809) per owner in the same registry; block allocation checks both TCP and UDP OS exclusion
 ranges.
 
+## Optional Node tasks (A2 fixture until 47f)
+
+A manifest Node runs `roitrc` and `analytics-worker` only when its declaration names the
+corresponding `tasks` (the 47f assignment is not implemented yet, so this is the test fixture):
+
+```json
+{ "formatVersion": 1, "instances": [
+  { "role": "node", "localName": "east", "mediaMtx": false,
+    "tasks": ["analytics", "roi"] }
+] }
+```
+
+Valid tasks are `"analytics"` and `"roi"`, on a node only and without duplicates. With no tasks the
+planner leaves both processes, their sidecars, units, services, ports, tokens and targets out of
+the plan: `MEDIA_SERVER_PAIRS` keeps an empty ROI segment and `DAPR_ANALYTICS_WORKER_APP_IDS` is
+empty for `vmsanalytics`. With a task the same plan supplies the suffixed app id
+(`analytics-worker-<name>`/`roitrc-<name>`), the app and worker RTSP ports
+(`analytics-worker.rtsp`, reserved inside the app band), loopback bind/advertise settings and the
+worker model path (`/models` in containers, `<install-prefix>/video_a/models` for systemd);
+`DAPR_ANALYTICS_WORKER_APP_IDS` names that real worker id and the media pair includes the ROI id.
+The worker and ROI listen on the contour loopback and the worker requires the generated
+`APP_API_TOKEN` on gRPC callbacks (see `../video_a`). Both tasks are supported on `compose` and
+`systemd`; `render` and `preflight` refuse them on `windows` and `kubernetes` before any process
+files are produced. `scripts/tests/installation-worker-live-test.sh` renders two tasked nodes
+and one empty node, checks their env/ports/isolation and starts the real worker and `roitrc` on
+their planned loopback ports.
+
 ## Host preflight
 
 An optional `requirements` object in the manifest declares what the host must have before any
@@ -91,7 +118,16 @@ to per-service env files.
 
 `--base-env <file>` adds shareable (non-secret) defaults from the product's `.env` to each
 service's own env file; passwords, tokens, broker/database credentials and instance paths still
-come only from the plan and secret files.
+come only from the plan and secret files. The filtered shareable snapshot is kept owner-only at
+`installations/<id>/base.env`, so a later `apply` or `render` without `--base-env` (for example
+`apply --provision` after a render with `--base-env`) reuses the same effective settings instead
+of rewriting service env files with missing values; a new `--base-env` replaces the snapshot.
+Before a render or apply with a known base environment replaces service files, each process's
+environment is checked for its required parameters (ports, database block, app ids, Keycloak and
+tokens, worker/ROI settings). A missing key fails with the instance, service and key names before
+any service env file is written; `render --apply` requires a complete environment even for a new
+installation. The base snapshot never contains credentials (`POSTGRES_*`,
+`RABBITMQ_*`, `KEYCLOAK_*`, `TAVMS_*`, tokens, passwords and keys are filtered out).
 
 ## Platform renderers
 
@@ -112,7 +148,15 @@ components). Writing requires an active registered installation as described abo
   a one-shot `db-prepare` unit running the same `scripts/prepare-databases.sh` with the slot's
   complete per-database blocks from the manifest (strict mode, no shared fallback), and the slot's
   nftables loopback filter; installation-scoped PostgreSQL/RabbitMQ units; `install.sh` scripts
-  create the dedicated users and install units. No Docker is required.
+  create the dedicated users and install units. No Docker is required. The install scripts grant
+  each slot/infrastructure user execute-only POSIX ACL traversal on the closed ancestor chain
+  (`setfacl`, execute-only fallback where ACL tooling is absent) without opening or listing the
+  installation root; the slot user owns only its own tree. PostgreSQL and RabbitMQ units run the
+  copies installed under `/etc/treealarm/postgres-init-<id>.sh` and
+  `/etc/treealarm/rabbitmq-init-<id>.sh`; the broker bootstrap builds the runtime config from the
+  secret-free rendered `rabbitmq.conf` plus the prepared owner-only `rabbitmq-admin.env`
+  (`default_user`/`default_pass`/`default_permissions`), so the administrator exists before
+  provisioning.
 - **kubernetes**: one manifest file per namespace with Namespace, Secrets, PVCs, Services,
   Deployments (+ Dapr annotations), Dapr Component CRs, a default-deny NetworkPolicy and explicit
   allows; `render` validates the rendered structure and fails on duplicate/missing references or

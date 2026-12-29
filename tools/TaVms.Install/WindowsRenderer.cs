@@ -21,6 +21,7 @@ public sealed class WindowsRenderer : IPlatformRenderer
   {
     if (context.LinkFixture is not null)
       throw new ManifestException("link fixture rendering is supported by the compose renderer only");
+    ServiceCatalog.CheckPlatformSupport(plan, Platform);
     var files = new List<RenderedFile>
     {
       new(InfrastructureJsonPath(plan.InstallationId), RenderInfrastructure(plan, context)),

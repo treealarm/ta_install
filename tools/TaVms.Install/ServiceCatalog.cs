@@ -11,7 +11,8 @@ internal sealed record ServiceDefinition(
   bool NeedsData = true,
   bool NeedsStorage = false,
   bool NeedsExports = false,
-  bool LegacyOnly = false);
+  bool LegacyOnly = false,
+  string? Task = null);
 
 internal static class ServiceCatalog
 {
@@ -43,8 +44,13 @@ internal static class ServiceCatalog
     new("vmsonvif-actors", "node", "suffix:vmsonvif-actors", "http", Placement: true),
     new("vmslogger", "node", "pair:logger", "grpc"),
     new("vmsanalytics", "node", "pair:analytics", "grpc", NeedsStorage: true),
-    new("roitrc", "node", "suffix:roitrc", "grpc", NeedsStorage: true),
-    new("analytics-worker", "node", "suffix:analytics-worker", "grpc", NeedsData: false),
+    // ROI transcoding and the video_a worker run only when the node has been assigned work for
+    // them (the manifest task switch is the 47f fixture): a node with no tasks runs neither their
+    // processes nor their sidecars, and names no target for them in MEDIA_SERVER_PAIRS.
+    new("roitrc", "node", "suffix:roitrc", "grpc", NeedsData: false, NeedsStorage: true,
+      Task: ManifestValidation.TaskRoi),
+    new("analytics-worker", "node", "suffix:analytics-worker", "grpc",
+      NeedsData: false, Task: ManifestValidation.TaskAnalytics),
     // Each contour has its own singleton: on a Node it hosts the NodeLink module and, from 47e,
     // the local timers; on a Site the SiteLink module and the store-wide coordination.
     new("vmssingleton", "node", "fixed:vmssingleton", "grpc"),
@@ -53,12 +59,50 @@ internal static class ServiceCatalog
     new("web-vms", "node", "suffix:web-vms", "http", NeedsExports: true, LegacyOnly: true),
   ];
 
-  public static IReadOnlyList<ServiceDefinition> ForRole(string role, bool includeLegacy = false) => role switch
+  public static IReadOnlyList<ServiceDefinition> ForRole(
+    string role, bool includeLegacy = false, IReadOnlySet<string>? tasks = null) => role switch
   {
     "site" => includeLegacy ? SiteServices : SiteServices.Where(s => !s.LegacyOnly).ToList(),
-    "node" => includeLegacy ? NodeServices : NodeServices.Where(s => !s.LegacyOnly).ToList(),
+    "node" => includeLegacy
+      ? NodeServices
+      : NodeServices.Where(s => !s.LegacyOnly && (s.Task is null || tasks?.Contains(s.Task) == true)).ToList(),
     _ => throw new ManifestException($"unknown role '{role}'"),
   };
+
+  /// <summary>The optional worker/ROI processes are Linux contour processes (compose and native
+  /// systemd): Windows has no build and a Kubernetes pod cannot share the contour loopback they
+  /// listen on. Checked before a renderer produces process files.</summary>
+  public static void CheckPlatformSupport(InstallationPlan plan, string platform)
+  {
+    if (platform is "compose" or "systemd") return;
+    foreach (var instance in plan.Instances)
+    {
+      foreach (var service in instance.Services)
+      {
+        if (service.Key is "roitrc" or "analytics-worker")
+          throw new ManifestException(
+            $"instance '{instance.Key}': service '{service.Key}' is not supported on platform '{platform}' " +
+            "(enabled by its node task; supported on compose and systemd)");
+      }
+    }
+  }
+
+  /// <summary>The declaration check before any apply/render side effect: a task that the target
+  /// platform cannot run is refused while nothing has been written yet.</summary>
+  public static void CheckPlatformSupport(ManifestDocument manifest, string platform)
+  {
+    if (platform is "compose" or "systemd") return;
+    foreach (var instance in manifest.Instances ?? [])
+    {
+      foreach (var task in instance.Tasks ?? [])
+      {
+        var key = task == ManifestValidation.TaskAnalytics ? "analytics-worker" : "roitrc";
+        throw new ManifestException(
+          $"instance '{instance.Role}/{instance.LocalName}': service '{key}' is not supported on platform '{platform}' " +
+          "(enabled by its node task; supported on compose and systemd)");
+      }
+    }
+  }
 
   public static string NodeSuffix(string localName) => localName == "main" ? "" : "-" + localName;
 
@@ -82,8 +126,9 @@ internal static class ServiceCatalog
     return prefix + suffix;
   }
 
-  public static List<PlannedService> ServicesFor(string role, string localName, bool includeLegacy = false) =>
-    ForRole(role, includeLegacy)
+  public static List<PlannedService> ServicesFor(
+    string role, string localName, bool includeLegacy = false, IReadOnlySet<string>? tasks = null) =>
+    ForRole(role, includeLegacy, tasks)
       .Select(s => new PlannedService
       {
         Key = s.Key,
@@ -110,6 +155,9 @@ internal static class ResourcePlanner
   public const int DaprInternalOffset = 96;
   public const int MetricsOffset = 128;
   public const int InstanceInfraOffset = 160;
+
+  // The video_a worker's RTSP push listener, inside the app band (below DaprHttpOffset).
+  public const int AnalyticsWorkerRtspOffset = AppOffset + 16;
 
   // Within an instance block, after the media ports.
   public const int PlacementHealthzOffset = InstanceInfraOffset + 8;

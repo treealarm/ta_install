@@ -15,17 +15,226 @@ public static class ServiceMaterializer
     ["vmsfs"] = ["fs"],
   };
 
-  public static void Materialize(InstallationPlan plan, SecretStore store, IReadOnlyDictionary<string, string>? baseEnv = null)
+  private static readonly HashSet<string> KeysAllowedEmpty = new(StringComparer.Ordinal)
   {
+    "MEDIA_SERVER_PAIRS",
+    "DAPR_ANALYTICS_WORKER_APP_IDS",
+  };
+
+  // Worker-only settings from the shared defaults: kept in the saved snapshot, handed only to an
+  // analytics-worker task and never copied into the environment of the other processes.
+  private static readonly HashSet<string> WorkerBaseKeys = new(StringComparer.Ordinal)
+  {
+    "ANALYTICS_MODEL_PATH", "ANALYTICS_DEVICE", "ANALYTICS_VIDEO_DECODER",
+    "ANALYTICS_REID_EMBED_INTERVAL_SEC", "ANALYTICS_STUB_SYNTHETIC_DETECTIONS",
+    "ANALYTICS_MAX_FILE_JOBS",
+  };
+
+  // Addresses/ids derived from one instance's plan and task; a shared legacy value must never
+  // reach a manifest contour.
+  private static readonly HashSet<string> PlanOwnedBaseKeys = new(StringComparer.Ordinal)
+  {
+    "DAPR_ANALYTICS_WORKER_APP_IDS", "GRPC_ROI_BIND", "GRPC_ROI_PORT", "ROI_ALLOWED_ROOTS",
+    "ANALYTICS_GRPC_BIND", "ANALYTICS_RTSP_BIND", "ANALYTICS_RTSP_PORT",
+    "ANALYTICS_ADVERTISE_HOST", "ANALYTICS_GRPC_PORT",
+  };
+
+  // The variables each process throws on when absent, checked before a render/apply changes the
+  // files processes switch to. Optional tuning knobs with code defaults are not listed here.
+  private static readonly Dictionary<string, string[]> ServiceContract = new(StringComparer.Ordinal)
+  {
+    ["vmscfg"] =
+      ["CFG_VMS_PORT", "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_CFG_DB", "POSTGRES_USER",
+       "POSTGRES_PASSWORD", "MEDIA_SERVER_PAIRS"],
+    ["vmsmap"] =
+      ["MAP_VMS_PORT", "DAPR_CFG_APP_ID", "PUBSUB_NAME", "DAPR_STATE_STORE_NAME", "POSTGRES_HOST",
+       "POSTGRES_PORT", "POSTGRES_MAP_DB", "POSTGRES_USER", "POSTGRES_PASSWORD"],
+    ["vmsutils"] = ["UTILS_VMS_PORT", "DAPR_CFG_APP_ID", "DAPR_STATE_STORE_NAME"],
+    ["vmsptztrackingsingleton"] = ["PTZ_TRACKING_VMS_PORT", "DAPR_CFG_APP_ID", "DAPR_MAP_APP_ID"],
+    ["vmslogger"] = ["LOGGER_VMS_PORT"],
+    ["web-vms"] =
+      ["WEB_VMS_PORT", "DAPR_LOGGER_APP_ID", "DAPR_CFG_APP_ID", "DAPR_MAP_APP_ID",
+       "DAPR_SINGLETON_APP_ID", "DAPR_UTILS_APP_ID", "DAPR_PTZ_TRACKING_APP_ID",
+       "VMS_WHEP_SESSION_KEY", "KEYCLOAK_URL", "KEYCLOAK_REALM_NAME", "KEYCLOAK_CLIENT_ID",
+       "KEYCLOAK_ADMIN_USER", "KEYCLOAK_ADMIN_PASSWORD"],
+    ["vms"] =
+      ["GRPC_VMS_PORT", "DAPR_GRPC_PORT", "APP_ID", "DAPR_CFG_APP_ID", "DAPR_UTILS_APP_ID",
+       "PUBSUB_NAME", "DAPR_STATE_STORE_NAME"],
+    ["vmsfs"] =
+      ["FS_VMS_PORT", "DAPR_CFG_APP_ID", "POSTGRES_FS_DB", "POSTGRES_FS_HOST", "POSTGRES_FS_PORT",
+       "POSTGRES_FS_USER", "POSTGRES_FS_PASSWORD"],
+    ["vmsonvif"] = ["ONVIF_SRV_PORT", "OWN_SERVER_ID", "DAPR_CFG_APP_ID", "PUBSUB_NAME", "APP_ID"],
+    ["vmsonvif-actors"] = ["ONVIF_ACTORS_PORT", "OWN_SERVER_ID"],
+    ["vmsanalytics"] =
+      ["ANALYTICS_VMS_PORT", "OWN_SERVER_ID", "DAPR_CFG_APP_ID", "PUBSUB_NAME",
+       "ANALYTICS_DEBOUNCE_SECONDS", "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_ANALYTICS_DB",
+       "POSTGRES_USER", "POSTGRES_PASSWORD", "DAPR_ANALYTICS_WORKER_APP_IDS"],
+    ["roitrc"] = ["APP_ID", "GRPC_ROI_BIND", "GRPC_ROI_PORT", "ROI_ALLOWED_ROOTS", "DAPR_GRPC_PORT", "APP_API_TOKEN"],
+    // The worker's own variables mirror ../video_a/main.cpp and watch_manager.cpp: its gRPC and
+    // RTSP listeners, the model and device, the decoder and the re-id interval.
+    ["analytics-worker"] =
+      ["APP_ID", "ANALYTICS_GRPC_PORT", "ANALYTICS_GRPC_BIND", "ANALYTICS_RTSP_PORT",
+       "ANALYTICS_RTSP_BIND", "ANALYTICS_ADVERTISE_HOST", "ANALYTICS_MODEL_PATH", "ANALYTICS_DEVICE",
+       "ANALYTICS_VIDEO_DECODER", "ANALYTICS_REID_EMBED_INTERVAL_SEC", "APP_API_TOKEN"],
+    ["vmsbacnet"] = ["BACNET_SRV_PORT", "APP_ID", "DAPR_CFG_APP_ID", "PUBSUB_NAME"],
+  };
+
+  public static void Materialize(
+    InstallationPlan plan, SecretStore store,
+    IReadOnlyDictionary<string, string>? baseEnv = null,
+    string? root = null,
+    string? platform = null,
+    string? installPrefix = null,
+    bool requireContracts = false)
+  {
+    var (effectiveBase, snapshot) = ResolveBaseEnv(plan, store, baseEnv, platform, installPrefix);
+    var prepared = new List<PreparedInstance>();
     foreach (var instance in plan.Instances)
-      MaterializeInstance(plan, instance, store, baseEnv);
+    {
+      var secrets = ResolveSecrets(instance, store);
+      var serviceEnvs = new SortedDictionary<string, SortedDictionary<string, string>>(StringComparer.Ordinal);
+      foreach (var service in instance.Services)
+      {
+        serviceEnvs[service.Key] = BuildServiceEnv(
+          plan, instance, service, secrets, effectiveBase, root, platform, installPrefix);
+      }
+      var sidecarEnvs = new SortedDictionary<string, SortedDictionary<string, string>>(StringComparer.Ordinal);
+      foreach (var service in instance.Services)
+        sidecarEnvs[service.Key] = BuildSidecarEnv(service, secrets);
+      prepared.Add(new PreparedInstance(
+        instance,
+        secrets,
+        serviceEnvs,
+        sidecarEnvs,
+        instance.Role == "site" ? BuildKeycloakEnv(plan, instance, secrets) : null,
+        instance.Role == "node" && instance.MediaMtx ? BuildMediaMtxEnv(instance, secrets) : null));
+    }
+
+    if (requireContracts)
+    {
+      var problems = new List<string>();
+      foreach (var item in prepared)
+        problems.AddRange(ContractProblems(item));
+      if (problems.Count > 0)
+        throw new ManifestException(
+          "service environment contract failed:\n  " + string.Join("\n  ", problems));
+    }
+
+    if (snapshot is not null)
+      store.WriteFile(BaseEnvPath(plan.InstallationId), snapshot, secret: true);
+
+    foreach (var item in prepared)
+      WriteInstance(plan, item, store);
+  }
+
+  private sealed record PreparedInstance(
+    InstanceStatePlan Instance,
+    Dictionary<string, string> Secrets,
+    SortedDictionary<string, SortedDictionary<string, string>> ServiceEnvs,
+    SortedDictionary<string, SortedDictionary<string, string>> SidecarEnvs,
+    SortedDictionary<string, string>? KeycloakEnv,
+    SortedDictionary<string, string>? MediaMtxEnv);
+
+  public static string BaseEnvPath(string installationId) => $"installations/{installationId}/base.env";
+
+  /// <summary>Whether a stored shareable defaults snapshot exists for this installation.</summary>
+  public static bool HasSavedBaseEnv(InstallationPlan plan, SecretStore store) =>
+    store.TryReadSecret(BaseEnvPath(plan.InstallationId)) is not null;
+
+  /// <summary>Resolves the effective shareable defaults: an explicit --base-env replaces the saved
+  /// snapshot (only non-secret keys are persisted); a repeated apply or render without the flag
+  /// reuses the saved snapshot instead of rewriting service envs with half their values missing.</summary>
+  private static (IReadOnlyDictionary<string, string> Effective, string? Snapshot) ResolveBaseEnv(
+    InstallationPlan plan, SecretStore store, IReadOnlyDictionary<string, string>? baseEnv,
+    string? platform, string? installPrefix)
+  {
+    if (baseEnv is not null)
+    {
+      var filtered = new SortedDictionary<string, string>(StringComparer.Ordinal);
+      foreach (var (key, value) in baseEnv)
+      {
+        if (IsSnapshotBaseVariable(key)) filtered[key] = value;
+      }
+      if (plan.Instances.Any(i => i.Services.Any(s => s.Key == "analytics-worker")))
+      {
+        if (platform == "systemd")
+          filtered["ANALYTICS_MODEL_PATH"] =
+            (installPrefix ?? "/opt/treealarm/vms").TrimEnd('/') + "/video_a/models";
+        else if (platform is "compose" or "kubernetes" && !filtered.ContainsKey("ANALYTICS_MODEL_PATH"))
+          filtered["ANALYTICS_MODEL_PATH"] = "/models";
+      }
+      return (filtered, FormatEnv(filtered));
+    }
+    var saved = store.TryReadSecret(BaseEnvPath(plan.InstallationId));
+    if (saved is null) return (new SortedDictionary<string, string>(StringComparer.Ordinal), null);
+    var parsed = new SortedDictionary<string, string>(StringComparer.Ordinal);
+    foreach (var raw in saved.Split('\n'))
+    {
+      var line = raw.Trim();
+      if (line.Length == 0 || line.StartsWith('#')) continue;
+      var eq = line.IndexOf('=');
+      if (eq <= 0) continue;
+      var key = line[..eq].Trim();
+      var value = line[(eq + 1)..];
+      if (value.Length >= 2 && (value[0] == '"' && value[^1] == '"' || value[0] == '\'' && value[^1] == '\''))
+        value = value[1..^1];
+      if (IsSnapshotBaseVariable(key)) parsed[key] = value;
+    }
+    return (parsed, null);
+  }
+
+  private static bool IsSnapshotBaseVariable(string key) =>
+    !PlanOwnedBaseKeys.Contains(key) && IsSafeBaseVariable(key);
+
+  private static IEnumerable<string> ContractProblems(PreparedInstance item)
+  {
+    var instance = item.Instance;
+    foreach (var service in instance.Services)
+    {
+      if (!item.ServiceEnvs.TryGetValue(service.Key, out var env)) continue;
+      var required = ContractFor(instance, service);
+      var missing = required
+        .Where(key => !env.TryGetValue(key, out var value) ||
+          (string.IsNullOrEmpty(value) && !KeysAllowedEmpty.Contains(key)))
+        .ToList();
+      if (missing.Count > 0)
+        yield return $"instance '{instance.Key}' service '{service.Key}' is missing required environment: " +
+          string.Join(", ", missing);
+      if (!env.TryGetValue("APP_API_TOKEN", out var appToken) || string.IsNullOrEmpty(appToken))
+        yield return $"instance '{instance.Key}' service '{service.Key}' has no APP_API_TOKEN";
+      if (!env.TryGetValue("DAPR_API_TOKEN", out var apiToken) || string.IsNullOrEmpty(apiToken))
+        yield return $"instance '{instance.Key}' service '{service.Key}' has no DAPR_API_TOKEN";
+      if (!item.SidecarEnvs.TryGetValue(service.Key, out var sidecar))
+        yield return $"instance '{instance.Key}' service '{service.Key}' has no sidecar environment";
+      else
+      {
+        foreach (var key in new[] { "DAPR_API_TOKEN", "APP_API_TOKEN", "DAPR_HOST_IP" })
+        {
+          if (!sidecar.TryGetValue(key, out var value) || string.IsNullOrEmpty(value))
+            yield return $"instance '{instance.Key}' sidecar '{service.Key}' is missing {key}";
+        }
+      }
+    }
+  }
+
+  private static string[] ContractFor(InstanceStatePlan instance, PlannedService service)
+  {
+    if (service.Key == "vmssingleton")
+      return instance.Role == "node"
+        ? ["SINGLETON_VMS_PORT"]
+        : ["SINGLETON_VMS_PORT", "DAPR_CFG_APP_ID", "DAPR_MAP_APP_ID", "DAPR_STATE_STORE_NAME"];
+    return ServiceContract.TryGetValue(service.Key, out var keys) ? keys : [];
   }
 
   /// <summary>Environment keys that are configuration, not credentials: a service may receive
   /// them from the shared defaults, while passwords, keys, tokens and broker/database credentials
   /// come only from the instance's own plan and secret references.</summary>
-  public static bool IsShareableBaseVariable(string key)
+  public static bool IsShareableBaseVariable(string key) =>
+    !WorkerBaseKeys.Contains(key) && IsSnapshotBaseVariable(key);
+
+  private static bool IsSafeBaseVariable(string key)
   {
+    if (PlanOwnedBaseKeys.Contains(key)) return false;
     if (key.StartsWith("POSTGRES_", StringComparison.Ordinal) ||
         key.StartsWith("RABBITMQ_", StringComparison.Ordinal) ||
         key.StartsWith("KEYCLOAK_", StringComparison.Ordinal) ||
@@ -85,10 +294,9 @@ public static class ServiceMaterializer
     }
   }
 
-  private static void MaterializeInstance(
-    InstallationPlan plan, InstanceStatePlan instance, SecretStore store,
-    IReadOnlyDictionary<string, string>? baseEnv)
+  private static void WriteInstance(InstallationPlan plan, PreparedInstance item, SecretStore store)
   {
+    var instance = item.Instance;
     foreach (var (key, path) in instance.Paths)
     {
       if (key == "resolver") continue; // a SQLite file, not a directory
@@ -103,15 +311,17 @@ public static class ServiceMaterializer
     foreach (var path in plan.Resources.Paths.Values)
       store.EnsureDirectory(path, secret: path.EndsWith("/secrets", StringComparison.Ordinal));
 
-    var secrets = ResolveSecrets(instance, store);
     foreach (var service in instance.Services)
-      WriteServiceEnv(plan, instance, service, secrets, store, baseEnv);
-    WriteSidecars(plan, instance, secrets, store);
-    WriteComponents(plan, instance, secrets, store);
-    if (instance.Role == "site")
-      WriteKeycloakEnv(plan, instance, secrets, store);
-    if (instance.Role == "node" && instance.MediaMtx)
-      WriteMediaMtxEnv(instance, secrets, store);
+    {
+      store.WriteFile($"{instance.Paths["config"]}/{service.Key}.env",
+        FormatEnv(item.ServiceEnvs[service.Key]), secret: true);
+    }
+    WriteSidecars(plan, instance, item.SidecarEnvs, item.Secrets, store);
+    WriteComponents(plan, instance, item.Secrets, store);
+    if (item.KeycloakEnv is not null)
+      store.WriteFile($"{instance.Paths["config"]}/keycloak.env", FormatEnv(item.KeycloakEnv), secret: true);
+    if (item.MediaMtxEnv is not null)
+      store.WriteFile($"{instance.Paths["config"]}/mediamtx.env", FormatEnv(item.MediaMtxEnv), secret: true);
   }
 
   private static Dictionary<string, string> ResolveSecrets(InstanceStatePlan instance, SecretStore store) =>
@@ -133,7 +343,8 @@ public static class ServiceMaterializer
   /// neighbours (no other database, broker or contour credential).</summary>
   public static SortedDictionary<string, string> BuildServiceEnv(
     InstallationPlan plan, InstanceStatePlan instance, PlannedService service,
-    Dictionary<string, string> secrets, IReadOnlyDictionary<string, string>? baseEnv)
+    Dictionary<string, string> secrets, IReadOnlyDictionary<string, string>? baseEnv,
+    string? root = null, string? platform = null, string? installPrefix = null)
   {
     var env = new SortedDictionary<string, string>(StringComparer.Ordinal);
     if (baseEnv is not null)
@@ -160,8 +371,39 @@ public static class ServiceMaterializer
     if (instance.Ports.TryGetValue($"{service.Key}.app", out var appPort) &&
         PlatformCatalog.TryFor(service.Key, out var platformService))
       env[platformService.PortVariable] = appPort.ToString();
-    if (service.Key == "roitrc" && instance.Paths.TryGetValue("root", out var instanceRoot))
-      env["ROI_ALLOWED_ROOTS"] = instanceRoot;
+    if (service.Key == "roitrc")
+    {
+      // The worker and ROI listen on the contour's loopback only; the sidecar runs beside them.
+      env["GRPC_ROI_BIND"] = "127.0.0.1";
+      if (root is null)
+        throw new ManifestException($"instance '{instance.Key}': root is required for the roitrc environment");
+      if (!instance.Paths.TryGetValue("storage", out var storage))
+        throw new ManifestException($"instance '{instance.Key}' has no storage path for roitrc");
+      env["ROI_ALLOWED_ROOTS"] =
+        root.TrimEnd('/', '\\') + "/" + storage.Replace('\\', '/').TrimStart('/');
+    }
+    if (service.Key == "analytics-worker")
+    {
+      env["ANALYTICS_GRPC_BIND"] = "127.0.0.1";
+      env["ANALYTICS_RTSP_BIND"] = "127.0.0.1";
+      env["ANALYTICS_ADVERTISE_HOST"] = "127.0.0.1";
+      if (!instance.Ports.TryGetValue("analytics-worker.rtsp", out var rtspPort))
+        throw new ManifestException(
+          $"instance '{instance.Key}' enables the analytics worker but has no analytics-worker.rtsp port");
+      env["ANALYTICS_RTSP_PORT"] = rtspPort.ToString();
+      if (baseEnv is not null)
+      {
+        foreach (var key in WorkerBaseKeys)
+        {
+          if (baseEnv.TryGetValue(key, out var value)) env[key] = value;
+        }
+      }
+    }
+    if (service.Key == "vmsanalytics")
+    {
+      var worker = instance.Services.FirstOrDefault(s => s.Key == "analytics-worker");
+      env["DAPR_ANALYTICS_WORKER_APP_IDS"] = worker?.AppId ?? "";
+    }
     if (instance.Role == "node" && !string.IsNullOrEmpty(instance.ServerId) &&
         service.Key is "vmsonvif" or "vmsonvif-actors" or "vmsanalytics")
       env["OWN_SERVER_ID"] = instance.ServerId;
@@ -224,17 +466,10 @@ public static class ServiceMaterializer
     return env;
   }
 
-  private static void WriteServiceEnv(
-    InstallationPlan plan, InstanceStatePlan instance, PlannedService service,
-    Dictionary<string, string> secrets, SecretStore store,
-    IReadOnlyDictionary<string, string>? baseEnv)
-  {
-    var env = BuildServiceEnv(plan, instance, service, secrets, baseEnv);
-    store.WriteFile($"{instance.Paths["config"]}/{service.Key}.env", FormatEnv(env), secret: true);
-  }
-
   private static void WriteSidecars(
-    InstallationPlan plan, InstanceStatePlan instance, Dictionary<string, string> secrets, SecretStore store)
+    InstallationPlan plan, InstanceStatePlan instance,
+    SortedDictionary<string, SortedDictionary<string, string>> sidecarEnvs,
+    Dictionary<string, string> secrets, SecretStore store)
   {
     var daprDir = Path.GetDirectoryName(instance.Paths["components"])!.Replace('\\', '/');
     var configYaml = $$"""
@@ -255,8 +490,8 @@ public static class ServiceMaterializer
     foreach (var service in instance.Services)
     {
       var upperKey = service.Key.ToUpperInvariant().Replace('-', '_');
-      var env = BuildSidecarEnv(service, secrets);
-      store.WriteFile($"{instance.Paths["config"]}/{service.Key}.dapr.env", FormatEnv(env), secret: true);
+      store.WriteFile($"{instance.Paths["config"]}/{service.Key}.dapr.env",
+        FormatEnv(sidecarEnvs[service.Key]), secret: true);
       store.WriteFile($"{instance.Paths["secrets"]}/dapr/{service.Key}.api-token",
         secrets[$"DAPR_API_TOKEN_{upperKey}"] + "\n", secret: true);
       store.WriteFile($"{instance.Paths["secrets"]}/dapr/{service.Key}.app-token",
@@ -421,14 +656,6 @@ public static class ServiceMaterializer
     };
   }
 
-  private static void WriteKeycloakEnv(
-    InstallationPlan plan, InstanceStatePlan instance, Dictionary<string, string> secrets, SecretStore store)
-  {
-    var env = BuildKeycloakEnv(plan, instance, secrets);
-    if (env is null) return;
-    store.WriteFile($"{instance.Paths["config"]}/keycloak.env", FormatEnv(env), secret: true);
-  }
-
   public static SortedDictionary<string, string> BuildMediaMtxEnv(
     InstanceStatePlan instance, Dictionary<string, string> secrets) =>
     new(StringComparer.Ordinal)
@@ -448,13 +675,6 @@ public static class ServiceMaterializer
       ["MTX_SRT"] = "no",
       ["MTX_MOQ"] = "no",
     };
-
-  private static void WriteMediaMtxEnv(
-    InstanceStatePlan instance, Dictionary<string, string> secrets, SecretStore store)
-  {
-    store.WriteFile($"{instance.Paths["config"]}/mediamtx.env",
-      FormatEnv(BuildMediaMtxEnv(instance, secrets)), secret: true);
-  }
 
   public static string FormatEnv(SortedDictionary<string, string> env)
   {

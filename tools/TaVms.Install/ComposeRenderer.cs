@@ -272,7 +272,7 @@ public sealed class ComposeRenderer : IPlatformRenderer
       ["TAVMS_DAPR_RESOLVER"] = "/dapr/nameresolution.db",
     };
     if (service.Key == "roitrc")
-      env["ROI_ALLOWED_ROOTS"] = ContainerRoot;
+      env["ROI_ALLOWED_ROOTS"] = ContainerRoot + "/media_storage";
     if (context.LinkFixture is not null && service.Key == "vmssingleton")
     {
       var entry = context.LinkFixture.Require(instance);

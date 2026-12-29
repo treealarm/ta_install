@@ -254,7 +254,8 @@ public sealed class PlatformRenderTests
     Assert.Contains("  token: ", apiTokenSecret);
     Assert.DoesNotContain("app-token", apiTokenSecret);
     var nodeManifest = files.Single(f => f.RelativePath == KubernetesRenderer.InstanceManifestPath(plan.Instances.Single(i => i.Role == "node").Slot)).Content;
-    Assert.Contains("ROI_ALLOWED_ROOTS", nodeManifest);
+    Assert.DoesNotContain("ROI_ALLOWED_ROOTS", nodeManifest);
+    Assert.DoesNotContain("analytics-worker", nodeManifest);
     Assert.Contains(KubernetesRenderer.InfraNamespace(plan.InstallationId),
       files.Single(f => f.RelativePath == KubernetesRenderer.InfraManifestPath(plan.InstallationId)).Content);
     // Secrets are base64-encoded only.

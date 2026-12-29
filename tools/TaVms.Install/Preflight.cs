@@ -316,6 +316,16 @@ public static class HostPreflight
       if (!IsExecutableInPath("docker", host))
         issues.Add($"installation '{plan.InstallationId}': required executable 'docker' was not found in PATH");
     }
+    if (string.Equals(platform, "windows", StringComparison.Ordinal) ||
+        string.Equals(platform, "kubernetes", StringComparison.Ordinal))
+    {
+      foreach (var instance in plan.Instances)
+      {
+        foreach (var service in instance.Services.Where(s => s.Key is "roitrc" or "analytics-worker"))
+          issues.Add($"instance '{instance.Key}': service '{service.Key}' is not supported on platform '{platform}' " +
+            "(enabled by its node task; supported on compose and systemd)");
+      }
+    }
   }
 
   private static void CheckHardware(

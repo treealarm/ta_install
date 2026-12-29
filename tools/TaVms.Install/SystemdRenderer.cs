@@ -25,6 +25,7 @@ public sealed class SystemdRenderer : IPlatformRenderer
       new(InfraPostgresUnitPath(plan.InstallationId), RenderInfraPostgres(plan, context)),
       new(InfraRabbitMqUnitPath(plan.InstallationId), RenderInfraRabbitMq(plan, context)),
       new(InfraPostgresInitPath(plan.InstallationId), RenderPostgresInit(plan, context)),
+      new(InfraRabbitMqInitPath(plan.InstallationId), RenderRabbitMqInit(plan, context)),
       new(InfraInstallPath(plan.InstallationId), RenderInfraInstall(plan, context)),
       new($"installations/{plan.InstallationId}/infrastructure/config/rabbitmq.conf",
         RenderRabbitMqConfig(plan)),
@@ -81,6 +82,12 @@ public sealed class SystemdRenderer : IPlatformRenderer
     $"installations/{installationId}/infrastructure/systemd/tavms-infra-{installationId}-rabbitmq.service";
   public static string InfraPostgresInitPath(string installationId) =>
     $"installations/{installationId}/infrastructure/systemd/postgres-init.sh";
+  public static string InfraRabbitMqInitPath(string installationId) =>
+    $"installations/{installationId}/infrastructure/systemd/rabbitmq-init.sh";
+  public static string InstalledPostgresInitPath(string installationId) =>
+    $"/etc/treealarm/postgres-init-{installationId}.sh";
+  public static string InstalledRabbitMqInitPath(string installationId) =>
+    $"/etc/treealarm/rabbitmq-init-{installationId}.sh";
   public static string InfraInstallPath(string installationId) =>
     $"installations/{installationId}/infrastructure/systemd/install.sh";
   public static string InfraRabbitMqEnvPath(string installationId) =>
@@ -121,7 +128,9 @@ public sealed class SystemdRenderer : IPlatformRenderer
     var port = plan.Resources.Ports["postgres"];
     var data = context.Absolute(paths["postgres"]);
     var bin = context.InstallPrefix.TrimEnd('/') + "/pgsql/bin";
-    var initScript = context.Absolute(InfraPostgresInitPath(id));
+    // The installed copy under /etc/treealarm, not the source under the installation root: the
+    // postgres user needs only the protected executable and its own chain, not the root tree.
+    var initScript = InstalledPostgresInitPath(id);
     var runtime = $"tavms-pg-{id}";
     return RenderText.Join([
       "[Unit]",
@@ -168,6 +177,7 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"Group={names["rabbitmqOsUser"]}",
       $"WorkingDirectory={SystemdArg(data)}",
       $"EnvironmentFile={SystemdArg(envFile)}",
+      $"ExecStartPre=/bin/sh {SystemdArg(InstalledRabbitMqInitPath(id))}",
       $"ExecStart={SystemdArg(prefix + "/rabbitmq/sbin/rabbitmq-server")}",
       "Restart=on-failure",
       "NoNewPrivileges=true",
@@ -202,6 +212,43 @@ public sealed class SystemdRenderer : IPlatformRenderer
     ]);
   }
 
+  private static string RenderRabbitMqInit(InstallationPlan plan, RenderContext context)
+  {
+    var id = plan.InstallationId;
+    var paths = plan.Resources.Paths;
+    var baseConfig = context.Absolute($"installations/{id}/infrastructure/config/rabbitmq.conf");
+    var adminEnv = context.Absolute(paths["secrets"] + "/rabbitmq-admin.env");
+    var outConfig = context.Absolute(paths["rabbitmq"] + "/rabbitmq.conf");
+    return RenderText.Join([
+      "#!/bin/sh",
+      $"# Builds the effective RabbitMQ configuration of installation {id} before every start:",
+      "# the rendered settings plus the prepared administrator credentials, so the broker bootstraps",
+      "# its administrator on the first start with the password provisioning expects.",
+      "set -eu",
+      $"BASE={ShellQuote(baseConfig)}",
+      $"ADMIN={ShellQuote(adminEnv)}",
+      $"OUT={ShellQuote(outConfig)}",
+      "set -a",
+      ". \"$ADMIN\"",
+      "set +a",
+      "if [ -z \"${RABBITMQ_DEFAULT_USER:-}\" ] || [ -z \"${RABBITMQ_DEFAULT_PASS:-}\" ]; then",
+      "  echo \"rabbitmq-init: RABBITMQ_DEFAULT_USER/PASS are missing in $ADMIN\" >&2",
+      "  exit 1",
+      "fi",
+      "umask 077",
+      "tmp=\"$OUT.tmp.$$\"",
+      "{",
+      "  cat \"$BASE\"",
+      "  printf 'default_user = %s\\n' \"$RABBITMQ_DEFAULT_USER\"",
+      "  printf 'default_pass = %s\\n' \"$RABBITMQ_DEFAULT_PASS\"",
+      "  printf 'default_permissions.configure = .*\\n'",
+      "  printf 'default_permissions.read = .*\\n'",
+      "  printf 'default_permissions.write = .*\\n'",
+      "} > \"$tmp\"",
+      "mv \"$tmp\" \"$OUT\"",
+    ]);
+  }
+
   private static string RenderRabbitMqConfig(InstallationPlan plan)
   {
     var ports = plan.Resources.Ports;
@@ -218,38 +265,73 @@ public sealed class SystemdRenderer : IPlatformRenderer
     var id = plan.InstallationId;
     var names = plan.Resources.Names;
     var paths = plan.Resources.Paths;
+    var rootDir = context.Root.TrimEnd('/', '\\');
+    var infraDir = context.Absolute($"installations/{id}/infrastructure");
+    var installationDir = context.Absolute($"installations/{id}");
+    var installationsDir = context.Absolute("installations");
     var unitDir = context.Absolute($"installations/{id}/infrastructure/systemd");
     var pgData = context.Absolute(paths["postgres"]);
     var rmqData = context.Absolute(paths["rabbitmq"]);
     var logs = context.Absolute(paths["logs"]);
     var secrets = context.Absolute(paths["secrets"]);
     var config = context.Absolute($"installations/{id}/infrastructure/config");
-    return RenderText.Join([
+    var lines = new List<string>
+    {
       "#!/bin/sh",
       $"# Installs the shared infrastructure units of installation {id}. Run as root.",
       "set -eu",
       $"PGRUN={ShellQuote(names["postgresOsUser"])}",
       $"RMQUSER={ShellQuote(names["rabbitmqOsUser"])}",
-      $"chmod 0755 {ShellQuote(context.Root.TrimEnd('/'))} 2>/dev/null || true",
+      // Tighten the directories on the chain and grant traverse-only ACLs for the two service
+      // users: each one reaches its own files without listing or traversing the rest of the root.
+      $"chmod 0700 {ShellQuote(rootDir)} {ShellQuote(installationsDir)} {ShellQuote(installationDir)} " +
+        $"{ShellQuote(infraDir)} {ShellQuote(secrets)} 2>/dev/null || true",
+    };
+    lines.AddRange(GrantTraverseLines());
+    lines.AddRange([
       "for u in \"$PGRUN\" \"$RMQUSER\"; do",
       "  id -u \"$u\" >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin \"$u\"",
       "done",
+      $"grant_traverse \"$PGRUN\" {ShellQuote(secrets)}",
+      $"grant_traverse \"$RMQUSER\" {ShellQuote(secrets)}",
       $"chown -R \"$PGRUN:$PGRUN\" {ShellQuote(pgData)}",
       $"chmod 0700 {ShellQuote(pgData)}",
-      $"chmod 0755 {ShellQuote(secrets)}",
       $"chown \"root:$PGRUN\" {ShellQuote(secrets + "/postgres-admin.password")}",
       $"chmod 0640 {ShellQuote(secrets + "/postgres-admin.password")}",
       $"chown -R \"$RMQUSER:$RMQUSER\" {ShellQuote(rmqData)} {ShellQuote(logs)} {ShellQuote(config)}",
-      $"chown root:\"$RMQUSER\" {ShellQuote(secrets + "/rabbitmq-admin.password")}",
-      $"chmod 0640 {ShellQuote(secrets + "/rabbitmq-admin.password")}",
+      $"chmod 0700 {ShellQuote(rmqData)} {ShellQuote(logs)} {ShellQuote(config)}",
+      $"chown root:\"$RMQUSER\" {ShellQuote(secrets + "/rabbitmq-admin.password")} " +
+        $"{ShellQuote(secrets + "/rabbitmq-admin.env")}",
+      $"chmod 0640 {ShellQuote(secrets + "/rabbitmq-admin.password")} " +
+        $"{ShellQuote(secrets + "/rabbitmq-admin.env")}",
       $"install -m 0644 {ShellQuote(unitDir)}/*.service {ShellQuote(unitDir)}/*.target /etc/systemd/system/",
-      $"install -m 0755 {ShellQuote(unitDir + "/postgres-init.sh")} " +
-        "/etc/treealarm/postgres-init-" + id + ".sh 2>/dev/null || install -D -m 0755 " +
-        $"{ShellQuote(unitDir + "/postgres-init.sh")} /etc/treealarm/postgres-init-{id}.sh",
+      $"install -D -m 0755 {ShellQuote(unitDir + "/postgres-init.sh")} {ShellQuote(InstalledPostgresInitPath(id))}",
+      $"install -D -m 0755 {ShellQuote(unitDir + "/rabbitmq-init.sh")} {ShellQuote(InstalledRabbitMqInitPath(id))}",
       "systemctl daemon-reload",
       $"systemctl enable tavms-infra-{id}.target",
     ]);
+    return RenderText.Join(lines);
   }
+
+  // Ensures a service user can pass through every directory on the chain up to / without
+  // listing it. A named POSIX ACL entry (execute-only) is the normal path; where the filesystem
+  // tooling is missing, execute-only for others is the fallback.
+  private static IEnumerable<string> GrantTraverseLines() =>
+  [
+    "grant_traverse() {",
+    "  _user=$1; _path=$2",
+    "  while [ -n \"$_path\" ] && [ \"$_path\" != \"/\" ]; do",
+    "    if [ -d \"$_path\" ]; then",
+    "      if command -v setfacl >/dev/null 2>&1; then",
+    "        setfacl -m \"u:$_user:--x\" \"$_path\" 2>/dev/null || chmod o+x \"$_path\" 2>/dev/null || true",
+    "      else",
+    "        chmod o+x \"$_path\" 2>/dev/null || true",
+    "      fi",
+    "    fi",
+    "    _path=$(dirname \"$_path\")",
+    "  done",
+    "}",
+  ];
 
   private static string RenderAppUnit(
     InstallationPlan plan, InstanceStatePlan instance, PlannedService service, RenderContext context)
@@ -496,6 +578,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
       tcp.Add(instance.Ports["placement.healthz"]);
       tcp.Add(instance.Ports["placement.metrics"]);
     }
+    if (instance.Ports.TryGetValue("analytics-worker.rtsp", out var workerRtsp))
+      tcp.Add(workerRtsp);
     if (instance.Role == "site" && instance.Ports.TryGetValue("keycloak.http", out var kc))
       tcp.Add(kc);
     if (instance.MediaMtx)
@@ -567,17 +651,26 @@ public sealed class SystemdRenderer : IPlatformRenderer
   {
     var dir = context.Absolute($"instances/{instance.Slot}/systemd");
     var root = context.Absolute($"instances/{instance.Slot}");
+    var instancesDir = context.Absolute("instances");
+    var rootDir = context.Root.TrimEnd('/', '\\');
     var user = instance.Names["osUser"];
     var all = unitNames.Append(FirewallUnitName(instance))
       .Concat([$"tavms-{instance.Slot}.target"]).ToList();
     var enable = string.Join(' ', all);
-    return RenderText.Join([
+    var lines = new List<string>
+    {
       "#!/bin/sh",
       $"# Installs slot {instance.Slot} ({instance.Key}) as systemd units. Run as root.",
       "set -eu",
       $"USER={ShellQuote(user)}",
-      $"chmod 0755 {ShellQuote(context.Root.TrimEnd('/'))} 2>/dev/null || true",
+      // The slot user owns only its own tree; ancestors are execute-only for it (ACL), never
+      // readable or listable, so another slot or local account cannot enter.
+      $"chmod 0700 {ShellQuote(rootDir)} {ShellQuote(instancesDir)} 2>/dev/null || true",
+    };
+    lines.AddRange(GrantTraverseLines());
+    lines.AddRange([
       "id -u \"$USER\" >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin \"$USER\"",
+      $"grant_traverse \"$USER\" {ShellQuote(instancesDir)}",
       $"chown -R \"$USER:$USER\" {ShellQuote(root)}",
       $"chmod 0700 {ShellQuote(root)}",
       $"install -m 0644 {ShellQuote(dir)}/*.service {ShellQuote(dir)}/*.target /etc/systemd/system/",
@@ -585,6 +678,7 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"systemctl enable {enable}",
       $"systemctl start tavms-{instance.Slot}.target",
     ]);
+    return RenderText.Join(lines);
   }
 
   private static string SystemdArg(string value) =>
@@ -641,7 +735,7 @@ public sealed class SystemdRenderer : IPlatformRenderer
         ["HOME"] = context.Absolute(paths["rabbitmq"]),
         ["RABBITMQ_NODENAME"] = names["rabbitNodename"],
         ["RABBITMQ_NODE_PORT"] = ports["rabbitmq"].ToString(),
-        ["RABBITMQ_CONFIG_FILE"] = context.Absolute($"installations/{id}/infrastructure/config/rabbitmq.conf"),
+        ["RABBITMQ_CONFIG_FILE"] = context.Absolute(paths["rabbitmq"] + "/rabbitmq.conf"),
         ["RABBITMQ_ENABLED_PLUGINS_FILE"] = context.Absolute($"installations/{id}/infrastructure/config/enabled_plugins"),
         ["RABBITMQ_MNESIA_BASE"] = context.Absolute(paths["rabbitmq"] + "/mnesia"),
         ["RABBITMQ_LOG_BASE"] = context.Absolute(paths["logs"]),

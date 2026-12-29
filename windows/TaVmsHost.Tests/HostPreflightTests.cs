@@ -205,8 +205,7 @@ public sealed class HostPreflightTests : IDisposable
       P("dapr/placement"), P("mediamtx/mediamtx"),
       P("vms/vms"), P("dotnet/VmsFs/VmsFs"), P("dotnet/VmsOnvif/VmsOnvif"),
       P("dotnet/VmsOnvifActors/VmsOnvifActors"), P("dotnet/VmsLogger/VmsLogger"),
-      P("dotnet/VmsAnalytics/VmsAnalytics"), P("roitrc/roitrc"),
-      P("video_a/analytics-worker"), P("dotnet/VmsSingleton/VmsSingleton"),
+      P("dotnet/VmsAnalytics/VmsAnalytics"), P("dotnet/VmsSingleton/VmsSingleton"),
     ];
     var options = new PreflightOptions(Root: RootPath, Platform: "systemd",
       InstallPrefix: Prefix, CheckRootWritable: true);
@@ -221,6 +220,37 @@ public sealed class HostPreflightTests : IDisposable
 
     host.Executables.Add(P("dapr/placement"));
     host.Executables.Add(P("mediamtx/mediamtx"));
+    HostPreflight.Check(plan, manifest, options, host);
+  }
+
+  [Fact]
+  public void Node_tasks_add_the_worker_and_roi_binaries_to_the_platform_check()
+  {
+    var (plan, manifest) = Plan("""
+{ "formatVersion": 1, "installationId": "pc-1", "instances": [
+  { "role": "node", "localName": "east", "mediaMtx": false,
+    "tasks": ["analytics", "roi"] }
+] }
+""");
+    var host = new FakeHost();
+    string P(string relative) => Prefix + "/" + relative;
+    foreach (var file in new[]
+             {
+               "pgsql/bin/postgres", "pgsql/bin/initdb", "pgsql/bin/psql", "pgsql/bin/pg_isready",
+               "rabbitmq/sbin/rabbitmq-server", "dapr/daprd", "dapr/placement",
+               "vms/vms", "dotnet/VmsFs/VmsFs", "dotnet/VmsOnvif/VmsOnvif",
+               "dotnet/VmsOnvifActors/VmsOnvifActors", "dotnet/VmsLogger/VmsLogger",
+               "dotnet/VmsAnalytics/VmsAnalytics", "dotnet/VmsSingleton/VmsSingleton",
+             })
+      host.Executables.Add(P(file));
+    host.Files.Add(P("scripts/prepare-databases.sh"));
+    var options = new PreflightOptions(Root: RootPath, Platform: "systemd",
+      InstallPrefix: Prefix, CheckRootWritable: true);
+    var missing = Refused(plan, manifest, options, host);
+    Assert.Contains(P("roitrc/roitrc"), missing.Message);
+    Assert.Contains(P("video_a/analytics-worker"), missing.Message);
+    host.Executables.Add(P("roitrc/roitrc"));
+    host.Executables.Add(P("video_a/analytics-worker"));
     HostPreflight.Check(plan, manifest, options, host);
   }
 

@@ -137,28 +137,28 @@ start_sidecar() {
   local inst slot app http grpc internal metrics
   inst=$(jq -r '.instances[] | select(.role=="site")' "$role_file")
   slot=$(jq -r '.slot' <<<"$inst")
-  app=$(jq -r '.resources.ports["vmsbacnet.app"]' <<<"$inst")
-  http=$(jq -r '.resources.ports["vmsbacnet.dapr-http"]' <<<"$inst")
-  grpc=$(jq -r '.resources.ports["vmsbacnet.dapr-grpc"]' <<<"$inst")
-  internal=$(jq -r '.resources.ports["vmsbacnet.dapr-internal"]' <<<"$inst")
-  metrics=$(jq -r '.resources.ports["vmsbacnet.metrics"]' <<<"$inst")
+  app=$(jq -r '.resources.ports["web-vms.app"]' <<<"$inst")
+  http=$(jq -r '.resources.ports["web-vms.dapr-http"]' <<<"$inst")
+  grpc=$(jq -r '.resources.ports["web-vms.dapr-grpc"]' <<<"$inst")
+  internal=$(jq -r '.resources.ports["web-vms.dapr-internal"]' <<<"$inst")
+  metrics=$(jq -r '.resources.ports["web-vms.metrics"]' <<<"$inst")
   local base="$WORK/root/instances/$slot"
-  local expected_app; expected_app=$(grep '^APP_API_TOKEN=' "$base/config/vmsbacnet.dapr.env" | cut -d= -f2-)
+  local expected_app; expected_app=$(grep '^APP_API_TOKEN=' "$base/config/web-vms.dapr.env" | cut -d= -f2-)
   APP_API_TOKEN="$expected_app" python3 "$WORK/mock_app.py" "$app" "$WORK/events-$name.log" \
     > "$WORK/mock-$name.log" 2>&1 &
   PIDS+=("$!")
   (
     set -a
-    . "$base/config/vmsbacnet.dapr.env"
+    . "$base/config/web-vms.dapr.env"
     set +a
-    exec "$DAPRD" --app-id vmsbacnet --app-port "$app" --app-protocol http \
+    exec "$DAPRD" --app-id web-vms --app-port "$app" --app-protocol http \
       --dapr-http-port "$http" --dapr-grpc-port "$grpc" --dapr-internal-grpc-port "$internal" \
       --dapr-internal-grpc-listen-address 127.0.0.1 --metrics-port "$metrics" \
       --dapr-listen-addresses 127.0.0.1 --metrics-listen-address 127.0.0.1 \
       --resources-path "$base/dapr/components" --config "$base/dapr/config.yaml"
   ) > "$WORK/daprd-$name.log" 2>&1 &
   PIDS+=("$!")
-  local token; token=$(grep '^DAPR_API_TOKEN=' "$base/config/vmsbacnet.dapr.env" | cut -d= -f2-)
+  local token; token=$(grep '^DAPR_API_TOKEN=' "$base/config/web-vms.dapr.env" | cut -d= -f2-)
   for _ in $(seq 1 60); do
     if curl -fsS -H "dapr-api-token: $token" "http://127.0.0.1:$http/v1.0/healthz/outbound" >/dev/null 2>&1; then
       if [[ $name == 1 ]]; then SLOT1=$slot; HTTP1=$http; TOKEN1=$token; else SLOT2=$slot; HTTP2=$http; TOKEN2=$token; fi
@@ -238,7 +238,7 @@ grep -q 'from-B' "$WORK/events-2.log" && ! grep -q 'from-A' "$WORK/events-2.log"
   && ok "callbacks carried the matching APP_API_TOKEN" || fail "a callback arrived without the app token"
 
 # A direct callback without the app token is refused by the application boundary.
-APP_PORT1=$(jq -r '.instances[] | select(.role=="site") | .resources.ports["vmsbacnet.app"]' "$WORK/root/installations/pc-1/manifest.json")
+APP_PORT1=$(jq -r '.instances[] | select(.role=="site") | .resources.ports["web-vms.app"]' "$WORK/root/installations/pc-1/manifest.json")
 status=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$APP_PORT1/probe" \
   -H 'Content-Type: application/json' -d '{"campaign":"direct"}')
 check "application callback refuses a request without the app token" test "$status" = 401
