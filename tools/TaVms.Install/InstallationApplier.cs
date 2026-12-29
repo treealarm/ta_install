@@ -34,18 +34,29 @@ public static class InstallationApplier
     WriteIndented = true,
   };
 
+  /// <summary>The canonical absolute root used in the operation journal and by recovery.</summary>
+  public static string CanonicalRoot(string root)
+  {
+    if (string.IsNullOrWhiteSpace(root))
+      throw new ManifestException("the installation root is empty");
+    return Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+  }
+
   public static ApplyResult Apply(ManifestDocument input, ApplyOptions options)
   {
     ArgumentNullException.ThrowIfNull(input);
-    var root = Path.GetFullPath(options.Root);
+    var root = CanonicalRoot(options.Root);
     var store = new SecretStore(root);
     var environment = options.Environment ?? Environment.GetEnvironmentVariable;
 
-    string operationId;
     string installationId;
     string stagingRel;
     InstallationPlanResult planned;
     bool reusedExisting;
+    var operationId = Guid.NewGuid().ToString("N");
+    using var rootLease = HostRegistry.AcquireRootApplyLock(options.RegistryDir, root);
+    using var operationLease = HostRegistry.TryAcquireOperationLock(options.RegistryDir, operationId)
+      ?? throw new ManifestException($"operation {operationId}: could not acquire its operation lock");
 
     using (HostRegistry.AcquireLock(options.RegistryDir))
     {
@@ -53,7 +64,7 @@ public static class InstallationApplier
       var effective = input;
       reusedExisting = false;
 
-      var hasStored = input.Instances?.Any(i => !string.IsNullOrEmpty(i.Slot) || i.Resources is not null) == true;
+      var hasStored = ManifestValidation.HasStoredData(input);
       if (!hasStored && input.InstallationId is { Length: > 0 } id)
       {
         var activePath = store.Resolve($"installations/{id}/manifest.json");
@@ -87,13 +98,15 @@ public static class InstallationApplier
         LegacyImport: options.LegacyImport || effective.Instances?.Any(i => i.Legacy == true) == true,
         AllowExistingInstallation: true,
         PortPolicy: PortPolicy.FromHost(),
-        CheckHostPorts: options.CheckHostPorts);
+        CheckHostPorts: options.CheckHostPorts,
+        Root: root);
       planned = InstallationPlanner.Plan(effective, registry, plannerOptions);
       if (planned.Plan.Legacy)
         throw new ManifestException(
           "the legacy layout is imported for dry-run only in 47a; the working install continues to run through its existing entry points");
+      HostPreflight.Check(planned.Plan, effective, new PreflightOptions(
+        Root: root, CheckPlatformBinaries: false, CheckRootWritable: true));
       installationId = planned.Plan.InstallationId;
-      operationId = Guid.NewGuid().ToString("N");
       stagingRel = $"installations/{installationId}/staging/{operationId}";
 
       var existingInstallation = registry.Installations.Any(i =>
@@ -103,6 +116,7 @@ public static class InstallationApplier
         OperationId = operationId,
         Kind = "apply",
         InstallationId = installationId,
+        Root = root,
         State = RegistryOperation.Preparing,
         StagingDir = stagingRel,
         CreatedInstallation = !existingInstallation,
@@ -156,21 +170,44 @@ public static class InstallationApplier
 
   public static RecoverResult Recover(string registryDir, string root, Action<string>? stepHook = null)
   {
-    var store = new SecretStore(root);
+    var canonicalRoot = CanonicalRoot(root);
+    var store = new SecretStore(canonicalRoot);
     var completed = new List<string>();
     var aborted = new List<string>();
     using var lease = HostRegistry.AcquireLock(registryDir);
     var registry = HostRegistry.Load(registryDir);
-    foreach (var operation in registry.Operations.Where(o => o.State == RegistryOperation.Preparing).ToList())
+    var pending = registry.Operations
+      .Where(o => o.State == RegistryOperation.Preparing)
+      .Select(o => o.OperationId)
+      .ToList();
+    foreach (var pendingId in pending)
     {
+      // The registry is reloaded for every operation: an earlier completion in this loop
+      // rewrote it, and the state of another operation must never be taken from stale memory.
+      registry = HostRegistry.Load(registryDir);
+      var operation = registry.Operations.FirstOrDefault(o => o.OperationId == pendingId);
+      if (operation is null || operation.State != RegistryOperation.Preparing) continue;
+      if (!string.Equals(operation.Root, canonicalRoot, StringComparison.Ordinal))
+        continue; // bound to another installation root: never touch it from here
+      using var operationLease = HostRegistry.TryAcquireOperationLock(registryDir, operation.OperationId);
+      if (operationLease is null)
+        continue; // a live apply owns the operation: nothing to recover yet
+
+      registry = HostRegistry.Load(registryDir);
+      operation = registry.Operations.FirstOrDefault(o => o.OperationId == pendingId);
+      if (operation is null || operation.State != RegistryOperation.Preparing) continue;
+      if (!string.Equals(operation.Root, canonicalRoot, StringComparison.Ordinal)) continue;
+
       var stagingRel = operation.StagingDir
         ?? throw new ManifestException($"pending operation {operation.OperationId} has no staging directory");
       var stagedManifestRel = $"{stagingRel}/manifest.json";
       var markerRel = $"{stagingRel}/materialized.ok";
       var manifestPath = store.Resolve(stagedManifestRel);
       var markerPath = store.Resolve(markerRel);
+      var markerMatches = File.Exists(markerPath) &&
+        string.Equals(File.ReadAllText(markerPath).Trim(), operation.OperationId, StringComparison.Ordinal);
 
-      if (File.Exists(markerPath) && File.Exists(manifestPath))
+      if (markerMatches && File.Exists(manifestPath))
       {
         var manifest = ReadManifestFile(manifestPath);
         var installationId = operation.InstallationId;
@@ -182,29 +219,40 @@ public static class InstallationApplier
           reservation.OperationId = null;
         var planResult = InstallationPlanner.Plan(manifest, snapshot, new PlannerOptions(
           Environment.MachineName, LegacyImport: false, AllowExistingInstallation: true,
-          PortPolicy: PortPolicy.FromHost(), CheckHostPorts: false));
+          PortPolicy: PortPolicy.FromHost(), CheckHostPorts: false, Root: canonicalRoot));
         CommitUnderLock(registryDir, store, registry, operation.OperationId, installationId,
           stagingRel, planResult);
         completed.Add(operation.OperationId);
         stepHook?.Invoke($"completed:{operation.OperationId}");
-        registry = HostRegistry.Load(registryDir);
         continue;
       }
 
       // Nothing is active yet: drop only this operation's reservations and its own new tree.
+      // Re-verify under the registry lock that the operation is still ours to abort and that no
+      // committed installation owns one of the slots being removed.
       var stagedManifest = File.Exists(manifestPath) ? TryReadManifest(manifestPath) : null;
       registry.Reservations.RemoveAll(r => r.OperationId == operation.OperationId);
       if (operation.CreatedInstallation && stagedManifest?.Instances is not null)
       {
+        var committedSlots = registry.Installations
+          .SelectMany(i => i.Instances.Select(instance => instance.Slot))
+          .ToHashSet(StringComparer.Ordinal);
         foreach (var instance in stagedManifest.Instances)
         {
-          if (string.IsNullOrEmpty(instance.Slot)) continue;
+          if (string.IsNullOrEmpty(instance.Slot) || committedSlots.Contains(instance.Slot)) continue;
+          if (registry.Reservations.Any(r =>
+                r.Kind == ReservationKinds.Slot && r.Value == instance.Slot &&
+                r.OwnerInstallationId != operation.InstallationId))
+            continue;
           var instanceRoot = store.Resolve($"instances/{instance.Slot}");
           if (Directory.Exists(instanceRoot))
             Directory.Delete(instanceRoot, recursive: true);
         }
         var installationDir = store.Resolve($"installations/{operation.InstallationId}");
-        if (Directory.Exists(installationDir) && !File.Exists(Path.Combine(installationDir, "manifest.json")))
+        if (Directory.Exists(installationDir) &&
+            !File.Exists(Path.Combine(installationDir, "manifest.json")) &&
+            !registry.Installations.Any(i =>
+              string.Equals(i.InstallationId, operation.InstallationId, StringComparison.Ordinal)))
           Directory.Delete(installationDir, recursive: true);
       }
       if (Directory.Exists(store.Resolve(stagingRel)))
@@ -231,10 +279,17 @@ public static class InstallationApplier
     string operationId, string installationId, string stagingRel,
     InstallationPlanResult planned)
   {
+    var root = CanonicalRoot(store.Root);
     var operation = registry.Operations.FirstOrDefault(o => o.OperationId == operationId)
       ?? throw new ManifestException($"operation {operationId} is not in the registry");
+    if (!string.Equals(operation.Root, root, StringComparison.Ordinal))
+      throw new ManifestException(
+        $"operation {operationId} is bound to root '{operation.Root}', not '{root}'; refusing to commit");
     if (operation.State == RegistryOperation.Committed)
       return;
+    if (operation.State != RegistryOperation.Preparing)
+      throw new ManifestException(
+        $"operation {operationId} is '{operation.State}', not '{RegistryOperation.Preparing}'; refusing to commit");
 
     var stagedManifestRel = $"{stagingRel}/manifest.json";
     var stagedPath = store.Resolve(stagedManifestRel);
@@ -277,6 +332,95 @@ public static class InstallationApplier
     catch (UnauthorizedAccessException)
     {
     }
+  }
+
+  /// <summary>The active installation manifest a render/apply input unambiguously names: by the
+  /// explicit id, or by the unique matching declaration. Null when none exists; an ambiguous
+  /// auto-name is an error rather than an arbitrary choice.</summary>
+  public static ManifestDocument? FindActiveManifest(
+    ManifestDocument input, string root, HostRegistryDocument registry)
+  {
+    var store = new SecretStore(CanonicalRoot(root));
+    ManifestDocument? LoadActive(RegistryInstallation record)
+    {
+      if (!string.Equals(record.State, "active", StringComparison.Ordinal)) return null;
+      if (string.IsNullOrEmpty(record.InstallationId)) return null;
+      var path = store.Resolve($"installations/{record.InstallationId}/manifest.json");
+      if (!File.Exists(path)) return null;
+      return ReadManifestFile(path);
+    }
+
+    if (!string.IsNullOrEmpty(input.InstallationId))
+    {
+      var record = registry.Installations.FirstOrDefault(i =>
+        string.Equals(i.InstallationId, input.InstallationId, StringComparison.Ordinal));
+      if (record is null) return null;
+      var active = LoadActive(record);
+      if (active is null) return null;
+      EnsureSameDeclaration(active, input);
+      return active;
+    }
+
+    var matches = new List<ManifestDocument>();
+    foreach (var record in registry.Installations)
+    {
+      var active = LoadActive(record);
+      if (active is null) continue;
+      if (!DeclarationsMatch(active, input)) continue;
+      matches.Add(active);
+    }
+    if (matches.Count > 1)
+      throw new ManifestException(
+        "more than one active installation matches this declaration: " +
+        string.Join(", ", matches.Select(m => m.InstallationId)) +
+        "; specify installationId to choose one");
+    return matches.SingleOrDefault();
+  }
+
+  /// <summary>A rendered or materialized relative path must belong to this installation and to no
+  /// other: the slot must be one of its own and every active path reservation covering the target
+  /// must be owned by it.</summary>
+  public static void EnsureInstallationOwnsPath(
+    InstallationPlan plan, HostRegistryDocument registry, string relativePath)
+  {
+    if (string.IsNullOrWhiteSpace(relativePath) || Path.IsPathRooted(relativePath))
+      throw new ManifestException($"'{relativePath}' is not a relative path inside the installation root");
+    var normalized = relativePath.Replace('\\', '/');
+    var segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+    if (segments.Length == 0 || segments.Any(s => s is "." or ".."))
+      throw new ManifestException($"'{relativePath}' escapes the installation root");
+    if (segments[0] == "installations" && segments.Length > 1)
+    {
+      if (!string.Equals(segments[1], plan.InstallationId, StringComparison.Ordinal))
+        throw new ManifestException(
+          $"path '{relativePath}' belongs to installation '{segments[1]}', not '{plan.InstallationId}'");
+    }
+    else if (segments[0] == "instances" && segments.Length > 1)
+    {
+      if (!plan.Instances.Any(i => string.Equals(i.Slot, segments[1], StringComparison.Ordinal)))
+        throw new ManifestException(
+          $"path '{relativePath}' belongs to slot '{segments[1]}', which is not part of installation '{plan.InstallationId}'");
+    }
+    else
+    {
+      throw new ManifestException(
+        $"path '{relativePath}' is outside this installation's reserved directories");
+    }
+
+    var other = registry.ActiveReservations.FirstOrDefault(r =>
+      r.Kind == ReservationKinds.Path &&
+      !string.Equals(r.OwnerInstallationId, plan.InstallationId, StringComparison.Ordinal) &&
+      HostRegistryDocument.PathsOverlap(normalized, r.Value));
+    if (other is not null)
+      throw new ManifestException(
+        $"path '{relativePath}' is reserved by installation '{other.OwnerInstallationId}'; refusing to overwrite");
+    var owned = registry.ActiveReservations.Any(r =>
+      r.Kind == ReservationKinds.Path &&
+      string.Equals(r.OwnerInstallationId, plan.InstallationId, StringComparison.Ordinal) &&
+      HostRegistryDocument.PathsOverlap(normalized, r.Value));
+    if (!owned)
+      throw new ManifestException(
+        $"path '{relativePath}' is not reserved to installation '{plan.InstallationId}'");
   }
 
   public static ManifestDocument ReadManifestFile(string path)

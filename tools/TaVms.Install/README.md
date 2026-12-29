@@ -7,14 +7,77 @@ Shared library and CLI for describing, reserving and materializing product insta
 ta-install validate <manifest.json>
 ta-install plan <manifest.json> [--registry <dir>] [--host <name>] [--import-legacy] [--check-host-ports]
 ta-install apply <manifest.json> --root <dir> [--registry <dir>] [--provision] [--no-check-host-ports] [--base-env <file>]
+ta-install preflight <manifest.json> --root <dir>
+                   [--platform compose|systemd|kubernetes|windows] [--install-prefix <dir>]
+                   [--registry <dir>] [--host <name>] [--import-legacy] [--check-host-ports]
 ta-install render <manifest.json> --platform compose|systemd|kubernetes|windows --root <dir>
                    [--out <dir>] [--registry <dir>] [--host <name>] [--base-env <file>] [--assets <dir>]
-                   [--install-prefix <dir>] [--apply] [--validate] [--link-fixture <dir>]
+                   [--install-prefix <dir>] [--apply] [--validate] [--check-host] [--link-fixture <dir>]
 ta-install recover --root <dir> [--registry <dir>]
 ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
 ta-install reserve-instance-ports --ports-file <ports.json> --owner <owner> --apps a,b
+                           [--udp-ports app:port,...] [--registry <dir>]
 ta-install status [--registry <dir>]
 ```
+
+`apply` holds a per-root apply lock for its whole run and a per-operation lock in the host
+registry; the journal records the canonical absolute root and the operation id. `recover` only
+touches operations bound to its own `--root` whose operation lock is free (a crashed apply),
+re-verifies owner/root/`Preparing` under the registry lock before deleting or committing, and
+never treats an `aborted` operation as preparing. Concurrent applies to one root serialize: the
+second auto-named apply reuses the first installation.
+
+A saved manifest (instances with slots/resources) is validated like a new declaration on every
+CLI entry: `core` is refused until 47j; two instances of one installation may not share a slot,
+port, database, database role, path, vhost or name (only installation-scoped infrastructure and
+the preserved legacy tree may be shared). Saved ports are checked against the host OS port policy
+and, with `--check-host-ports`, against a live bind; a busy saved port is refused with its holder
+unless the listener carries this installation's `TAVMS_INSTALLATION_ID`/`TAVMS_INSTANCE_KEY` (or
+its working directory is under the instance root). Conflict never recalculates saved names.
+
+`render` without `--apply` against a root with no active installation matching the declaration is
+a clean dry run: it plans against a snapshot and writes neither files nor registry. With `--apply`
+it writes only for an unambiguously identified active manifest under the registry lock or first
+creates the installation through `apply`; every target path is verified to be reserved to that
+installation before an existing file is replaced. An ambiguous auto-name is refused.
+
+`reserve-instance-ports --udp-ports` reserves fixed adapter UDP ports (BACnet/IP `0xBAC1` =
+47809) per owner in the same registry; block allocation checks both TCP and UDP OS exclusion
+ranges.
+
+## Host preflight
+
+An optional `requirements` object in the manifest declares what the host must have before any
+change (`validate` checks the shape):
+
+```json
+{
+  "formatVersion": 1, "profile": "node",
+  "requirements": {
+    "freeDiskBytes": 1073741824,
+    "executables": ["nft", "bin/extra-tool"],
+    "hardware": ["dri"]
+  }
+}
+```
+
+- `freeDiskBytes`: free space required on the filesystem of `--root`; the check names the
+  existing ancestor checked, available and required bytes and the installation owner.
+- `executables`: a bare command name is looked up in `PATH`; a path is relative to `--root` or
+  absolute. The target must exist and be executable.
+- `hardware`: `dri`/`vaapi`/`qsv` need an accessible Linux `/dev/dri/renderD*`; `nvidia`/`nvenc`
+  accept `/dev/nvidia0` or `nvidia-smi`; `gpu` accepts either; `media-foundation` is Windows-only;
+  a path (absolute or relative to `--root`) requires an existing, read/write-accessible device.
+
+The same checks also verify that the nearest existing ancestor of `--root` is writable. `plan`,
+`apply` and `render` run the manifest requirements before any side effect (for `plan` a disk
+reserve requires `--root`); `apply` also checks root writability before reserving anything.
+`preflight` runs them explicitly without writing, and with `--platform` also checks platform
+binaries: `systemd` verifies the service executables and infrastructure binaries under
+`--install-prefix` (PostgreSQL, RabbitMQ, Dapr, MediaMTX, Keycloak/JRE, `ta-install`,
+`scripts/prepare-databases.sh`); `compose` verifies `docker` in `PATH`. `render --check-host`
+runs the same platform checks before writing. Failures are reported together, each naming the
+installation, service or infrastructure owner.
 
 The default host registry is `%ProgramData%\TreeAlarm\Registry` on Windows and
 `/var/lib/treealarm/registry` on Linux; `TAVMS_REGISTRY_DIR` overrides it for tests and
@@ -34,7 +97,7 @@ come only from the plan and secret files.
 
 `render` is deterministic and secret-free except for the Kubernetes Secret values, which are
 base64-encoded from the secret store (`--apply` also materializes admin secrets and platform
-components):
+components). Writing requires an active registered installation as described above:
 
 - **compose**: `installations/<id>/infrastructure/compose.yml` (installation-scoped PostgreSQL and
   RabbitMQ, own project/network/ports) and `instances/<slot>/compose.yml` (slot project, network, bind mounts, per-service env files;
