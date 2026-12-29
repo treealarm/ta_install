@@ -47,6 +47,17 @@ for slot in "$SITE" "$NODE"; do
   done
   ! grep -qi docker "$dir"/*.service || fail "a systemd unit mentions Docker"
   check "slot $slot unit count covers apps, sidecars and infra" test "${#files[@]}" -ge 10
+  grep -q "ExecStart=/bin/bash .*prepare-databases.sh" "$dir/tavms-$slot-db-prepare.service" \
+    && ok "slot $slot prepares its databases with the shared script" || fail "db-prepare unit missing"
+  grep -q "TAVMS_DATABASE_STRICT=1" "$WORK/root/instances/$slot/config/db-prepare.env" \
+    && ok "slot $slot database preparation has strict complete blocks" || fail "db-prepare env not strict"
+  for db in $(jq -r --arg s "$slot" '.instances[]|select(.slot==$s)|.resources.databases|keys[]' "$M"); do
+    upper=$(echo "$db" | tr '[:lower:]' '[:upper:]')
+    grep -q "^POSTGRES_${upper}_DB=" "$WORK/root/instances/$slot/config/db-prepare.env" \
+      && grep -q "^POSTGRES_${upper}_PASSWORD=" "$WORK/root/instances/$slot/config/db-prepare.env" \
+      || fail "slot $slot db-prepare env lacks $db"
+  done
+  ok "slot $slot db-prepare env lists every manifest database with its own role credentials"
 done
 check "site has Keycloak unit and node has MediaMTX unit" bash -c \
   "test -f '$WORK/root/instances/$SITE/systemd/tavms-$SITE-keycloak.service' && test -f '$WORK/root/instances/$NODE/systemd/tavms-$NODE-mediamtx.service'"

@@ -43,9 +43,11 @@ components):
   so the contour's loopback SQLite resolver and internal ports stay private; only the web, Keycloak
   and MediaMTX ports are published on host loopback). `--apply` writes the infrastructure env files and the container-side Dapr
   components/config.
-- **systemd**: per-slot target and one service per app, sidecar, placement, Keycloak, MediaMTX and
-  the slot's nftables loopback filter; installation-scoped PostgreSQL/RabbitMQ units; `install.sh`
-  scripts create the dedicated users and install units. No Docker is required.
+- **systemd**: per-slot target and one service per app, sidecar, placement, Keycloak, MediaMTX,
+  a one-shot `db-prepare` unit running the same `scripts/prepare-databases.sh` with the slot's
+  complete per-database blocks from the manifest (strict mode, no shared fallback), and the slot's
+  nftables loopback filter; installation-scoped PostgreSQL/RabbitMQ units; `install.sh` scripts
+  create the dedicated users and install units. No Docker is required.
 - **kubernetes**: one manifest file per namespace with Namespace, Secrets, PVCs, Services,
   Deployments (+ Dapr annotations), Dapr Component CRs, a default-deny NetworkPolicy and explicit
   allows; `render` validates the rendered structure and fails on duplicate/missing references or

@@ -42,6 +42,11 @@ for arg in "$@"; do
 done
 
 ROLE="${TAVMS_ROLE:-}"
+# Manifest slots set this: every database block must be complete (no shared fallback), and the
+# component cross-check is skipped because each slot's components carry their own per-service
+# credentials rather than this script's environment.
+STRICT="${TAVMS_DATABASE_STRICT:-0}"
+SKIP_COMPONENT_CHECK="${TAVMS_DATABASE_SKIP_COMPONENT_CHECK:-0}"
 PGHOST="${POSTGRES_HOST:-postgres}"
 PGPORT="${POSTGRES_PORT:-5432}"
 PGUSER="${POSTGRES_USER:-postgres}"
@@ -65,13 +70,13 @@ resolve_server() {
   local var=$1 prefix=${1%_DB}
   local hv="${prefix}_HOST" pv="${prefix}_PORT" uv="${prefix}_USER" wv="${prefix}_PASSWORD"
   local bv
-  if [ "$ROLE" = "node" ]; then
+  if [ "$ROLE" = "node" ] || [ "$STRICT" = "1" ]; then
     local missing=()
     for bv in "$hv" "$pv" "$uv" "$wv"; do
       if [ -z "${!bv:-}" ]; then missing+=("$bv"); fi
     done
     if [ "${#missing[@]}" -gt 0 ]; then
-      echo "   [fail] TAVMS_ROLE=node requires the node's database block; not set: ${missing[*]} (needed for $var)" >&2
+      echo "   [fail] a complete database block is required (TAVMS_ROLE=${ROLE:-}, strict=$STRICT); not set: ${missing[*]} (needed for $var)" >&2
       exit 1
     fi
     RES_HOST="${!hv}"
@@ -147,8 +152,8 @@ created=0
 for var in "${db_vars[@]}"; do
   name="${!var}"
   if [ -z "$name" ]; then
-    if [ "$ROLE" = "node" ]; then
-      echo "   [fail] $var is set but empty — a node requires its own database name" >&2
+    if [ "$ROLE" = "node" ] || [ "$STRICT" = "1" ]; then
+      echo "   [fail] $var is set but empty — its own database name is required" >&2
       exit 1
     fi
     echo "   [warn] $var is set but empty — skipped"
@@ -214,10 +219,10 @@ fi
 # Components pointing at some other server are none of our business and are skipped: only the
 # ones whose host is this very server are compared.
 component_dirs=()
-if [ "$ROLE" = "node" ]; then
-  # Dapr components belong to the core: a node's database init is given only node.env and mounts
-  # no components, so there is nothing to compare on this machine.
-  echo "   [note] node database preparation: Dapr components are the core's and are not checked"
+if [ "$ROLE" = "node" ] || [ "$SKIP_COMPONENT_CHECK" = "1" ]; then
+  # Dapr components belong to the core or carry per-service slot credentials: nothing in this
+  # environment to compare them with.
+  echo "   [note] database preparation: Dapr components are not checked against this environment"
 else
   if [ -n "${DAPR_COMPONENTS_DIR:-}" ]; then
     component_dirs+=("$DAPR_COMPONENTS_DIR")

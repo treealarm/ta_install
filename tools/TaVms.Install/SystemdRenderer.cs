@@ -32,7 +32,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
     foreach (var instance in plan.Instances)
     {
       var dir = $"instances/{instance.Slot}/systemd";
-      var unitNames = new List<string>();
+      var unitNames = new List<string> { DbPrepareUnitName(instance) };
+      files.Add(new(DbPrepareUnitPath(instance.Slot), RenderDbPrepareUnit(plan, instance, context)));
       foreach (var service in instance.Services)
       {
         unitNames.Add(AppUnitName(instance, service));
@@ -83,11 +84,14 @@ public sealed class SystemdRenderer : IPlatformRenderer
   public static string InfraRabbitMqEnvPath(string installationId) =>
     $"installations/{installationId}/infrastructure/config/systemd-rabbitmq.env";
   public static string InstanceTargetPath(string slot) => $"instances/{slot}/systemd/tavms-{slot}.target";
+  public static string DbPrepareEnvPath(string slot) => $"instances/{slot}/config/db-prepare.env";
+  public static string DbPrepareUnitPath(string slot) => $"instances/{slot}/systemd/tavms-{slot}-db-prepare.service";
 
   private static string AppUnitName(InstanceStatePlan instance, PlannedService service) =>
     $"tavms-{instance.Slot}-{service.Key}";
   private static string SidecarUnitName(InstanceStatePlan instance, PlannedService service) =>
     $"tavms-{instance.Slot}-{service.Key}-dapr";
+  private static string DbPrepareUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-db-prepare";
   private static string PlacementUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-placement";
   private static string MediaMtxUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-mediamtx";
   private static string KeycloakUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-keycloak";
@@ -257,7 +261,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
     {
       "[Unit]",
       $"Description=TreeAlarm VMS {instance.Slot} {service.Key} ({service.AppId})",
-      "After=network.target tavms-infra-" + plan.InstallationId + ".target",
+      "After=network.target tavms-infra-" + plan.InstallationId + ".target " + DbPrepareUnitName(instance) + ".service",
+      "Requires=" + DbPrepareUnitName(instance) + ".service",
       "PartOf=" + $"tavms-{instance.Slot}.target",
       "",
       "[Service]",
@@ -349,6 +354,34 @@ public sealed class SystemdRenderer : IPlatformRenderer
     ]);
   }
 
+  // Every database of the slot is checked (and, with administrative rights, created) with the
+  // same scripts/prepare-databases.sh Docker uses, given the slot's own complete per-database
+  // blocks from the manifest plan instead of one hardcoded POSTGRES_FS_* block. Services require
+  // this unit, so it finishes (or fails loudly with the missing parameter) before any app starts.
+  private static string RenderDbPrepareUnit(InstallationPlan plan, InstanceStatePlan instance, RenderContext context)
+  {
+    var prefix = context.InstallPrefix.TrimEnd('/');
+    var envFile = context.Absolute(DbPrepareEnvPath(instance.Slot));
+    var script = prefix + "/scripts/prepare-databases.sh";
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS {instance.Slot} database preparation",
+      "After=tavms-infra-" + plan.InstallationId + ".target",
+      "PartOf=" + $"tavms-{instance.Slot}.target",
+      "",
+      "[Service]",
+      "Type=oneshot",
+      "RemainAfterExit=yes",
+      $"User={instance.Names["osUser"]}",
+      $"Group={instance.Names["osUser"]}",
+      $"Environment=PATH={prefix}/pgsql/bin:/usr/local/bin:/usr/bin:/bin",
+      $"EnvironmentFile={SystemdArg(envFile)}",
+      $"ExecStart=/bin/bash {SystemdArg(script)}",
+      "[Install]",
+      $"WantedBy=tavms-{instance.Slot}.target",
+    ]);
+  }
+
   private static string RenderPlacementUnit(InstanceStatePlan instance, RenderContext context)
   {
     var prefix = context.InstallPrefix.TrimEnd('/');
@@ -416,7 +449,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
     return RenderText.Join([
       "[Unit]",
       $"Description=TreeAlarm VMS {instance.Slot} Keycloak ({instance.Keycloak["realm"]})",
-      "After=network.target tavms-infra-" + instance.InstallationId + ".target",
+      "After=network.target tavms-infra-" + instance.InstallationId + ".target " + DbPrepareUnitName(instance) + ".service",
+      "Requires=" + DbPrepareUnitName(instance) + ".service",
       "PartOf=" + $"tavms-{instance.Slot}.target",
       "",
       "[Service]",
@@ -580,6 +614,26 @@ public sealed class SystemdRenderer : IPlatformRenderer
       foreach (var instance in plan.Instances.Where(i => i.Role == "site" &&
                  i.Databases.ContainsKey("keycloak")))
         store.EnsureDirectory($"instances/{instance.Slot}/keycloak", secret: false);
+      foreach (var instance in plan.Instances)
+      {
+        var dbEnv = new SortedDictionary<string, string>(StringComparer.Ordinal)
+        {
+          ["TAVMS_DATABASE_STRICT"] = "1",
+          ["TAVMS_DATABASE_SKIP_COMPONENT_CHECK"] = "1",
+        };
+        var secrets = ServiceMaterializer.ResolveSecrets(instance, store.ReadSecret);
+        foreach (var (dbKey, dbName) in instance.Databases)
+        {
+          var upper = dbKey.ToUpperInvariant();
+          dbEnv[$"POSTGRES_{upper}_HOST"] = "127.0.0.1";
+          dbEnv[$"POSTGRES_{upper}_PORT"] = ports["postgres"].ToString();
+          dbEnv[$"POSTGRES_{upper}_USER"] = instance.DatabaseRoles[dbKey];
+          dbEnv[$"POSTGRES_{upper}_PASSWORD"] = secrets[$"POSTGRES_{upper}_PASSWORD"];
+          dbEnv[$"POSTGRES_{upper}_DB"] = dbName;
+        }
+        store.WriteFile(SystemdRenderer.DbPrepareEnvPath(instance.Slot),
+          ServiceMaterializer.FormatEnv(dbEnv), secret: true);
+      }
       var env = new SortedDictionary<string, string>(StringComparer.Ordinal)
       {
         ["HOME"] = context.Absolute(paths["rabbitmq"]),
