@@ -264,14 +264,12 @@ public sealed class LinuxSlotActions : ILinuxSlotActions
 
   public void StopComposeProject(string composeFile, string projectName, TimeSpan timeout)
   {
-    Run(timeout, "docker", "compose", "stop", "--remove-orphans",
-      "-p", projectName, "-f", composeFile);
+    Run(timeout, "docker", "compose", "-p", projectName, "-f", composeFile, "stop", "--remove-orphans");
   }
 
   public void RemoveComposeProject(string composeFile, string projectName, TimeSpan timeout)
   {
-    Run(timeout, "docker", "compose", "down", "--remove-orphans",
-      "-p", projectName, "-f", composeFile);
+    Run(timeout, "docker", "compose", "-p", projectName, "-f", composeFile, "down", "--remove-orphans");
   }
 
   public void StopSystemdSlot(string prefix, TimeSpan timeout)
