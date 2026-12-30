@@ -111,6 +111,49 @@ public sealed class InstallationRuntimeTests : IDisposable
   };
 
   [Fact]
+  public void Every_service_reads_its_own_contours_vmscfg_and_a_node_fs_uses_its_fs_id()
+  {
+    const string cfgAppIdKey = "DAPR_CFG_APP_ID";
+    const string cfgServiceKey = "vmscfg";
+    const string fsServiceKey = "vmsfs";
+    const string videoServiceAppId = "vms";
+    const string foreignCfgAppId = "vmscfg-elsewhere";
+    var registry = Path.Combine(_work, "cfg-registry");
+    var root = Path.Combine(_work, "cfg-root");
+    var baseEnv = ShippedBaseEnv();
+    // A shared legacy environment naming another machine's VmsCfg must not redirect a Node.
+    baseEnv[cfgAppIdKey] = foreignCfgAppId;
+    var result = InstallationApplier.Apply(Manifest(NodeTasksManifest), Options(registry, root, baseEnv));
+    var store = new SecretStore(root);
+    ServiceMaterializer.Materialize(result.Plan, store, baseEnv, root, "compose", requireContracts: true);
+
+    var node = result.Plan.Instances.Single(i => i.Role == "node");
+    var localCfgAppId = node.Services.Single(s => s.Key == cfgServiceKey).AppId;
+    Assert.NotEqual(foreignCfgAppId, localCfgAppId);
+    var config = Path.Combine(root, "instances", node.Slot, "config");
+    foreach (var service in node.Services)
+    {
+      Assert.Equal(localCfgAppId, ReadEnvLine(Path.Combine(config, $"{service.Key}.env"), cfgAppIdKey));
+    }
+
+    // A Node's VmsFs resolves its pairing by APP_ID against fs_id, not against the video server id.
+    var fsAppId = ReadEnvLine(Path.Combine(config, $"{fsServiceKey}.env"), "APP_ID");
+    var videoAppId = ReadEnvLine(Path.Combine(config, $"{VideoServiceKey}.env"), "APP_ID");
+    Assert.Equal(node.ServerId, videoAppId);
+    Assert.Equal(videoServiceAppId + "-" + NodeName, videoAppId);
+    Assert.Equal(node.Pair![1], fsAppId);
+    Assert.NotEqual(videoAppId, fsAppId);
+    Assert.StartsWith(node.ServerId + ":" + fsAppId + ":", ReadEnvLine(
+      Path.Combine(config, $"{fsServiceKey}.env"), "MEDIA_SERVER_PAIRS"));
+
+    // The Site's own services still read the Site's VmsCfg, not the foreign base value.
+    var site = result.Plan.Instances.Single(i => i.Role == "site");
+    var siteCfgAppId = site.Services.Single(s => s.Key == cfgServiceKey).AppId;
+    Assert.Equal(siteCfgAppId, ReadEnvLine(
+      Path.Combine(root, "instances", site.Slot, "config", $"{WebServiceKey}.env"), cfgAppIdKey));
+  }
+
+  [Fact]
   public void Empty_node_renders_no_worker_or_roi_processes_sidecars_or_targets()
   {
     var registry = Path.Combine(_work, "empty-registry");
