@@ -322,6 +322,15 @@ public sealed class PlatformRenderTests
     Assert.Contains($"tavms-{site.Slot}-backup.path", install);
     Assert.DoesNotContain("chmod o+r", install);
 
+    // Re-running only the infrastructure installer resets config to 0700; it must restore the
+    // backup task's read/list grant the same way the slot installer does.
+    var infraInstall = files[$"installations/{plan.InstallationId}/infrastructure/systemd/install.sh"].Content;
+    var configPath = $"{LinuxRoot}/installations/{plan.InstallationId}/infrastructure/config";
+    Assert.Contains($"setfacl -R -m 'u:{backupUser}:rX' '{configPath}'", infraInstall);
+    Assert.True(infraInstall.IndexOf($"chmod 0700", StringComparison.Ordinal) <
+      infraInstall.IndexOf($"u:{backupUser}:rX", StringComparison.Ordinal),
+      "the infrastructure installer must restore the backup ACL after chmod 0700 on config");
+
     // A node has no backup task unit, spool or backup user.
     Assert.DoesNotContain(files.Keys, k => k.StartsWith($"instances/{node.Slot}/systemd/", StringComparison.Ordinal) &&
       k.Contains("backup", StringComparison.Ordinal));

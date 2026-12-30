@@ -186,6 +186,10 @@ grep -q "chmod 0700 '$WORK/root'" "$INFRA_INSTALL" \
 grep -q "rabbitmq-admin.env" "$INFRA_INSTALL" && grep -q "chmod 0640" "$INFRA_INSTALL" \
   && ok "broker admin credentials are handed to the broker user read-only" \
   || fail "broker admin env permissions are not prepared"
+INFRA_CONFIG="$WORK/root/installations/pc-1/infrastructure/config"
+grep -q "setfacl -R -m 'u:tavms-${SITE}-backup:rX' '$INFRA_CONFIG'" "$INFRA_INSTALL" \
+  && ok "infrastructure install restores the backup task ACL on config" \
+  || fail "infrastructure install does not restore the backup task ACL on config"
 grep -q "ExecStartPre=/bin/sh /etc/treealarm/postgres-init-pc-1.sh" "$PG_UNIT" \
   && ok "postgres unit uses the installed init script copy" \
   || fail "postgres unit does not use /etc/treealarm/postgres-init-pc-1.sh"

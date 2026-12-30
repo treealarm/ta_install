@@ -342,6 +342,21 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"chmod 0640 {ShellQuote(secrets + "/postgres-admin.password")}",
       $"chown -R \"$RMQUSER:$RMQUSER\" {ShellQuote(rmqData)} {ShellQuote(logs)} {ShellQuote(config)}",
       $"chmod 0700 {ShellQuote(rmqData)} {ShellQuote(logs)} {ShellQuote(config)}",
+      // chmod 0700 resets the POSIX ACL mask on config. The Site's slot installer grants the backup
+      // task read access there; re-grant it here as well so running only the infrastructure
+      // installer after a re-render or repair cannot lock the task user out of the settings it
+      // reads (the slot installer may have run before this script last time).
+      .. plan.Instances.Where(i => i.Role == "site").SelectMany(instance =>
+      {
+        var backupUser = BackupTaskUser(instance);
+        return new[]
+        {
+          $"if getent passwd {ShellQuote(backupUser)} >/dev/null 2>&1; then",
+          $"  grant_traverse {ShellQuote(backupUser)} {ShellQuote(config)}",
+          $"  if command -v setfacl >/dev/null 2>&1; then setfacl -R -m {ShellQuote("u:" + backupUser + ":rX")} {ShellQuote(config)}; fi",
+          "fi",
+        };
+      }),
       $"chown root:\"$RMQUSER\" {ShellQuote(secrets + "/rabbitmq-admin.password")} " +
         $"{ShellQuote(secrets + "/rabbitmq-admin.env")}",
       $"chmod 0640 {ShellQuote(secrets + "/rabbitmq-admin.password")} " +
