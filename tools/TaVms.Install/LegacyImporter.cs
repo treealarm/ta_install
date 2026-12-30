@@ -172,7 +172,11 @@ public static partial class LegacyImporter
       SecretRefs = new Dictionary<string, string>(nodeResources.SecretRefs ?? [], StringComparer.Ordinal),
     });
 
-    var postgresPort = ReadPort(env, "POSTGRES_PORT", 5432);
+    // A joined node's own PostgreSQL is described by its POSTGRES_FS_* block, not by the core's
+    // POSTGRES_* values in the shared .env; the imported layout keeps the node's local port.
+    var postgresPort = role == "node"
+      ? ReadPort(env, "POSTGRES_FS_PORT", ReadPort(env, "POSTGRES_PORT", 5432))
+      : ReadPort(env, "POSTGRES_PORT", 5432);
     var rabbitPort = ReadPort(env, "RABBITMQ_PORT", 5672);
     var managementPort = ReadPort(env, "RABBITMQ_MANAGEMENT_PORT", 15672);
     var infraPorts = new Dictionary<string, int>(StringComparer.Ordinal)
@@ -403,7 +407,18 @@ public static partial class LegacyImporter
 
     var secretRefs = new SortedDictionary<string, string>(StringComparer.Ordinal);
     if (databases.ContainsKey("fs"))
-      secretRefs["POSTGRES_FS_PASSWORD"] = "node.env:POSTGRES_FS_PASSWORD";
+    {
+      // Linux keeps the block in node.env, Windows in site.env; record the file it actually came
+      // from so a later cutover reads the right saved block.
+      var passwordFile = sourceFiles
+        .Where(file => File.ReadAllLines(file).Any(line =>
+          line.TrimStart().StartsWith("POSTGRES_FS_PASSWORD=", StringComparison.Ordinal)))
+        .Select(Path.GetFileName)
+        .FirstOrDefault() ?? "node.env";
+      secretRefs["POSTGRES_FS_PASSWORD"] = $"{passwordFile}:POSTGRES_FS_PASSWORD";
+      envOut["POSTGRES_FS_HOST"] = env.GetValueOrDefault("POSTGRES_FS_HOST") ?? "127.0.0.1";
+      envOut["POSTGRES_FS_PORT"] = env.GetValueOrDefault("POSTGRES_FS_PORT") ?? "5432";
+    }
     if (mediaMtx)
     {
       secretRefs["VMS_MEDIAMTX_PUBLISH_PASS"] = "site.env:VMS_MEDIAMTX_PUBLISH_PASS";

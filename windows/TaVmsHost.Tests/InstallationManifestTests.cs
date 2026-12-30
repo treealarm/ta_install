@@ -377,6 +377,39 @@ public sealed class InstallationManifestTests
   }
 
   [Fact]
+  public void Legacy_node_import_preserves_its_own_ta_fs_block_and_local_postgres_port()
+  {
+    using var install = new Installation();
+    Directory.CreateDirectory(Path.Combine(install.Data, "distributed"));
+    File.WriteAllLines(Path.Combine(install.Data, "distributed", "node.env"),
+    [
+      "POSTGRES_FS_HOST=127.0.0.1",
+      "POSTGRES_FS_PORT=5444",
+      "POSTGRES_FS_USER=nodefs",
+      "POSTGRES_FS_PASSWORD=fs-secret",
+      "POSTGRES_FS_DB=ta_fs",
+    ]);
+    var manifest = LegacyImporter.Import(install.Home, install.Data, "pc-1", hostRole: "node");
+    var result = InstallationPlanner.Plan(manifest, new HostRegistryDocument(),
+      new PlannerOptions(HostName, LegacyImport: true));
+    var node = result.Plan.Instances.Single(i => i.Role == "node");
+    Assert.Equal("ta_fs", node.Databases["fs"]);
+    Assert.Equal("nodefs", node.DatabaseRoles["fs"]);
+    Assert.Equal("node.env:POSTGRES_FS_PASSWORD", node.SecretRefs["POSTGRES_FS_PASSWORD"]);
+    Assert.Equal("127.0.0.1", node.Env["POSTGRES_FS_HOST"]);
+    Assert.Equal("5444", node.Env["POSTGRES_FS_PORT"]);
+    Assert.Equal(5444, result.Plan.Resources.Ports["postgres"]);
+    Assert.EndsWith("/postgres", result.Plan.Resources.Paths["postgres"]);
+    Assert.DoesNotContain("fs-secret", PlanJson.Write(result.Plan));
+
+    // Until 47i the legacy layout is only imported for a dry run and never started as a new install.
+    var error = Assert.Throws<ManifestException>(() => InstallationApplier.Apply(manifest,
+      new ApplyOptions(Path.Combine(install.Data, "registry"), Path.Combine(install.Data, "root-converted"),
+        HostName, LegacyImport: true, CheckHostPorts: false)));
+    Assert.Contains("legacy layout", error.Message);
+  }
+
+  [Fact]
   public void A_legacy_core_is_imported_as_site_and_node_only_explicitly()
   {
     using var install = new Installation();
