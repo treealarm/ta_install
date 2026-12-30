@@ -26,8 +26,8 @@ ta-install reserve-instance-ports --ports-file <ports.json> --owner <owner> --ap
                            [--udp-ports app:port,...] [--registry <dir>]
 ta-install status [--registry <dir>]
 ta-install slot verify --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--phase manifest|full]
-ta-install slot stop --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--timeout <seconds>]
-ta-install slot uninstall --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--timeout <seconds>]
+ta-install slot stop --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--timeout <seconds>] [--platform compose|systemd]
+ta-install slot uninstall --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--timeout <seconds>] [--platform compose|systemd]
 ta-install slot package-check [--root <dir> --installation <id> --slot <slot>] [--registry <dir>]
 ta-install slot legacy-check [--registry <dir>]
 ```
@@ -38,7 +38,13 @@ The `slot` commands are the identity and lifecycle guard used by the Windows ins
 checks the rendered instance and infrastructure documents, their names/root and the registry
 reservations, refusing a swapped `(installation id, slot)` pair before any service or file action.
 `slot stop` and `slot uninstall` run that full check and then stop/delete only the named slot's
-service and stage directory. `package-check` refuses removing the shared MSI package while any
+service and stage directory. On Linux (`--platform compose` or `--platform systemd`) the same
+commands verify the active manifest, registry reservations and the rendered platform files, then
+run `docker compose stop`/`down --remove-orphans` for that slot's own project (Compose) or
+`systemctl stop`/`disable --now` the slot's target and firewall unit, delete only its installed
+`/etc/systemd/system/tavms-<slot>*` units and backup command, and reload systemd (systemd).
+Data, secrets, the active manifest, databases and host reservations are kept on uninstall; shared
+installation infrastructure is never stopped. Re-rendering the slot restores its runtime files. `package-check` refuses removing the shared MSI package while any
 registered slot, slot service, installation infrastructure service or legacy host service remains
 on the host; `legacy-check` refuses the legacy machine-wide uninstall while registered slots or
 manifest-slot services exist. Tests substitute the SCM and file-system interfaces of the guard so
