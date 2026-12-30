@@ -14,3 +14,7 @@ windows/**/obj/
 # Shared installation tool (.NET build output)
 tools/**/bin/
 tools/**/obj/
+
+# 47c link RPC fixture app (.NET build output)
+scripts/tests/link-fixture-app/bin/
+scripts/tests/link-fixture-app/obj/
