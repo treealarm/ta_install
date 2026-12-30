@@ -350,6 +350,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"install -D -m 0755 {ShellQuote(unitDir + "/rabbitmq-init.sh")} {ShellQuote(InstalledRabbitMqInitPath(id))}",
       "systemctl daemon-reload",
       $"systemctl enable tavms-infra-{id}.target",
+      // restart, not start: re-installing after a re-render must apply changed units and settings.
+      $"systemctl restart tavms-infra-{id}.target",
     ]);
     return RenderText.Join(lines);
   }
@@ -406,6 +408,14 @@ public sealed class SystemdRenderer : IPlatformRenderer
       lines.Add($"Environment={SystemdArg("TAVMS_BACKUP_COMMAND=" + InstalledBackupCommandPath(instance.Slot))}");
       lines.Add($"SupplementaryGroups={BackupTaskUser(instance)}");
       mounts.Add(context.Absolute(BackupSpoolPath(instance)));
+    }
+    if (service.Key == "web-vms")
+    {
+      // The unit works in the slot root (so every service shares one working directory), while the
+      // built SPA lives in the web server's publish directory; static files are served from
+      // ContentRoot/wwwroot unless the webroot is named explicitly.
+      var webAppDir = Path.GetDirectoryName(platform.LinuxExecutable)!.Replace('\\', '/');
+      lines.Add($"Environment={SystemdArg("ASPNETCORE_WEBROOT=" + prefix + "/" + webAppDir + "/wwwroot")}");
     }
     lines.AddRange(new[]
     {
@@ -958,7 +968,9 @@ public sealed class SystemdRenderer : IPlatformRenderer
     lines.AddRange([
       "systemctl daemon-reload",
       $"systemctl enable {enable}",
-      $"systemctl start tavms-{instance.Slot}.target",
+      // restart, not start: re-running the installer after a re-render (repair) must apply
+      // changed units, environment files and secrets to services that are already running.
+      $"systemctl restart tavms-{instance.Slot}.target",
     ]);
     return RenderText.Join(lines);
   }
