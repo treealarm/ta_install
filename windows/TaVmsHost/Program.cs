@@ -21,9 +21,10 @@
 //                                      MediaMTX the node's cameras publish to the core's
 //   TaVmsHost ensure                   on the core: bring its own files up to date with this
 //                                      version (Distributed.cs); the installer runs it every time
-//   TaVmsHost instances apply [--no-restart] [--definitions-file <file>]
+//   TaVmsHost instances apply [--no-restart] [--assignment-file <file>] [--definitions-file <file>]
 //                                      make the process list match the integration instances
-//                                      placed on this machine (Instances.cs)
+//                                      placed on this machine (Instances.cs); a Node reads its
+//                                      protected local verified assignment export
 //
 // The installation lives in the directory above this executable (<home>\host\TaVmsHost.exe); its
 // data in --data, %ProgramData%\TreeAlarm\VMS unless told otherwise.
@@ -154,7 +155,7 @@ switch (positional)
     Native.SendCtrlC(int.Parse(pid, System.Globalization.CultureInfo.InvariantCulture));
     return 0;
   default:
-    Console.Error.WriteLine("usage: TaVmsHost [run] | status | restart <name> | check-db | ready [--timeout <seconds>] | env <KEY> | isolation apply|remove | core <address> | join (<package> | --core <core[:port]> --name <node>) <address> [--no-mediamtx] | ensure | instances apply [--no-restart] [--definitions-file <file>] | fingerprint   [--data <dir>] [--root <dir> --installation <id> --slot <slot> [--registry <dir>]]");
+    Console.Error.WriteLine("usage: TaVmsHost [run] | status | restart <name> | check-db | ready [--timeout <seconds>] | env <KEY> | isolation apply|remove | core <address> | join (<package> | --core <core[:port]> --name <node>) <address> [--no-mediamtx] | ensure | instances apply [--no-restart] [--assignment-file <file>] [--definitions-file <file>] | fingerprint   [--data <dir>] [--root <dir> --installation <id> --slot <slot> [--registry <dir>]]");
     return 2;
 }
 
@@ -238,6 +239,7 @@ static async Task<int> RunInstancesAsync(string home, string data, IReadOnlyList
   {
     var restart = true;
     string? definitionsFile = null;
+    string? assignmentFile = null;
     for (var i = 0; i < options.Count; i++)
     {
       switch (options[i])
@@ -249,12 +251,16 @@ static async Task<int> RunInstancesAsync(string home, string data, IReadOnlyList
           if (++i >= options.Count) throw new ArgumentException("--definitions-file needs a path");
           definitionsFile = Path.GetFullPath(options[i]);
           break;
+        case "--assignment-file":
+          if (++i >= options.Count) throw new ArgumentException("--assignment-file needs a path");
+          assignmentFile = Path.GetFullPath(options[i]);
+          break;
         default:
-          throw new ArgumentException($"unknown option '{options[i]}': expected --no-restart or --definitions-file <file>");
+          throw new ArgumentException($"unknown option '{options[i]}': expected --no-restart, --assignment-file <file> or --definitions-file <file>");
       }
     }
     var config = StackConfig.Load(home, data, ignoreInstanceManifest: true);
-    return await Instances.ApplyAsync(config, definitionsFile, restart, Console.Out);
+    return await Instances.ApplyAsync(config, definitionsFile, restart, Console.Out, assignmentFile);
   }
   catch (Exception ex)
   {

@@ -6,13 +6,21 @@
 # this machine and makes the local deployment match them: an adapter container and its Dapr sidecar
 # per running instance, in a generated compose file beside the installation's own.
 #
-#   scripts/instances.sh apply      read, validate, render, then `docker compose up -d`
-#   scripts/instances.sh status     what is applied on this machine and what the containers say
-#   scripts/instances.sh render     only read and render; no tokens, no docker (for a dry run)
+#   scripts/instances.sh apply [--assignment-file <file>] [--definitions-file <file>]
+#   scripts/instances.sh status [--assignment-file <file>]
+#   scripts/instances.sh render [--assignment-file <file>] [--definitions-file <file>]
+#   apply    read, validate, render, then `docker compose up -d`
+#   status   what is applied on this machine and what the containers say
+#   render   only read and render; no tokens, no docker (for a dry run)
 #
-# The definition is read from the local web (http://127.0.0.1:WEB_VMS_PORT), with an
-# administrator's token from Keycloak: TAVMS_INSTANCES_USER and TAVMS_INSTANCES_PASSWORD, or asked
-# for on the terminal. VmsCfg stays the only writer; this script never touches the database.
+# A Node reads the protected local export of its verified assignment written by its local
+# VmsCfg (data/node-config/process-assignment.json, or --assignment-file): no web, administrator
+# token or Keycloak is involved. The export carries only integration ids, app ids and desired
+# states; images, executables, commands and configuration come solely from the local adapter
+# registry below. A legacy node without that export keeps reading the local web
+# (http://127.0.0.1:WEB_VMS_PORT) with an administrator's token from Keycloak
+# (TAVMS_INSTANCES_USER/TAVMS_INSTANCES_PASSWORD), as do a core and a standalone installation.
+# VmsCfg stays the only writer; this script never touches the database.
 #
 # Placement: a standalone installation or a core is deployment node "vms"; a node is
 # "vms-<name>". A definition with no placement row is applied on no machine.
@@ -36,6 +44,9 @@ INST=data/instances
 ADAPTERS=init_files/instances/adapters.json
 COMPOSE_FILE=$INST/docker-compose.instances.yml
 PORTS_FILE=$INST/ports.json
+NODE_ASSIGNMENT_DIR=node-config
+NODE_ASSIGNMENT_FILE=process-assignment.json
+MAX_ASSIGNMENT_BYTES=1048576
 # Fixed local UDP port of the BACnet/IP stack (VmsBacnet BacnetStackReader.LocalPort = 0xBAC1),
 # reserved per app in the same host registry so two sets cannot claim the same UDP bind.
 BACNET_UDP_PORT=47809
@@ -61,15 +72,20 @@ env_value() {
 # What this machine is called in a placement row, and which compose file describes it.
 role=standalone
 node_name=""
+installation_profile=""
 if [[ -f "$DIST/distributed.env" ]]; then
   role=$(sed -n 's/^TAVMS_ROLE=//p' "$DIST/distributed.env" | tail -n1)
   node_name=$(sed -n 's/^TAVMS_NODE_NAME=//p' "$DIST/distributed.env" | tail -n1)
+  installation_profile=$(sed -n 's/^TAVMS_INSTALLATION_PROFILE=//p' "$DIST/distributed.env" | tail -n1)
 fi
+installation_profile=${TAVMS_INSTALLATION_PROFILE:-$installation_profile}
 case $role in
   standalone | core | node) ;;
   *) die "$DIST/distributed.env: TAVMS_ROLE='$role' is not standalone, core or node" ;;
 esac
-if [[ $role == node ]]; then
+# A rendered standalone installation runs its local Node contour under TA VMS_ROLE=node too, with
+# the main node's server id "vms"; a named node keeps "vms-<name>".
+if [[ $role == node && $installation_profile != standalone ]]; then
   [[ -n $node_name ]] || die "TAVMS_ROLE=node, but $DIST/distributed.env names no TAVMS_NODE_NAME"
   deployment_node="vms-$node_name"
 else
@@ -90,6 +106,82 @@ if [[ $role != standalone ]]; then
 fi
 
 token=""
+definitions_file=""
+assignment_file=""
+node_export_file=""
+
+# Where a Node's local VmsCfg writes the protected verified assignment export. TAVMS_DATA_DIR is
+# the node instance's data directory in a rendered installation; the legacy layout keeps data/
+# beside the scripts.
+node_assignment_path() {
+  if [[ -n ${TAVMS_NODE_ASSIGNMENT_FILE:-} ]]; then
+    printf '%s\n' "$TAVMS_NODE_ASSIGNMENT_FILE"
+    return 0
+  fi
+  local data_dir=${TAVMS_DATA_DIR:-data}
+  printf '%s/%s/%s\n' "$data_dir" "$NODE_ASSIGNMENT_DIR" "$NODE_ASSIGNMENT_FILE"
+}
+
+# Decides where this invocation reads definitions from. --definitions-file is the raw dry-run and
+# test input; a Node's verified export is selected by --assignment-file, TAVMS_NODE_ASSIGNMENT_FILE,
+# a rendered profile (TAVMS_INSTALLATION_PROFILE) or an existing default export file. A legacy
+# Node without any of these keeps the old local-web path until plan 47i switches the agent.
+choose_definition_source() {
+  node_export_file=""
+  if [[ -n $assignment_file ]]; then
+    [[ $role == node ]] || die "--assignment-file is only for a Node's verified assignment (this machine is $role)"
+    node_export_file=$assignment_file
+    return 0
+  fi
+  [[ -n $definitions_file ]] && return 0
+  [[ $role == node ]] || return 0
+  local candidate
+  candidate=$(node_assignment_path)
+  if [[ -n ${TAVMS_NODE_ASSIGNMENT_FILE:-} || -n $installation_profile || -f $candidate ]]; then
+    node_export_file=$candidate
+  fi
+}
+
+# Reads and validates a Node's protected process assignment export. The file must be a regular
+# owner-only file (no group/other bits) written by the local VmsCfg, carry the exact verified
+# schema with no extra executable fields, and name this machine. Only integration ids, app ids
+# and desired states leave here; adapter images, executables, commands and config never do.
+read_assignment_export() {
+  local file=$1 node=$2 mode size
+  [[ -e $file ]] || die "no verified node assignment export at $file: the Node's local VmsCfg writes it only after a verified configuration is applied (unprovisioned or corrupt nodes have none)"
+  [[ -L $file ]] && die "node assignment export $file is a symbolic link; refusing it"
+  [[ -f $file ]] || die "node assignment export $file is not a regular file"
+  [[ -r $file ]] || die "node assignment export $file is not readable"
+  size=$(stat -c '%s' "$file" 2>/dev/null || die "cannot stat node assignment export $file")
+  (( size > 0 && size <= MAX_ASSIGNMENT_BYTES )) ||
+    die "node assignment export $file has an invalid size ($size bytes)"
+  mode=$(stat -c '%a' "$file" 2>/dev/null || die "cannot read permissions of node assignment export $file")
+  if [[ $mode != 600 ]]; then
+    die "node assignment export $file must be owner-only (0600), found mode $mode"
+  fi
+  jq -e '
+    type == "object" and
+    ((keys | sort) == ["formatVersion","generation","instances","serverId","sha256"]) and
+    .formatVersion == 1 and
+    (.generation | type == "number" and . == (. | floor) and . >= 0) and
+    (.sha256 | type == "string" and test("^[0-9a-f]{64}$")) and
+    (.serverId | type == "string" and length > 0) and
+    (.instances | type == "array") and
+    all(.instances[];
+      type == "object" and
+      ((keys | sort) == ["appId","desiredState","integrationId"]) and
+      (.integrationId | type == "string" and test("^[a-z][a-z0-9._-]*$")) and
+      (.appId | type == "string" and test("^[a-z][a-z0-9._-]*$")) and
+      (.desiredState == "running" or .desiredState == "stopped")) and
+    (([.instances[].appId] | length) == ([.instances[].appId] | unique | length))
+  ' "$file" >/dev/null 2>&1 ||
+    die "node assignment export $file is invalid or carries unexpected fields (only formatVersion, serverId, generation, sha256 and integrationId/appId/desiredState instances are accepted)"
+  local actual_node
+  actual_node=$(jq -r '.serverId' "$file")
+  [[ $actual_node == "$node" ]] ||
+    die "node assignment export $file was written for '$actual_node', but this machine is '$node'"
+  jq -c '[.instances[] | {integrationId: .integrationId, appId: .appId, desiredState: .desiredState}]' "$file"
+}
 
 # An administrator's token, for the web's admin API. A deployment without Keycloak needs none: its
 # admin actions are open, and the Authorization header would only be empty noise.
@@ -142,6 +234,10 @@ definitions_json() {
     [[ -f $file ]] || die "no definitions file at $file"
     jq -c --arg n "$deployment_node" \
       '[.[] | select(.managedBy == "defined" and .placementNode == $n)]' "$file"
+    return
+  fi
+  if [[ -n $node_export_file ]]; then
+    read_assignment_export "$node_export_file" "$deployment_node"
     return
   fi
   integrations=$(api GET /api/integrations)
@@ -242,6 +338,9 @@ EOF
 ensure_token() {
   local app=$1 file="$DIST/tokens/$app.token"
   [[ -s $file ]] && return 0
+  if [[ -n $node_export_file ]]; then
+    die "the verified node assignment export carries no credentials and a Node does not call the web: sidecar token $file is missing"
+  fi
   mkdir -p "$DIST/tokens"
   local answer
   answer=$(api POST /api/deployment/app-token "{\"appId\":\"$app\"}")
@@ -419,7 +518,7 @@ reserved_app_ids() {
 prepare() {
   local definitions_file=$1 all running bacnet_count bacnet_apps app integration reserved
   local -a apps
-  if [[ -z $definitions_file ]]; then api_token; fi
+  if [[ -z $definitions_file && -z $node_export_file ]]; then api_token; fi
   all=$(definitions_json "$definitions_file")
   # The one-per-machine rule of an adapter with a fixed local context: two BACnet instances on one
   # machine would fight over its UDP port. Both app ids are named, and neither is started.
@@ -476,7 +575,7 @@ cmd_render() {
 }
 
 cmd_status() {
-  api_token
+  if [[ -z $node_export_file ]]; then api_token; fi
   local all running
   all=$(definitions_json "")
   running=$(jq -r '.[] | select(.desiredState == "running") | .appId' <<<"$all")
@@ -497,10 +596,25 @@ cmd_status() {
   done <<<"$running"
 }
 
-definitions_file=""
-case "${1:-}" in
-  apply) shift; [[ ${1:-} == --definitions-file ]] && definitions_file=${2:?--definitions-file needs a path}; cmd_apply "$definitions_file" ;;
-  render) shift; [[ ${1:-} == --definitions-file ]] && definitions_file=${2:?--definitions-file needs a path}; cmd_render "$definitions_file" ;;
-  status) shift; cmd_status ;;
-  *) sed -n '2,40p' "$0"; exit 2 ;;
+parse_options() {
+  while (( $# )); do
+    case $1 in
+      --definitions-file) definitions_file=${2:?--definitions-file needs a path}; shift 2 ;;
+      --assignment-file) assignment_file=${2:?--assignment-file needs a path}; shift 2 ;;
+      *) die "unknown option '$1'" ;;
+    esac
+  done
+}
+
+command=${1:-}
+[[ $# -gt 0 ]] && shift
+case "$command" in
+  apply|render|status) parse_options "$@" ;;
+  *) sed -n '2,48p' "$0"; exit 2 ;;
+esac
+choose_definition_source
+case "$command" in
+  apply) cmd_apply "$definitions_file" ;;
+  render) cmd_render "$definitions_file" ;;
+  status) cmd_status ;;
 esac

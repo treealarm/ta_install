@@ -59,7 +59,13 @@ cp "$PORTS" "$WORK/ports-before.json"
 (cd "$WORK" && bash scripts/instances.sh render --definitions-file definitions.json >/dev/null)
 check "a second render keeps the ports" cmp -s "$PORTS" "$WORK/ports-before.json"
 
-when_refused() { ! (cd "$WORK" && bash scripts/instances.sh render --definitions-file "$1" >/dev/null 2>"$WORK/error.txt"); }
+when_refused() {
+  if [[ -n ${1:-} ]]; then
+    ! (cd "$WORK" && bash scripts/instances.sh render --definitions-file "$1" >/dev/null 2>"$WORK/error.txt")
+  else
+    ! (cd "$WORK" && bash scripts/instances.sh render >/dev/null 2>"$WORK/error.txt")
+  fi
+}
 definitions "$WORK/two-bacnet.json" <<'EOF'
 [
   {"appId":"bacnet1","integrationId":"bacnet","managedBy":"defined","placementNode":"vms","desiredState":"running"},
@@ -128,6 +134,44 @@ check "a node renders host networking" contains "network_mode: host" "$COMPOSE"
 check "a node names the core's Sentry" contains '-sentry-address' "$COMPOSE"
 check "a node writes the sidecar's Consul configuration" contains "daprHealth:bacnet1" "$WORK/data/distributed/dapr/bacnet1.yaml"
 check "a node's application gets its own Dapr ports" contains 'DAPR_GRPC_PORT: "5202"' "$COMPOSE"
+
+# A Node's protected local verified assignment export: no web, tokens or definitions file; only
+# integration ids, app ids and desired states, mapped through the local adapter registry.
+NODE_ASSIGNMENT="$WORK/data/node-config/process-assignment.json"
+mkdir -p "$WORK/data/node-config"
+chmod 700 "$WORK/data/node-config"
+write_node_assignment() { # serverId, instances JSON, optional top-level extra
+  local server=$1 instances=$2
+  jq -n --arg server "$server" \
+    --arg sha "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    --argjson instances "$instances" \
+    '{formatVersion: 1, serverId: $server, generation: 7, sha256: $sha, instances: $instances}' \
+    > "$NODE_ASSIGNMENT"
+  chmod 600 "$NODE_ASSIGNMENT"
+}
+write_node_assignment "vms-hall" '[{"integrationId":"bacnet","appId":"bacnet1","desiredState":"running"},{"integrationId":"bacnet","appId":"bacnet2","desiredState":"stopped"}]'
+(cd "$WORK" && bash scripts/instances.sh render >/dev/null)
+check "a node renders from the protected verified assignment export" contains "vmsinst-bacnet1:" "$COMPOSE"
+check "the export does not render a stopped definition" lacks "vmsinst-bacnet2" "$COMPOSE"
+check "the export comes from the local adapter registry" contains 'image: "treealarm/vmsbacnet:latest"' "$COMPOSE"
+
+write_node_assignment "vms-hall" '[{"integrationId":"bacnet","appId":"bacnet1","desiredState":"running","image":"evil/attacker:latest"}]'
+check "an export instance with an image field is refused" when_refused ""
+check "the refusal reports unexpected fields" contains "unexpected fields" "$WORK/error.txt"
+
+write_node_assignment "vms-other" '[{"integrationId":"bacnet","appId":"bacnet1","desiredState":"running"}]'
+check "an export for another node is refused" when_refused ""
+check "the refusal names the foreign node" contains "vms-other" "$WORK/error.txt"
+
+write_node_assignment "vms-hall" '[{"integrationId":"bacnet","appId":"bacnet1","desiredState":"running"}]'
+chmod 644 "$NODE_ASSIGNMENT"
+check "an export readable by others is refused" when_refused ""
+check "the refusal asks for owner-only permissions" contains "owner-only" "$WORK/error.txt"
+
+rm -f "$NODE_ASSIGNMENT"
+printf 'TAVMS_INSTALLATION_PROFILE=node\n' >> "$WORK/data/distributed/distributed.env"
+check "a rendered node without an export is refused" when_refused ""
+check "the refusal says the node is unprovisioned or corrupt" contains "unprovisioned or corrupt" "$WORK/error.txt"
 
 if ((have_compose)); then
   check "the node's files merge into one valid project" \
