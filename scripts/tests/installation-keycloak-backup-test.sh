@@ -15,6 +15,7 @@ PG1=tavms-kc-backup-pg1-$$
 PG2=tavms-kc-backup-pg2-$$
 KC1=tavms-kc-backup-kc1-$$
 KC2=tavms-kc-backup-kc2-$$
+RECONCILE_NAME=tavms-kc-reconcile-$$
 POSTGRES_IMAGE=${TAVMS_TEST_POSTGRES_IMAGE:-treealarm/postgres:latest}
 KEYCLOAK_IMAGE=${TAVMS_TEST_KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:latest}
 PG_ADMIN_PASSWORD=kc-backup-admin
@@ -27,7 +28,7 @@ NEW_USER_NAME=web-created-user
 NEW_USER_PASSWORD=web-created-pass-1
 
 cleanup() {
-  docker rm -f "$KC2" "$KC1" "$PG2" "$PG1" >/dev/null 2>&1 || true
+  docker rm -f "$KC2" "$KC1" "$PG2" "$PG1" "$RECONCILE_NAME" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
@@ -284,7 +285,7 @@ if [[ \${1:-} == bootstrap-admin ]]; then
     "$KEYCLOAK_IMAGE" "\$@"
   exit \$?
 fi
-NAME="tavms-kc-reconcile-\$\$"
+NAME="$RECONCILE_NAME"
 docker run --rm --name "\$NAME" --network "$NET" -p "127.0.0.1:\${KC_HTTP_PORT}:8080" \
   -e KC_DB=postgres -e "KC_DB_URL=\$DBURL" -e "KC_DB_USERNAME=\${KC_DB_USERNAME}" -e "KC_DB_PASSWORD=\${KC_DB_PASSWORD}" \
   -e KC_HTTP_ENABLED=true -e KC_HTTP_HOST=0.0.0.0 -e KC_HTTP_PORT=8080 -e KC_HOSTNAME_STRICT=false -e KC_CACHE=local \
