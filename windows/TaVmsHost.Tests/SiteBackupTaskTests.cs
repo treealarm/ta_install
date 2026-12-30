@@ -296,11 +296,10 @@ public sealed class SiteBackupTaskTests : IDisposable
     }
   }
 
-  [Fact]
+  [BackupPostgresFact]
   public void Site_backup_exports_an_encrypted_bundle_and_restore_verifies_tree_rights_realm_and_site_id()
   {
-    if (string.IsNullOrWhiteSpace(AdminDsn))
-      return;
+    BackupPostgresFactAttribute.RequireDsn();
     var (_, port, _, _) = Admin();
     var env = new Dictionary<string, string?>
     {
@@ -729,11 +728,10 @@ public sealed class SiteBackupTaskTests : IDisposable
     Assert.Contains("\"success\": false", journal);
   }
 
-  [Fact]
+  [BackupPostgresFact]
   public void Restore_journals_incompatible_and_failed_attempts_and_retries_only_its_own_unfinished_objects()
   {
-    if (string.IsNullOrWhiteSpace(AdminDsn))
-      return;
+    BackupPostgresFactAttribute.RequireDsn();
     const string InstallationId = "r10-site";
     const string SiteId = "44444444-4444-4444-4444-444444444444";
     const string ObjectRoot = "bbbbbbbb-0000-0000-0000-000000000001";
