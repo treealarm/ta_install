@@ -130,6 +130,82 @@ check "saved busy port with --check-host-ports is refused" test "$busy_status" -
 check "busy port refusal names the port and says it is in use" bash -c \
   "[[ '$busy_out' == *'$BUSY_PORT'* && '$busy_out' == *'in use'* ]]"
 
+# Wildcard TCP listener on a planned app port, and a wildcard UDP listener on a planned MediaMTX
+# UDP port: both are refused before any file or process change, naming the port.
+WILD_PORT=$(jq -r '.instances[] | select(.role=="node") | .resources.ports["vms.app"]' "$SAVED")
+python3 - "$WILD_PORT" <<'PY' &
+import socket, sys, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", int(sys.argv[1])))
+s.listen()
+time.sleep(20)
+PY
+WILD_PID=$!
+sleep 0.5
+set +e
+wild_out=$("${CLI[@]}" plan "$SAVED" --registry "$WORK/reg-wild" --host ignored \
+  --check-host-ports --root "$WORK/saved-root" 2>&1)
+wild_status=$?
+set -e
+kill "$WILD_PID" >/dev/null 2>&1 || true
+wait "$WILD_PID" 2>/dev/null || true
+check "saved wildcard TCP listener is refused" test "$wild_status" -ne 0
+check "wildcard TCP refusal names the port and holder" bash -c \
+  "[[ '$wild_out' == *'$WILD_PORT'* && '$wild_out' == *'in use'* && '$wild_out' == *'pid'* ]]"
+
+UDP_WILD=$(jq -r '.instances[] | select(.role=="node") | .resources.ports["mediamtx.rtp-udp"]' "$SAVED")
+python3 - "$UDP_WILD" <<'PY' &
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("0.0.0.0", int(sys.argv[1])))
+time.sleep(20)
+PY
+UDP_PID=$!
+sleep 0.5
+set +e
+udp_out=$("${CLI[@]}" plan "$SAVED" --registry "$WORK/reg-udp" --host ignored \
+  --check-host-ports --root "$WORK/saved-root" 2>&1)
+udp_status=$?
+set -e
+kill "$UDP_PID" >/dev/null 2>&1 || true
+wait "$UDP_PID" 2>/dev/null || true
+check "saved wildcard UDP listener is refused" test "$udp_status" -ne 0
+check "wildcard UDP refusal names the port and holder" bash -c \
+  "[[ '$udp_out' == *'$UDP_WILD'* && '$udp_out' == *'in use'* && '$udp_out' == *'pid'* ]]"
+
+# A saved port inside the host's excluded ephemeral range is refused without moving it.
+EXCL_PORT=$(python3 - <<'PY'
+parts = open("/proc/sys/net/ipv4/ip_local_port_range").read().split()
+lo, hi = int(parts[0]), int(parts[1])
+print(lo + (hi - lo) // 2)
+PY
+)
+jq --argjson p "$EXCL_PORT" '.instances |= map(if .role=="node" then .resources.ports["vms.app"]=$p else . end)' \
+  "$SAVED" > "$WORK/saved-excluded.json"
+set +e
+excl_out=$("${CLI[@]}" plan "$WORK/saved-excluded.json" --registry "$WORK/reg-excl" --host ignored \
+  --root "$WORK/saved-root" 2>&1)
+excl_status=$?
+set -e
+check "saved port excluded by the host policy is refused" test "$excl_status" -ne 0
+check "excluded port refusal names the port and says excluded" python3 -c \
+  'import sys; o, p = sys.argv[1], sys.argv[2]; sys.exit(0 if p in o and "excluded" in o else 1)' \
+  "$excl_out" "$EXCL_PORT"
+
+# Fixed BACnet UDP bind is reserved once per host registry: a second owner is refused.
+UDP_REG="$WORK/reg-bacnet"
+"${CLI[@]}" reserve-instance-ports --ports-file "$WORK/inst-a.json" --owner dev:a \
+  --prefix instances-a --apps vms --udp-ports bacnet:47809 --registry "$UDP_REG" >/dev/null
+set +e
+bacnet_out=$("${CLI[@]}" reserve-instance-ports --ports-file "$WORK/inst-b.json" --owner dev:b \
+  --prefix instances-b --apps vms --udp-ports bacnet:47809 --registry "$UDP_REG" 2>&1)
+bacnet_status=$?
+set -e
+check "second instance on the same BACnet UDP bind is refused" test "$bacnet_status" -ne 0
+check "BACnet refusal names port 47809 and the first owner" bash -c \
+  "[[ '$bacnet_out' == *47809* && '$bacnet_out' == *'dev:a'* ]]"
+
 # render (A4): a dry run without a registered manifest writes nothing; --apply creates the
 # installation through Apply; a repeat after an auto-name keeps secrets and files; two ids stay
 # disjoint; a conflicting declaration is refused; a parallel pair leaves one consistent install.
