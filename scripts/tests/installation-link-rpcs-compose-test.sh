@@ -202,6 +202,34 @@ for _ in $(seq 1 20); do
 done
 docker logs "$FIXTURE_NAME" 2>&1 | grep -q FIXTURE_READY || fail "fixture FS did not start: $(docker logs "$FIXTURE_NAME" 2>&1 | tail -5)"
 
+# Each contour's local vmscfg is the durable owner of the link membership record and session
+# numbers (47d): start it, wait for its migration, then seed the test provisioning row in both
+# ta_cfg databases before the singletons open sessions.
+SITE_CFG_DB=$(jq -r --arg s "$SITE" '.instances[]|select(.slot==$s)|.resources.databases["cfg"]' "$M")
+NODE_CFG_DB=$(jq -r --arg s "$NODE" '.instances[]|select(.slot==$s)|.resources.databases["cfg"]' "$M")
+docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" up -d "vmscfg" "vmscfg-dapr" >/dev/null
+docker compose -p "$NODE_PROJECT" -f "$NODE_COMPOSE" up -d "vmscfg" "vmscfg-dapr" >/dev/null
+seed_link_membership() {
+  local db=$1 ready=0
+  for _ in $(seq 1 60); do
+    if PGPASSWORD="$PGPASS" psql -h 127.0.0.1 -p "$PG" -U postgres -d "$db" -tAc \
+      "SELECT to_regclass('public.link_membership') IS NOT NULL" 2>/dev/null | grep -q t; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  [[ $ready == 1 ]] || fail "vmscfg did not migrate $db (no link_membership table)"
+  PGPASSWORD="$PGPASS" psql -h 127.0.0.1 -p "$PG" -U postgres -d "$db" -v ON_ERROR_STOP=1 -c \
+    "INSERT INTO link_membership (authority_id, member_id, membership_id, link_id, active)
+     VALUES ('site-1', 'vms', 'membership-main-1', 'link-main-1', true)
+     ON CONFLICT (authority_id, member_id, membership_id)
+     DO UPDATE SET link_id = EXCLUDED.link_id, active = true;" >/dev/null
+}
+seed_link_membership "$SITE_CFG_DB"
+seed_link_membership "$NODE_CFG_DB"
+ok "site and node vmscfg migrated and the test membership row is provisioned"
+
 # Site and node singletons with their own rendered sidecars, plus the site caller sidecar.
 docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" up -d "vmssingleton" "vmssingleton-dapr" >/dev/null
 docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" up -d --no-deps "web-vms-dapr" >/dev/null
