@@ -35,8 +35,12 @@ public sealed class SystemdRenderer : IPlatformRenderer
     foreach (var instance in plan.Instances)
     {
       var dir = $"instances/{instance.Slot}/systemd";
-      var unitNames = new List<string> { DbPrepareUnitName(instance) };
+      var unitNames = new List<string> { DbPrepareUnitName(instance), DaprResolverUnitName(instance) };
       files.Add(new(DbPrepareUnitPath(instance.Slot), RenderDbPrepareUnit(plan, instance, context)));
+      files.Add(new($"{dir}/{DaprResolverUnitName(instance)}.service",
+        RenderDaprResolverUnit(plan, instance, context)));
+      files.Add(new($"{dir}/{DaprResolverScriptName(instance)}",
+        RenderDaprResolverScript(instance, context)));
       foreach (var service in instance.Services)
       {
         unitNames.Add(AppUnitName(instance, service));
@@ -126,6 +130,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
   private static string SidecarUnitName(InstanceStatePlan instance, PlannedService service) =>
     $"tavms-{instance.Slot}-{service.Key}-dapr";
   private static string DbPrepareUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-db-prepare";
+  private static string DaprResolverUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-dapr-resolver";
+  private static string DaprResolverScriptName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-dapr-resolver.sh";
   private static string PlacementUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-placement";
   private static string MediaMtxUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-mediamtx";
   private static string KeycloakUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-keycloak";
@@ -177,7 +183,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"Group={names["postgresOsUser"]}",
       $"ExecStartPre=/bin/sh {SystemdArg(initScript)}",
       $"ExecStart={SystemdArg(bin + "/postgres")} -D {SystemdArg(data)} -p {port} " +
-        "-c listen_addresses=127.0.0.1 -c unix_socket_directories=/run/" + runtime,
+        "-c listen_addresses=127.0.0.1 -c unix_socket_directories=/run/" + runtime +
+        $" -c max_connections={InfrastructureLimits.PostgresMaxConnections}",
       $"RuntimeDirectory={runtime}",
       "RuntimeDirectoryMode=0700",
       "Restart=on-failure",
@@ -290,6 +297,7 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"listeners.tcp.1 = 127.0.0.1:{ports["rabbitmq"]}",
       "management.tcp.ip = 127.0.0.1",
       $"management.tcp.port = {ports["rabbitmq-management"]}",
+      .. InfrastructureLimits.RabbitMqBrokerConfigLines(),
     ]);
   }
 
@@ -451,7 +459,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
     return RenderText.Join([
       "[Unit]",
       $"Description=TreeAlarm VMS {instance.Slot} {service.AppId} Dapr sidecar",
-      $"After=tavms-{instance.Slot}-{service.Key}.service",
+      $"After=tavms-{instance.Slot}-{service.Key}.service {DaprResolverUnitName(instance)}.service",
+      $"Requires={DaprResolverUnitName(instance)}.service",
       "PartOf=" + $"tavms-{instance.Slot}.target",
       "",
       "[Service]",
@@ -471,6 +480,91 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"ReadWritePaths={SystemdArg(context.Absolute($"instances/{instance.Slot}/dapr"))}",
       "[Install]",
       $"WantedBy=tavms-{instance.Slot}.target",
+    ]);
+  }
+
+  // All sidecars of a slot share one SQLite resolver database and migrate it on first start; two
+  // sidecars migrating at the same moment fail with SQLITE_BUSY (seen with daprd 1.18.3). This
+  // one-shot unit runs a short-lived sidecar first, bounded in time, so later migrations are
+  // no-ops and every sidecar starts after it.
+  private static string RenderDaprResolverUnit(
+    InstallationPlan plan, InstanceStatePlan instance, RenderContext context)
+  {
+    var script = context.Absolute($"instances/{instance.Slot}/systemd/{DaprResolverScriptName(instance)}");
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS {instance.Slot} SQLite Dapr resolver preparation",
+      $"After=network.target tavms-infra-{plan.InstallationId}.target",
+      "PartOf=" + $"tavms-{instance.Slot}.target",
+      "",
+      "[Service]",
+      "Type=oneshot",
+      "RemainAfterExit=yes",
+      $"User={instance.Names["osUser"]}",
+      $"Group={instance.Names["osUser"]}",
+      $"WorkingDirectory={SystemdArg(context.Absolute($"instances/{instance.Slot}"))}",
+      $"ExecStart=/bin/sh {SystemdArg(script)}",
+      "TimeoutStartSec=45",
+      "NoNewPrivileges=true",
+      "PrivateTmp=true",
+      "ProtectSystem=strict",
+      "ProtectHome=yes",
+      "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+      $"ReadWritePaths={SystemdArg(context.Absolute($"instances/{instance.Slot}/dapr"))}",
+      "[Install]",
+      $"WantedBy=tavms-{instance.Slot}.target",
+    ]);
+  }
+
+  private static string RenderDaprResolverScript(InstanceStatePlan instance, RenderContext context)
+  {
+    var prefix = context.InstallPrefix.TrimEnd('/');
+    var config = context.Absolute(Path.GetDirectoryName(instance.Paths["components"])!.Replace('\\', '/') + "/config.yaml");
+    var components = context.Absolute(instance.Paths["components"]);
+    var log = context.Absolute($"instances/{instance.Slot}/dapr/resolver-init.log");
+    var service = instance.Services[0];
+    return RenderText.Join([
+      "#!/bin/sh",
+      $"# Prepares the SQLite resolver database of slot {instance.Slot} before any sidecar starts.",
+      "# One short-lived daprd runs the Dapr migration once; the loop is bounded so a stuck",
+      "# resolver fails the slot target with a diagnostic instead of hanging.",
+      "set -eu",
+      $"DAPRD={ShellQuote(prefix + "/" + DaprBinary)}",
+      $"CONFIG={ShellQuote(config)}",
+      $"COMPONENTS={ShellQuote(components)}",
+      $"LOG={ShellQuote(log)}",
+      "deadline=$(( $(date +%s) + 35 ))",
+      "attempt=0",
+      "while [ \"$(date +%s)\" -lt \"$deadline\" ]; do",
+      "  attempt=$((attempt + 1))",
+      "  : > \"$LOG\"",
+      "  \"$DAPRD\" --app-id dapr-resolver-init --app-port " + instance.Ports[$"{service.Key}.app"] +
+        " --dapr-http-port " + instance.Ports[$"{service.Key}.dapr-http"] +
+        " --dapr-grpc-port " + instance.Ports[$"{service.Key}.dapr-grpc"] +
+        " --dapr-internal-grpc-port " + instance.Ports[$"{service.Key}.dapr-internal"] +
+        " --dapr-internal-grpc-listen-address 127.0.0.1 --dapr-listen-addresses 127.0.0.1" +
+        " --metrics-port " + instance.Ports[$"{service.Key}.metrics"] +
+        " --metrics-listen-address 127.0.0.1" +
+        " --resources-path \"$COMPONENTS\" --config \"$CONFIG\" > \"$LOG\" 2>&1 &",
+      "  pid=$!",
+      "  i=0",
+      "  while [ \"$i\" -lt 100 ]; do",
+      "    if grep -q 'Initialized name resolution to sqlite' \"$LOG\" 2>/dev/null; then",
+      "      kill \"$pid\" 2>/dev/null || true",
+      "      wait \"$pid\" 2>/dev/null || true",
+      "      exit 0",
+      "    fi",
+      "    if ! kill -0 \"$pid\" 2>/dev/null; then break; fi",
+      "    i=$((i + 1))",
+      "    sleep 0.2",
+      "  done",
+      "  kill \"$pid\" 2>/dev/null || true",
+      "  wait \"$pid\" 2>/dev/null || true",
+      "  sleep 0.5",
+      "done",
+      "echo \"dapr-resolver-init: SQLite resolver of slot " + instance.Slot + " was not initialised in time\" >&2",
+      "cat \"$LOG\" >&2 2>/dev/null || true",
+      "exit 1",
     ]);
   }
 

@@ -68,6 +68,42 @@ public sealed class PlatformRenderTests
   }
 
   [Fact]
+  public void Infrastructure_limits_are_explicit_in_every_platform_render()
+  {
+    var plan = Plan("standalone");
+    var brokerConfig = Context("compose").Absolute(ComposeRenderer.InfraRabbitMqConfigPath(plan.InstallationId));
+    var compose = RenderGolden("compose", plan);
+    Assert.Contains($"max_connections={InfrastructureLimits.PostgresMaxConnections}", compose[ComposeRenderer.InfraComposePath(plan.InstallationId)]);
+    Assert.Contains($"{brokerConfig}:/etc/rabbitmq/conf.d/20-limits.conf:ro", compose[ComposeRenderer.InfraComposePath(plan.InstallationId)]);
+    var composeBroker = compose[ComposeRenderer.InfraRabbitMqConfigPath(plan.InstallationId)];
+    Assert.Contains($"vm_memory_high_watermark.relative = {InfrastructureLimits.RabbitMqVmMemoryHighWatermarkRelative}", composeBroker);
+    Assert.Contains($"disk_free_limit.absolute = {InfrastructureLimits.RabbitMqDiskFreeLimitAbsolute}", composeBroker);
+
+    var systemd = RenderGolden("systemd", plan);
+    Assert.Contains($"-c max_connections={InfrastructureLimits.PostgresMaxConnections}",
+      systemd[SystemdRenderer.InfraPostgresUnitPath(plan.InstallationId)]);
+    var systemdBroker = systemd[$"installations/{plan.InstallationId}/infrastructure/config/rabbitmq.conf"];
+    Assert.Contains($"vm_memory_high_watermark.relative = {InfrastructureLimits.RabbitMqVmMemoryHighWatermarkRelative}", systemdBroker);
+    Assert.Contains($"disk_free_limit.absolute = {InfrastructureLimits.RabbitMqDiskFreeLimitAbsolute}", systemdBroker);
+
+    var kube = PlatformRenderers.For("kubernetes").Render(plan, Context("kubernetes"))
+      .Single(f => f.RelativePath == KubernetesRenderer.InfraManifestPath(plan.InstallationId)).Content;
+    Assert.Contains($"- \"max_connections={InfrastructureLimits.PostgresMaxConnections}\"", kube);
+    var kubeBroker = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(
+      kube.Split('\n').Single(l => l.StartsWith("  rabbitmq.conf: ", StringComparison.Ordinal))
+        .Split(':', 2)[1].Trim()));
+    Assert.Contains($"vm_memory_high_watermark.relative = {InfrastructureLimits.RabbitMqVmMemoryHighWatermarkRelative}", kubeBroker);
+    Assert.Contains($"disk_free_limit.absolute = {InfrastructureLimits.RabbitMqDiskFreeLimitAbsolute}", kubeBroker);
+
+    var windows = RenderGolden("windows", plan);
+    var pgConf = windows[$"installations/{plan.InstallationId}/infrastructure/windows/tavms.conf"];
+    Assert.Contains($"max_connections = {InfrastructureLimits.PostgresMaxConnections}", pgConf);
+    var windowsSlots = File.ReadAllText(Path.Combine(RepoRoot, "windows", "scripts", "TaVmsSlots.ps1"));
+    Assert.Contains("vm_memory_high_watermark.relative = 0.4", windowsSlots);
+    Assert.Contains("disk_free_limit.absolute = 1GB", windowsSlots);
+  }
+
+  [Fact]
   public void Keycloak_realm_is_per_slot_and_assets_are_rendered_but_secrets_never_appear_in_cleartext()
   {
     var plan = Plan("standalone");

@@ -53,6 +53,26 @@ for slot in "$SITE" "$NODE"; do
   check "slot $slot unit count covers apps, sidecars and infra" test "${#files[@]}" -ge 10
   grep -q "ExecStart=/bin/bash .*prepare-databases.sh" "$dir/tavms-$slot-db-prepare.service" \
     && ok "slot $slot prepares its databases with the shared script" || fail "db-prepare unit missing"
+  RESOLVER_UNIT="$dir/tavms-$slot-dapr-resolver.service"
+  RESOLVER_SCRIPT="$dir/tavms-$slot-dapr-resolver.sh"
+  [[ -f $RESOLVER_UNIT && -f $RESOLVER_SCRIPT ]] || fail "slot $slot has no SQLite resolver prepare unit/script"
+  sh -n "$RESOLVER_SCRIPT" || fail "slot $slot resolver script has a shell syntax error"
+  grep -q "^Type=oneshot$" "$RESOLVER_UNIT" \
+    && grep -q "ExecStart=/bin/sh $WORK/root/instances/$slot/systemd/tavms-$slot-dapr-resolver.sh" "$RESOLVER_UNIT" \
+    && ok "slot $slot prepares the SQLite resolver once before sidecars" \
+    || fail "slot $slot resolver unit is wrong"
+  grep -q "Initialized name resolution to sqlite" "$RESOLVER_SCRIPT" \
+    && grep -q "deadline=" "$RESOLVER_SCRIPT" && grep -q "sleep 0.2" "$RESOLVER_SCRIPT" \
+    && ok "slot $slot resolver preparation is bounded and waits for the Dapr migration" \
+    || fail "slot $slot resolver script lacks the bounded wait"
+  sidecars=("$dir"/tavms-"$slot"-*-dapr.service)
+  [[ ${#sidecars[@]} -gt 0 ]] || fail "slot $slot has no sidecar units"
+  for sidecar in "${sidecars[@]}"; do
+    grep -q "^Requires=tavms-$slot-dapr-resolver.service$" "$sidecar" \
+      && grep -q "^After=.*tavms-$slot-dapr-resolver.service$" "$sidecar" \
+      || fail "$(basename "$sidecar") does not start after the resolver preparation"
+  done
+  ok "slot $slot sidecars require and start after the resolver preparation"
   grep -q "TAVMS_DATABASE_STRICT=1" "$WORK/root/instances/$slot/config/db-prepare.env" \
     && ok "slot $slot database preparation has strict complete blocks" || fail "db-prepare env not strict"
   for db in $(jq -r --arg s "$slot" '.instances[]|select(.slot==$s)|.resources.databases|keys[]' "$M"); do
@@ -160,6 +180,13 @@ grep -q "ExecStartPre=/bin/sh /etc/treealarm/postgres-init-pc-1.sh" "$PG_UNIT" \
 grep -q "ExecStartPre=/bin/sh /etc/treealarm/rabbitmq-init-pc-1.sh" "$RMQ_UNIT" \
   && ok "rabbitmq unit builds its config with the installed bootstrap copy" \
   || fail "rabbitmq unit does not use the installed bootstrap script"
+grep -q -- "-c max_connections=200" "$PG_UNIT" \
+  && ok "postgres unit sets an explicit connection ceiling" \
+  || fail "postgres unit has no explicit max_connections"
+grep -q '^vm_memory_high_watermark.relative = 0.4$' "$WORK/root/installations/pc-1/infrastructure/config/rabbitmq.conf" \
+  && grep -q '^disk_free_limit.absolute = 1GB$' "$WORK/root/installations/pc-1/infrastructure/config/rabbitmq.conf" \
+  && ok "rendered broker config carries the explicit memory and disk limits" \
+  || fail "rendered broker config lacks explicit limits"
 grep -q "rabbitmq-admin.env" "$RMQ_INIT" && grep -q "default_user" "$RMQ_INIT" \
   && grep -q "default_pass" "$RMQ_INIT" && grep -q "default_permissions" "$RMQ_INIT" \
   && ok "rabbitmq bootstrap loads the prepared admin credentials into the broker config" \

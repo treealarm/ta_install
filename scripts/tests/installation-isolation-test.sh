@@ -81,6 +81,9 @@ ok "all planned databases exist"
 role_attrs=$(docker exec "$PG_NAME" psql -U postgres -tAc \
   "SELECT rolcreatedb::text || ' ' || rolcreaterole::text || ' ' || rolsuper::text FROM pg_roles WHERE rolname='tavms_ta1_cfg'")
 check "application role has no CREATEDB/CREATEROLE/SUPERUSER" test "$role_attrs" = "false false false"
+role_limit=$(docker exec "$PG_NAME" psql -U postgres -tAc \
+  "SELECT rolconnlimit FROM pg_roles WHERE rolname='tavms_ta1_cfg'")
+check "application role has an explicit connection limit" test "$role_limit" = "40"
 
 cfg_pass=$(cat "$WORK/root/instances/ta1/secrets/db-cfg.password")
 cfg_db=ta_cfg_ta1
@@ -100,6 +103,11 @@ perms=$(docker exec "$RMQ_NAME" rabbitmqctl list_permissions -p tavms-ta1 --sile
   && ok "tavms_ta1 is confined to tavms-ta1" || fail "tavms_ta1 permissions missing: $perms"
 ! docker exec "$RMQ_NAME" rabbitmqctl list_permissions -p tavms-ta2 --silent 2>/dev/null | grep -q tavms_ta1 \
   && ok "tavms_ta1 has no permission on tavms-ta2" || fail "tavms_ta1 reached tavms-ta2"
+user_limits=$(curl -fsS -u "$RMQ_USER:$RMQ_PASS" "http://127.0.0.1:$RMQ_MGMT_PORT/api/user-limits")
+check "broker user ta1 carries explicit connection and channel limits" bash -c \
+  "python3 -c 'import json,sys; d={x[\"user\"]:x[\"value\"] for x in json.loads(sys.argv[1])}; v=d[\"tavms_ta1\"]; sys.exit(0 if v=={\"max-connections\":40,\"max-channels\":100} else 1)' \"\$1\"" _ "$user_limits"
+check "broker user ta2 carries explicit connection and channel limits" bash -c \
+  "python3 -c 'import json,sys; d={x[\"user\"]:x[\"value\"] for x in json.loads(sys.argv[1])}; v=d[\"tavms_ta2\"]; sys.exit(0 if v=={\"max-connections\":40,\"max-channels\":100} else 1)' \"\$1\"" _ "$user_limits"
 
 secret_before=$(sha256sum "$WORK/root/instances/ta1/secrets/db-cfg.password" \
   "$WORK/root/instances/ta1/secrets/dapr/vmscfg.api-token" "$WORK/root/installations/pc-1/manifest.json")
