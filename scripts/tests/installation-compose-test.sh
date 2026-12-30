@@ -127,6 +127,9 @@ check "provisioned broker user carries explicit connection and channel limits" b
 docker exec "$(docker compose -f "$WORK/root/installations/pc-1/infrastructure/compose.yml" ps -q rabbitmq)" \
   cat /etc/rabbitmq/conf.d/20-limits.conf > "$WORK/rmq-limits.conf" 2>/dev/null || true
 check "rendered broker container reads the limits config" grep -q '^vm_memory_high_watermark.relative = 0.4$' "$WORK/rmq-limits.conf"
+ERL_DIST=$(jq -r '.resources.ports["erlang-distribution"]' "$M1")
+check "rendered broker container pins the planned distribution listener" \
+  bash -c "grep -q '^distribution.listener.port_range.min = $ERL_DIST$' '$WORK/rmq-limits.conf' && grep -q '^distribution.listener.port_range.max = $ERL_DIST$' '$WORK/rmq-limits.conf' && grep -q '^distribution.listener.interface = 127.0.0.1$' '$WORK/rmq-limits.conf'"
 env_keys > "$WORK/env-keys-after-provision.txt"
 env_hashes > "$WORK/env-hashes-after-provision.txt"
 check "apply --provision without --base-env keeps every service env key" \

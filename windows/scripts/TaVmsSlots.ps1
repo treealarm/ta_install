@@ -280,6 +280,9 @@ function Initialize-InstallationInfra([hashtable] $ctx, [string] $installSource)
     ('listeners.tcp.1 = 127.0.0.1:' + $infra.ports.rabbitmq),
     'management.tcp.ip = 127.0.0.1',
     ('management.tcp.port = ' + $infra.ports.'rabbitmq-management'),
+    ('distribution.listener.port_range.min = ' + $infra.ports.'erlang-distribution'),
+    ('distribution.listener.port_range.max = ' + $infra.ports.'erlang-distribution'),
+    'distribution.listener.interface = 127.0.0.1',
     'vm_memory_high_watermark.relative = 0.4',
     'disk_free_limit.absolute = 1GB'
   )

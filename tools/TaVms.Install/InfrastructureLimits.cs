@@ -29,4 +29,15 @@ public static class InfrastructureLimits
     $"vm_memory_high_watermark.relative = {RabbitMqVmMemoryHighWatermarkRelative}",
     $"disk_free_limit.absolute = {RabbitMqDiskFreeLimitAbsolute}",
   ];
+
+  // RabbitMQ's distribution listener otherwise picks a random port despite the -kernel flags
+  // being present in the Erlang argument list, leaving the planned erlang-distribution port
+  // unbound and another socket outside the plan. Cuttlefish maps these keys to kernel
+  // inet_dist_listen_min/max and inet_dist_use_interface in the generated advanced config.
+  public static IEnumerable<string> RabbitMqDistributionConfigLines(int distributionPort) =>
+  [
+    $"distribution.listener.port_range.min = {distributionPort}",
+    $"distribution.listener.port_range.max = {distributionPort}",
+    "distribution.listener.interface = 127.0.0.1",
+  ];
 }

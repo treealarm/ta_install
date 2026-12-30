@@ -199,6 +199,12 @@ grep -q '^vm_memory_high_watermark.relative = 0.4$' "$WORK/root/installations/pc
   && grep -q '^disk_free_limit.absolute = 1GB$' "$WORK/root/installations/pc-1/infrastructure/config/rabbitmq.conf" \
   && ok "rendered broker config carries the explicit memory and disk limits" \
   || fail "rendered broker config lacks explicit limits"
+ERL_DIST=$(jq -r '.resources.ports["erlang-distribution"]' "$WORK/root/installations/pc-1/manifest.json")
+grep -q "^distribution.listener.port_range.min = $ERL_DIST$" "$WORK/root/installations/pc-1/infrastructure/config/rabbitmq.conf" \
+  && grep -q "^distribution.listener.port_range.max = $ERL_DIST$" "$WORK/root/installations/pc-1/infrastructure/config/rabbitmq.conf" \
+  && grep -q '^distribution.listener.interface = 127.0.0.1$' "$WORK/root/installations/pc-1/infrastructure/config/rabbitmq.conf" \
+  && ok "rendered broker config pins the planned distribution listener" \
+  || fail "rendered broker config does not pin the distribution listener"
 grep -q "rabbitmq-admin.env" "$RMQ_INIT" && grep -q "default_user" "$RMQ_INIT" \
   && grep -q "default_pass" "$RMQ_INIT" && grep -q "default_permissions" "$RMQ_INIT" \
   && ok "rabbitmq bootstrap loads the prepared admin credentials into the broker config" \

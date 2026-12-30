@@ -91,6 +91,7 @@ public sealed class PlatformRenderTests
     var composeBroker = compose[ComposeRenderer.InfraRabbitMqConfigPath(plan.InstallationId)];
     Assert.Contains($"vm_memory_high_watermark.relative = {InfrastructureLimits.RabbitMqVmMemoryHighWatermarkRelative}", composeBroker);
     Assert.Contains($"disk_free_limit.absolute = {InfrastructureLimits.RabbitMqDiskFreeLimitAbsolute}", composeBroker);
+    Assert.Contains($"distribution.listener.port_range.min = {plan.Resources.Ports["erlang-distribution"]}", composeBroker);
 
     var systemd = RenderGolden("systemd", plan);
     Assert.Contains($"-c max_connections={InfrastructureLimits.PostgresMaxConnections}",
@@ -98,6 +99,9 @@ public sealed class PlatformRenderTests
     var systemdBroker = systemd[$"installations/{plan.InstallationId}/infrastructure/config/rabbitmq.conf"];
     Assert.Contains($"vm_memory_high_watermark.relative = {InfrastructureLimits.RabbitMqVmMemoryHighWatermarkRelative}", systemdBroker);
     Assert.Contains($"disk_free_limit.absolute = {InfrastructureLimits.RabbitMqDiskFreeLimitAbsolute}", systemdBroker);
+    Assert.Contains($"distribution.listener.port_range.min = {plan.Resources.Ports["erlang-distribution"]}", systemdBroker);
+    Assert.Contains($"distribution.listener.port_range.max = {plan.Resources.Ports["erlang-distribution"]}", systemdBroker);
+    Assert.Contains("distribution.listener.interface = 127.0.0.1", systemdBroker);
 
     var kube = PlatformRenderers.For("kubernetes").Render(plan, Context("kubernetes"))
       .Single(f => f.RelativePath == KubernetesRenderer.InfraManifestPath(plan.InstallationId)).Content;
@@ -113,6 +117,7 @@ public sealed class PlatformRenderTests
     Assert.Contains($"max_connections = {InfrastructureLimits.PostgresMaxConnections}", pgConf);
     var windowsSlots = File.ReadAllText(Path.Combine(RepoRoot, "windows", "scripts", "TaVmsSlots.ps1"));
     Assert.Contains("vm_memory_high_watermark.relative = 0.4", windowsSlots);
+    Assert.Contains("distribution.listener.port_range.min = ' + $infra.ports.'erlang-distribution'", windowsSlots);
     Assert.Contains("disk_free_limit.absolute = 1GB", windowsSlots);
   }
 

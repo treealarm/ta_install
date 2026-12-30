@@ -297,6 +297,7 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"listeners.tcp.1 = 127.0.0.1:{ports["rabbitmq"]}",
       "management.tcp.ip = 127.0.0.1",
       $"management.tcp.port = {ports["rabbitmq-management"]}",
+      .. InfrastructureLimits.RabbitMqDistributionConfigLines(ports["erlang-distribution"]),
       .. InfrastructureLimits.RabbitMqBrokerConfigLines(),
     ]);
   }
