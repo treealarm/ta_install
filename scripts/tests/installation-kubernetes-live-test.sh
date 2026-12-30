@@ -92,7 +92,7 @@ ok "local service images built"
 
 load_image() {
   local image=$1
-  if minikube image ls --profile "$PROFILE" 2>/dev/null | grep -q "/${image}$"; then return 0; fi
+  if minikube image ls --profile "$PROFILE" 2>/dev/null | grep -qE "(^|/)${image}$"; then return 0; fi
   minikube image load "$image" --profile "$PROFILE" >/dev/null
 }
 load_image treealarm/vmscfg:latest
@@ -122,33 +122,58 @@ kubectl apply -f "$WORK/root/installations/$INSTALLATION/infrastructure/kubernet
   -f "$WORK/root/instances/ta1/kubernetes/manifests.yaml" >/dev/null
 kubectl -n "$INFRA_NS" rollout status deployment/postgres --timeout=180s >/dev/null
 kubectl -n "$INFRA_NS" rollout status deployment/rabbitmq --timeout=180s >/dev/null
+# The infrastructure Deployments have no probes; readiness is checked by operation.
+for _ in $(seq 1 90); do
+  if kubectl -n "$INFRA_NS" exec deployment/postgres -- pg_isready -U postgres >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+kubectl -n "$INFRA_NS" exec deployment/postgres -- pg_isready -U postgres >/dev/null ||
+  fail "PostgreSQL did not become ready in the cluster"
+for _ in $(seq 1 90); do
+  if kubectl -n "$INFRA_NS" exec deployment/rabbitmq -- rabbitmq-diagnostics -q ping >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+kubectl -n "$INFRA_NS" exec deployment/rabbitmq -- rabbitmq-diagnostics -q ping >/dev/null ||
+  fail "RabbitMQ did not become ready in the cluster"
 ok "rendered manifests applied into fresh namespaces; PostgreSQL and RabbitMQ are ready"
 
 # Provision the databases and broker vhost through port-forwards, as an operator does.
 PG_LOCAL=$(free_port)
 RMQ_LOCAL=$(free_port)
+while [[ $RMQ_LOCAL == "$PG_LOCAL" ]]; do RMQ_LOCAL=$(free_port); done
 kubectl -n "$INFRA_NS" port-forward svc/postgres "$PG_LOCAL":5432 >"$WORK/pf-pg.log" 2>&1 &
 FWD_PIDS+=("$!")
 kubectl -n "$INFRA_NS" port-forward svc/rabbitmq "$RMQ_LOCAL":15672 >"$WORK/pf-rmq.log" 2>&1 &
 FWD_PIDS+=("$!")
 for _ in $(seq 1 40); do
-  if python3 - "$PG_LOCAL" "$RMQ_LOCAL" <<'PY'
-import socket, sys
-for port in map(int, sys.argv[1:]):
-    s = socket.socket(); s.settimeout(1)
-    if s.connect_ex(("127.0.0.1", port)) != 0: raise SystemExit(1)
-PY
-  then break; fi
+  if grep -q '^Forwarding from 127.0.0.1:' "$WORK/pf-pg.log" 2>/dev/null &&
+     grep -q '^Forwarding from 127.0.0.1:' "$WORK/pf-rmq.log" 2>/dev/null; then
+    sleep 1
+    break
+  fi
   sleep 0.5
 done
 PG_PASS=$(kubectl -n "$INFRA_NS" get secret tavms-infra-credentials -o jsonpath='{.data.postgres-admin-password}' | base64 -d)
 RMQ_USER=$(kubectl -n "$INFRA_NS" get secret tavms-infra-credentials -o jsonpath='{.data.rabbitmq-admin-user}' | base64 -d)
 RMQ_PASS=$(kubectl -n "$INFRA_NS" get secret tavms-infra-credentials -o jsonpath='{.data.rabbitmq-admin-password}' | base64 -d)
-TAVMS_PROVISION_POSTGRES_HOST=127.0.0.1 TAVMS_PROVISION_POSTGRES_PORT="$PG_LOCAL" \
-TAVMS_PROVISION_POSTGRES_USER=postgres TAVMS_PROVISION_POSTGRES_PASSWORD="$PG_PASS" \
-TAVMS_PROVISION_RABBITMQ_MANAGEMENT_URL="http://$RMQ_USER:$RMQ_PASS@127.0.0.1:$RMQ_LOCAL" \
-  "${CLI[@]}" apply "$WORK/pc-1.json" --registry "$TAVMS_REGISTRY_DIR" --root "$WORK/root" \
-    --host host --no-check-host-ports --provision >/dev/null
+provisioned=0
+for attempt in $(seq 1 10); do
+  if TAVMS_PROVISION_POSTGRES_HOST=127.0.0.1 TAVMS_PROVISION_POSTGRES_PORT="$PG_LOCAL" \
+     TAVMS_PROVISION_POSTGRES_USER=postgres TAVMS_PROVISION_POSTGRES_PASSWORD="$PG_PASS" \
+     TAVMS_PROVISION_RABBITMQ_MANAGEMENT_URL="http://$RMQ_USER:$RMQ_PASS@127.0.0.1:$RMQ_LOCAL" \
+     "${CLI[@]}" apply "$WORK/pc-1.json" --registry "$TAVMS_REGISTRY_DIR" --root "$WORK/root" \
+       --host host --no-check-host-ports --provision >/dev/null 2>"$WORK/provision.err"; then
+    provisioned=1
+    break
+  fi
+  sleep 2
+done
+[[ $provisioned == 1 ]] || {
+  echo "--- postgres port-forward log" >&2; cat "$WORK/pf-pg.log" >&2
+  echo "--- rabbitmq port-forward log" >&2; cat "$WORK/pf-rmq.log" >&2
+  echo "--- provision error" >&2; cat "$WORK/provision.err" >&2
+  fail "provisioning through port-forwards failed"
+}
 ok "databases and broker vhost provisioned"
 
 # Wait for every workload pod (the Dapr sidecar is injected by the control plane).
@@ -168,18 +193,39 @@ while true; do
 done
 ok "all Site workloads and Dapr sidecars are ready"
 
+# Wait until both pods actually listen before opening port-forwards: kubectl port-forward exits
+# on the first refused connection and would leave the script without a forwarder.
+for _ in $(seq 1 180); do
+  if kubectl -n "$SITE_NS" logs -l app=keycloak-ta1 -c keycloak --tail=200 2>/dev/null | grep -q 'Listening on:'; then break; fi
+  sleep 1
+done
+kubectl -n "$SITE_NS" logs -l app=keycloak-ta1 -c keycloak --tail=200 2>/dev/null | grep -q 'Listening on:' ||
+  fail "Keycloak is not listening"
+for _ in $(seq 1 120); do
+  if kubectl -n "$SITE_NS" logs -l app=web-vms -c web-vms --tail=200 2>/dev/null | grep -q 'Now listening on'; then break; fi
+  sleep 1
+done
+kubectl -n "$SITE_NS" logs -l app=web-vms -c web-vms --tail=200 2>/dev/null | grep -q 'Now listening on' ||
+  fail "web-vms is not listening"
 KC_LOCAL=$(free_port)
 WEB_LOCAL=$(free_port)
+while [[ $WEB_LOCAL == "$KC_LOCAL" ]]; do WEB_LOCAL=$(free_port); done
 kubectl -n "$SITE_NS" port-forward svc/keycloak-ta1 "$KC_LOCAL":21160 >"$WORK/pf-kc.log" 2>&1 &
 FWD_PIDS+=("$!")
 kubectl -n "$SITE_NS" port-forward svc/web-vms "$WEB_LOCAL":21006 >"$WORK/pf-web.log" 2>&1 &
 FWD_PIDS+=("$!")
-for _ in $(seq 1 60); do
+code=000
+for _ in $(seq 1 180); do
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
     "http://127.0.0.1:$KC_LOCAL/realms/$SITE_REALM/.well-known/openid-configuration" || true)
   [[ $code == 200 ]] && break
   sleep 1
 done
+if [[ $code != 200 ]]; then
+  echo "--- keycloak port-forward log" >&2; cat "$WORK/pf-kc.log" >&2
+  echo "--- keycloak pod log" >&2; kubectl -n "$SITE_NS" logs -l app=keycloak-ta1 --tail=40 >&2 || true
+  kubectl -n "$SITE_NS" get pods >&2 || true
+fi
 check "rendered Keycloak mounts its realm Secret and serves the realm" test "$code" = 200
 
 REALM_PASS=$(cat "$WORK/root/instances/ta1/secrets/keycloak-realm-admin.password")
