@@ -797,6 +797,9 @@ public sealed class SystemdRenderer : IPlatformRenderer
     lines.AddRange([
       "id -u \"$USER\" >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin \"$USER\"",
       $"grant_traverse \"$USER\" {ShellQuote(instancesDir)}",
+      // The backup task reads its own secrets/config under instances/<slot>; like the slot user,
+      // it needs execute-only traversal through the closed instances directory chain.
+      ..(site ? new[] { $"grant_traverse \"$BACKUP_USER\" {ShellQuote(instancesDir)}" } : Array.Empty<string>()),
       $"chown -R \"$USER:$USER\" {ShellQuote(root)}",
       $"chmod 0700 {ShellQuote(root)}",
     ]);
@@ -814,6 +817,10 @@ public sealed class SystemdRenderer : IPlatformRenderer
         // Settings and Dapr components stay owned by the slot, group-readable by the backup task.
         $"chgrp -R {ShellQuote(backupUser)} {ShellQuote(config)} {ShellQuote(components)}",
         $"chmod -R g+rX,o-rwx {ShellQuote(config)} {ShellQuote(components)}",
+        // chmod's group bits update only the ACL mask when a named entry exists; grant the task
+        // user explicit read/list on its config and components so a traverse-only ACL cannot
+        // leave the backup task unable to enumerate them.
+        $"if command -v setfacl >/dev/null 2>&1; then setfacl -R -m \"u:\"$BACKUP_USER\":rX\" {ShellQuote(config)} {ShellQuote(components)}; fi",
         $"chgrp {ShellQuote(backupUser)} {ShellQuote(daprDir)}",
         $"chmod g+x {ShellQuote(daprDir)}",
         // Shared request/result spool between the slot user (dispatcher) and the backup user.
@@ -829,6 +836,7 @@ public sealed class SystemdRenderer : IPlatformRenderer
         $"  grant_traverse \"$BACKUP_USER\" {ShellQuote(infraConfig)}",
         $"  chgrp -R \"$BACKUP_GROUP\" {ShellQuote(infraConfig)}",
         $"  chmod -R g+rX,o-rwx {ShellQuote(infraConfig)}",
+        $"  if command -v setfacl >/dev/null 2>&1; then setfacl -R -m \"u:\"$BACKUP_USER\":rX\" {ShellQuote(infraConfig)}; fi",
         "fi",
         $"install -D -m 0755 {ShellQuote(dir + "/" + BackupCommandScriptName(instance))} {ShellQuote(InstalledBackupCommandPath(instance.Slot))}",
         $"install -m 0644 {ShellQuote(dir)}/*.service {ShellQuote(dir)}/*.path {ShellQuote(dir)}/*.target /etc/systemd/system/",

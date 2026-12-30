@@ -89,6 +89,9 @@ grep -q "dispatch --spool '$WORK/root/instances/$SITE/backup' --" "$BACKUP_CMD" 
 SITE_INSTALL_SH="$WORK/root/instances/$SITE/systemd/install.sh"
 grep -q "BACKUP_USER='$BACKUP_USER'" "$SITE_INSTALL_SH" && grep -q "groupadd --system" "$SITE_INSTALL_SH" \
   && ok "site install script creates the dedicated backup user and group" || fail "backup user creation is missing"
+[[ $(grep -c 'setfacl -R -m "u:\"$BACKUP_USER\":rX"' "$SITE_INSTALL_SH") -ge 2 ]] \
+  && ok "backup task gets explicit read/list on instance and infrastructure config despite traverse ACLs" \
+  || fail "backup task config read ACL is missing"
 grep -q "chown -R '$BACKUP_USER:$BACKUP_USER' '$WORK/root/instances/$SITE/secrets'" "$SITE_INSTALL_SH" \
   && grep -q "chmod -R u=rX,go= '$WORK/root/instances/$SITE/secrets'" "$SITE_INSTALL_SH" \
   && ok "secrets belong read-only to the backup task user, not the slot user" || fail "secrets ownership is wrong"
@@ -124,6 +127,11 @@ for slot in "$SITE" "$NODE"; do
   grep -q "grant_traverse" "$install_sh" && grep -q "setfacl" "$install_sh" \
     && ok "slot $slot install script grants execute-only traverse to its user" \
     || fail "slot $slot install script has no minimal traverse grant"
+  if [[ $slot == "$SITE" ]]; then
+    grep -q "grant_traverse \"\$BACKUP_USER\" '$WORK/root/instances'" "$install_sh" \
+      && ok "site install script grants the backup task traverse through instances" \
+      || fail "site install script has no traverse grant for the backup task"
+  fi
   sh -n "$install_sh" || fail "slot $slot install.sh has a shell syntax error"
 done
 

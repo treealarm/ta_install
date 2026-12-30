@@ -175,7 +175,12 @@ components). Writing requires an active registered installation as described abo
   create the dedicated users and install units. No Docker is required. The install scripts grant
   each slot/infrastructure user execute-only POSIX ACL traversal on the closed ancestor chain
   (`setfacl`, execute-only fallback where ACL tooling is absent) without opening or listing the
-  installation root; the slot user owns only its own tree. A Site slot also gets a dedicated
+  installation root; the slot user owns only its own tree. A repeated `apply`/`render` keeps the
+  installed directory modes and ACLs: existing directories are not chmodded, unchanged files are
+  not rewritten and overwritten files keep their Unix mode. The install prefix must contain the
+  real binaries (`pgsql/bin`, `rabbitmq/sbin`, `erlang`, `dapr/daprd`, `mediamtx`, `keycloak` +
+  `jre`, service executables) and `ta-install`; Keycloak is built once with `kc.sh build` for the
+  unit's `start --optimized` (the build writes into the Keycloak home). A Site slot also gets a dedicated
   backup task user (`tavms-<slot>-backup`), a `tavms-<slot>-backup.service` oneshot and
   `tavms-<slot>-backup.path` watcher; `VmsSingleton` runs as the slot user only the dispatcher
   wrapper `/etc/treealarm/ta-install-backup-<slot>` (`ta-install dispatch`) that writes a request
@@ -184,7 +189,11 @@ components). Writing requires an active registered installation as described abo
   only its own parts: `instances/<slot>/secrets` belongs to it read-only (no service reads that
   directory; values are already in service env/components), `config` and Dapr `components` are
   group-readable, and the installation manifest plus infrastructure config get execute-only ACL
-  traversal and group read (0640) without opening the root tree to the slot user. The task unit
+  traversal and group read (0640) without opening the root tree to the slot user; the install
+  script grants the backup user traverse on `instances/` and explicit `rX` on its config and
+  components, including the infrastructure config (a traverse-only named ACL would otherwise mask
+  group read), while `task-runner` reads only its own installation's infrastructure config and
+  never lists `installations/`. The task unit
   runs `ta-install task-runner` with `ProtectSystem=full`, `PrivateTmp=true` and
   `TAVMS_BACKUP_PRIVATE_TMP=1`, so a target under `/tmp`, `/var/tmp`, `/dev/shm` or `/run` is
   refused as non-persistent; it may write only where the backup user has Unix permissions (the
@@ -196,15 +205,22 @@ components). Writing requires an active registered installation as described abo
   provisioning.
 - **kubernetes**: one manifest file per namespace with Namespace, Secrets, PVCs, Services,
   Deployments (+ Dapr annotations), Dapr Component CRs, a default-deny NetworkPolicy and explicit
-  allows; the Keycloak Deployment mounts its generated realm from the `keycloak-realm` Secret
-  (`secret.secretName`, key `realm.json`). `render` validates the rendered resource graph without
+  allows; containers set `imagePullPolicy: IfNotPresent` so locally loaded images are used,
+  empty allowed env values are quoted empty strings in Secrets, RabbitMQ's administrator config
+  is a Secret mounted at `/etc/rabbitmq/conf.d/20-config.conf`, and the Dapr control-plane
+  NetworkPolicy allows both Service and post-DNAT target ports; the Keycloak Deployment mounts its
+  generated realm from the `keycloak-realm` Secret (`secret.secretName`, key `realm.json`). This
+  is the managed-pod mode with API Secrets/PVCs (Dapr control plane required), not a cold
+  autonomous Kubernetes start. `render` validates the rendered resource graph without
   a cluster: document shape, duplicates, MediaMTX toggle, and every reference's type, namespace,
   name and key — Secret/ConfigMap `secretKeyRef`/`configMapKeyRef`/`secretRef`/`configMapRef` and
   volume sources, PVC claims, volumeMounts and their `subPath` keys, Dapr token-secret annotations
   and app-id Services, Service selectors and target ports, cluster-local DNS Service/port
   references and NetworkPolicy namespace/pod selectors. `--validate` is accepted for clarity;
   `scripts/tests/installation-kubernetes-test.sh` checks the render and imports the rendered
-  realm into Keycloak in an isolated container network.
+  realm into Keycloak in an isolated container network;
+  `scripts/tests/installation-kubernetes-live-test.sh` runs the rendered manifests in minikube + Calico
+  with Dapr, provisions in-cluster PostgreSQL/RabbitMQ and verifies realm/web login.
 - **windows**: `instances/<slot>/windows/instance.json` facts for `TaVmsHost` and the installer
   scripts, `installations/<id>/infrastructure/windows/*` with PostgreSQL config and the RabbitMQ
   `rabbitmq-env-conf.bat` (separate Erlang node name, distribution/EPMD ports, base directory).

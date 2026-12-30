@@ -1,0 +1,81 @@
+# The mandatory stand of the installer library and the host supervisor: TaVmsHost.Tests runs
+# against a temporary PostgreSQL with PostGIS and pgvector, so the live export/restore tests in
+# SiteBackupTaskTests execute instead of being skipped. VMS_TEST_REQUIRE_DATABASES=1 makes a
+# missing DSN a test failure, and the TRX check below rejects any skipped test in the job.
+name: tests
+
+on:
+  pull_request:
+    paths:
+      - tools/TaVms.Install/**
+      - windows/TaVmsHost/**
+      - windows/TaVmsHost.Tests/**
+      - .github/workflows/tests.yml
+  push:
+    branches: [main]
+    paths:
+      - tools/TaVms.Install/**
+      - windows/TaVmsHost/**
+      - windows/TaVmsHost.Tests/**
+      - .github/workflows/tests.yml
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TAVMS_BACKUP_TEST_ADMIN_DSN: "Host=127.0.0.1;Port=5432;Database=postgres;Username=postgres;Password=postgres"
+      VMS_TEST_REQUIRE_DATABASES: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Start temporary PostgreSQL with PostGIS and pgvector
+        run: |
+          cat > "$RUNNER_TEMP/postgres.Dockerfile" <<'EOF'
+          FROM postgis/postgis:latest
+          RUN apt-get update \
+           && apt-get install -y --no-install-recommends \
+                "postgresql-$(pg_config --version | sed -E 's/^PostgreSQL ([0-9]+).*/\1/')-pgvector" \
+           && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker build -t tavms-test-postgres:ci -f "$RUNNER_TEMP/postgres.Dockerfile" "$RUNNER_TEMP"
+          docker run -d --name postgres -e POSTGRES_PASSWORD=postgres -p 5432:5432 tavms-test-postgres:ci
+          for i in $(seq 1 60); do
+            if docker exec postgres pg_isready -U postgres -d postgres; then exit 0; fi
+            sleep 2
+          done
+          docker logs postgres
+          exit 1
+
+      - name: Test TaVmsHost
+        run: |
+          dotnet test windows/TaVmsHost.Tests -c Release --nologo \
+            --logger "trx;LogFileName=tavmshost.trx" \
+            --results-directory "$RUNNER_TEMP/results"
+
+      - name: Verify no test was skipped
+        run: |
+          python3 - "$RUNNER_TEMP/results/tavmshost.trx" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          ns = {'t': root.tag.split('}')[0].strip('{')} if '}' in root.tag else {}
+          results = root.findall('.//t:UnitTestResult', ns) if ns else root.findall('.//UnitTestResult')
+          skipped = [r.attrib.get('testName', '') for r in results if r.attrib.get('outcome') == 'NotExecuted']
+          if not results:
+              raise SystemExit('no test results in TRX')
+          if skipped:
+              raise SystemExit('tests were skipped in the mandatory PostgreSQL stand:\n' + '\n'.join(skipped))
+          print(f'{len(results)} TaVmsHost tests executed, none skipped')
+          PY
