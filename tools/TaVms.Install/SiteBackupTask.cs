@@ -752,6 +752,7 @@ public static class SiteBackupTask
         connection.Open();
         using var close = new NpgsqlCommand("UPDATE deployment SET enrollment_open = false;", connection);
         close.ExecuteNonQuery();
+        ClearRestoredTransientState(connection);
         connection.Close();
       }
 
@@ -931,6 +932,42 @@ public static class SiteBackupTask
             AND d.objid = c.oid
             AND d.deptype = 'e');
       """);
+  }
+
+  /// <summary>
+  /// The bundle is exported during the source's maintenance pause, so the restored cfg database
+  /// can carry the source's active pause, a running backup attempt and host-specific schedule
+  /// target. None of that is true of the isolated target: clear the pause, mark the interrupted
+  /// attempt failed and leave the schedule disabled until an administrator verifies a target here.
+  /// </summary>
+  private static void ClearRestoredTransientState(NpgsqlConnection connection)
+  {
+    using var command = new NpgsqlCommand("""
+      DO $$
+      BEGIN
+        IF to_regclass('maintenance_state') IS NOT NULL THEN
+          UPDATE maintenance_state
+             SET active = false, token = NULL, reason = '', started_at = NULL, expires_at = NULL,
+                 phase = 'released', attempt_id = NULL, confirmed_at = NULL, confirmation_lost_at = NULL
+           WHERE id = 1;
+        END IF;
+        IF to_regclass('backup_runs') IS NOT NULL THEN
+          UPDATE backup_runs
+             SET state = 'failed', finished_at = coalesce(finished_at, now()),
+                 error = CASE WHEN error = '' THEN 'interrupted by restore into an isolated Site' ELSE error END
+           WHERE state = 'running';
+        END IF;
+        IF to_regclass('backup_settings') IS NOT NULL THEN
+          UPDATE backup_settings
+             SET enabled = false, target_path = '', target_verified_at = NULL,
+                 executor_state = 'unknown', executor_detail = '', executor_checked_at = NULL,
+                 target_state = 'not_configured', target_detail = '', target_checked_at = NULL,
+                 verified_path = ''
+           WHERE id = 1;
+        END IF;
+      END $$;
+      """, connection);
+    command.ExecuteNonQuery();
   }
 
   private static void CleanupOwnRestoreObjects(NpgsqlConnection connection)
