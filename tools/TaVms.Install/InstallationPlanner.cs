@@ -554,9 +554,11 @@ public static class InstallationPlanner
 
     var databases = new SortedDictionary<string, string>(StringComparer.Ordinal);
     var roles = new SortedDictionary<string, string>(StringComparer.Ordinal);
+    // A Node keeps its own local ta_cfg database (47d): the applied Site slice lives there, in
+    // its own database, role and contour, separate from the Site's ta_cfg on the same host.
     var dbKeys = role == "site"
       ? new[] { "cfg", "map", "analytics", "state", "keycloak" }
-      : new[] { "fs", "state", "analytics" };
+      : new[] { "fs", "state", "analytics", "cfg" };
     var dbBases = new Dictionary<string, string>(StringComparer.Ordinal)
     {
       ["cfg"] = "ta_cfg", ["map"] = "ta_map", ["analytics"] = "ta_analytics",

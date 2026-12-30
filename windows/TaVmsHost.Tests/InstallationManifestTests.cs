@@ -519,6 +519,26 @@ public sealed class InstallationManifestTests
       Directory.Delete(dir, true);
     }
   }
+
+  [Fact]
+  public void Standalone_gives_site_and_node_each_their_own_local_vmscfg()
+  {
+    var result = Plan(Parse(
+      """{ "formatVersion": 1, "profile": "standalone", "installationId": "pc-1" }"""));
+    var site = result.Plan.Instances.Single(i => i.Role == "site");
+    var node = result.Plan.Instances.Single(i => i.Role == "node");
+
+    Assert.Contains(site.Services, s => s.Key == "vmscfg" && s.AppId == "vmscfg");
+    Assert.Contains(node.Services, s => s.Key == "vmscfg" && s.AppId == "vmscfg");
+
+    Assert.Equal($"ta_cfg_{site.Slot}", site.Databases["cfg"]);
+    Assert.Equal($"ta_cfg_{node.Slot}", node.Databases["cfg"]);
+    Assert.NotEqual(site.DatabaseRoles["cfg"], node.DatabaseRoles["cfg"]);
+    Assert.NotEqual(site.Contour, node.Contour);
+    Assert.NotEqual(site.Paths["resolver"], node.Paths["resolver"]);
+    Assert.NotEqual(site.Ports["vmscfg.app"], node.Ports["vmscfg.app"]);
+    Assert.NotEqual(site.Ports["vmscfg.dapr-grpc"], node.Ports["vmscfg.dapr-grpc"]);
+  }
 }
 
 internal static class GoldenFixtures
