@@ -25,6 +25,18 @@ public sealed class SecretStore
   public void EnsureDirectory(string relativePath, bool secret = false)
   {
     var path = Resolve(relativePath);
+    // A directory that already exists may carry ACLs and modes written by an install script
+    // (execute-only traversal for service users, group read for the backup task); a chmod here
+    // would reset the POSIX ACL mask and lock those users out. Only a newly created directory
+    // gets the default private mode.
+    EnsureDirectoryPath(path, secret);
+  }
+
+  private static void EnsureDirectoryPath(string path, bool secret)
+  {
+    if (Directory.Exists(path)) return;
+    var parent = Path.GetDirectoryName(path);
+    if (!string.IsNullOrEmpty(parent)) EnsureDirectoryPath(parent, secret);
     Directory.CreateDirectory(path);
     SetDirectoryMode(path, secret);
   }
@@ -35,11 +47,8 @@ public sealed class SecretStore
     if (File.Exists(path))
     {
       var existing = File.ReadAllText(path).Trim();
-      if (existing.Length > 0)
-      {
-        SetFileMode(path, secret: true);
-        return existing;
-      }
+      // Keep the installed ownership and mode of a secret that is already there.
+      if (existing.Length > 0) return existing;
     }
     var value = kind switch
     {
@@ -65,17 +74,33 @@ public sealed class SecretStore
   public void WriteFile(string relativePath, string content, bool secret = true)
   {
     var path = Resolve(relativePath);
-    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-    var tmp = path + $".{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+    EnsureDirectoryPath(Path.GetDirectoryName(path)!, secret);
     var bytes = new UTF8Encoding(false).GetBytes(content.ReplaceLineEndings("\n"));
+    UnixFileMode? existingMode = null;
+    if (File.Exists(path))
+    {
+      try
+      {
+        if (File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes)) return;
+        if (!OperatingSystem.IsWindows()) existingMode = File.GetUnixFileMode(path);
+      }
+      catch (IOException) { }
+      catch (UnauthorizedAccessException) { }
+    }
+    var tmp = path + $".{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
     using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
     {
       stream.Write(bytes, 0, bytes.Length);
       stream.Flush(flushToDisk: true);
     }
     SetFileMode(tmp, secret);
+    if (existingMode is { } mode && !OperatingSystem.IsWindows())
+      File.SetUnixFileMode(tmp, mode);
     File.Move(tmp, path, overwrite: true);
-    SetFileMode(path, secret);
+    if (existingMode is { } keep && !OperatingSystem.IsWindows())
+      File.SetUnixFileMode(path, keep);
+    else
+      SetFileMode(path, secret);
   }
 
   private static void SetDirectoryMode(string path, bool secret)

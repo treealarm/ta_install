@@ -412,6 +412,39 @@ public sealed class InstallationApplyTests : IDisposable
     Assert.DoesNotContain(after.Installations, i => i.InstallationId == "pc-1");
   }
 
+  [Fact]
+  public void Repeat_apply_preserves_installed_directory_and_file_modes()
+  {
+    var manifest = Manifest("""{ "formatVersion": 1, "installationId": "pc-1", "profile": "standalone" }""");
+    InstallationApplier.Apply(manifest, Options());
+    if (OperatingSystem.IsWindows()) return;
+
+    var installationDir = Path.Combine(_root, "installations", "pc-1");
+    var manifestPath = Path.Combine(installationDir, "manifest.json");
+    var configDir = Path.Combine(_root, "instances", "ta1", "config");
+    var envFile = Path.Combine(configDir, "vmscfg.env");
+    var secretFile = Path.Combine(_root, "instances", "ta1", "secrets", "db-cfg.password");
+    var secretBefore = File.ReadAllText(secretFile);
+    var installedDirectoryMode = UnixFileMode.UserRead | UnixFileMode.UserWrite |
+      UnixFileMode.UserExecute | UnixFileMode.GroupExecute;
+    var installedFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
+    var secretMode = UnixFileMode.UserRead;
+    File.SetUnixFileMode(installationDir, installedDirectoryMode);
+    File.SetUnixFileMode(manifestPath, installedFileMode);
+    File.SetUnixFileMode(configDir, installedDirectoryMode);
+    File.SetUnixFileMode(envFile, installedFileMode);
+    File.SetUnixFileMode(secretFile, secretMode);
+
+    InstallationApplier.Apply(manifest, Options());
+
+    Assert.Equal(installedDirectoryMode, File.GetUnixFileMode(installationDir));
+    Assert.Equal(installedFileMode, File.GetUnixFileMode(manifestPath));
+    Assert.Equal(installedDirectoryMode, File.GetUnixFileMode(configDir));
+    Assert.Equal(installedFileMode, File.GetUnixFileMode(envFile));
+    Assert.Equal(secretMode, File.GetUnixFileMode(secretFile));
+    Assert.Equal(secretBefore, File.ReadAllText(secretFile));
+  }
+
   private static string FindRepoRoot()
   {
     for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
