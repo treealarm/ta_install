@@ -123,6 +123,61 @@ public sealed class KubernetesRenderTests
     Assert.Empty(KubernetesRenderer.Validate(files, plan));
   }
 
+  [Fact]
+  public void Empty_allowed_environment_values_stay_present_in_the_secret()
+  {
+    var manifest = ManifestReader.Parse("""{ "formatVersion": 1, "installationId": "pc-site", "profile": "site" }""");
+    var plan = InstallationPlanner.Plan(manifest, new HostRegistryDocument(), new PlannerOptions("ignored")).Plan;
+    var files = PlatformRenderers.For("kubernetes").Render(plan, Context()).ToList();
+    Assert.Empty(KubernetesRenderer.Validate(files, plan));
+    var site = plan.Instances.Single();
+    var manifests = files.Single(f => f.RelativePath == KubernetesRenderer.InstanceManifestPath(site.Slot)).Content;
+    var vmscfg = InstanceDoc(manifests, doc =>
+      doc.Contains(SecretKind, StringComparison.Ordinal) &&
+      doc.Contains("  name: tavms-vmscfg-env\n", StringComparison.Ordinal));
+    Assert.Contains("  MEDIA_SERVER_PAIRS: \"\"\n", vmscfg);
+  }
+
+  [Fact]
+  public void Rabbitmq_config_is_mounted_from_a_secret_with_the_admin_credentials()
+  {
+    var files = Render(StandaloneFixture, out _);
+    var infra = files.Single(f =>
+      f.RelativePath == KubernetesRenderer.InfraManifestPath("pc-1")).Content;
+    var config = InstanceDoc(infra, doc =>
+      doc.Contains(SecretKind, StringComparison.Ordinal) &&
+      doc.Contains("  name: tavms-infra-rabbitmq-config\n", StringComparison.Ordinal));
+    var encoded = config.Split('\n')
+      .Single(line => line.StartsWith("  rabbitmq.conf: ", StringComparison.Ordinal))
+      .Split(':', 2)[1].Trim();
+    var conf = Encoding.UTF8.GetString(Convert.FromBase64String(encoded));
+    Assert.Contains("default_user = tavms-admin-pc-1\n", conf);
+    Assert.Contains("default_pass = golden-rabbitmq-admin.password\n", conf);
+    Assert.Contains("default_permissions.configure = .*\n", conf);
+    var rabbit = InstanceDoc(infra, doc =>
+      doc.Contains(DeploymentKind, StringComparison.Ordinal) &&
+      doc.Contains("  name: rabbitmq\n", StringComparison.Ordinal));
+    Assert.Contains("secretName: tavms-infra-rabbitmq-config", rabbit);
+    Assert.Contains("mountPath: /etc/rabbitmq/conf.d/20-config.conf", rabbit);
+    Assert.Contains("subPath: rabbitmq.conf", rabbit);
+    Assert.DoesNotContain("RABBITMQ_DEFAULT_PASS", rabbit);
+  }
+
+  [Fact]
+  public void Dapr_control_plane_egress_covers_service_and_target_ports()
+  {
+    var files = Render(StandaloneFixture, out var plan);
+    var site = plan.Instances.Single(i => i.Role == "site");
+    var manifests = files.Single(f =>
+      f.RelativePath == KubernetesRenderer.InstanceManifestPath(site.Slot)).Content;
+    var policy = InstanceDoc(manifests, doc =>
+      doc.Contains(NetworkPolicyKind, StringComparison.Ordinal) &&
+      doc.Contains("  name: allow-dapr-control-plane\n", StringComparison.Ordinal));
+    var ports = policy.Split('\n').Select(line => line.Trim()).ToHashSet(StringComparer.Ordinal);
+    foreach (var port in new[] { 443, 80, 6500, 50001, 50005, 50006, 9090 })
+      Assert.Contains($"port: {port}", ports);
+  }
+
   [Theory]
   [InlineData(StandaloneFixture)]
   [InlineData(NamedNodesFixture)]
