@@ -124,7 +124,8 @@ public static class InstallationPlanner
       if (draft.IsStored)
       {
         var (instancePlan, storedManifest) = RehydrateInstance(
-          draft, installationId, isExisting, overlay, portPolicy, options.CheckHostPorts, options.Root);
+          draft, installationId, isExisting, overlay, portPolicy, options.CheckHostPorts, options.Root,
+          options.LegacyImport);
         planInstances.Add(instancePlan);
         normalizedInstances.Add(storedManifest);
       }
@@ -870,7 +871,7 @@ public static class InstallationPlanner
 
   private static (InstanceStatePlan Plan, ManifestInstance Manifest) RehydrateInstance(
     Draft draft, string installationId, bool existingInstallation, HostRegistryDocument overlay,
-    PortPolicy portPolicy, bool checkHostPorts, string? installationRoot)
+    PortPolicy portPolicy, bool checkHostPorts, string? installationRoot, bool legacyImport = false)
   {
     var source = draft.Source;
     var resources = source.Resources
@@ -905,10 +906,13 @@ public static class InstallationPlanner
     foreach (var (k, v) in ports)
     {
       var udp = IsUdpPortKey(k);
-      if (portPolicy.IsExcluded(v, udp))
+      // A legacy import is a secret-free dry run of the old layout, never a live start (47i
+      // converts it): old Linux trees kept e.g. vms gRPC on 50051 inside the ephemeral range,
+      // which the new host policy excludes. Preserve the saved port so the import stays faithful.
+      if (!(legacyImport && source.Legacy == true) && portPolicy.IsExcluded(v, udp))
         throw new ManifestException(
           $"{key} port {k}: saved port {v} is excluded by this host's {ProtocolName(udp)} port policy");
-      if (checkHostPorts)
+      if (checkHostPorts && !(legacyImport && source.Legacy == true))
       {
         var probeRoot = AbsoluteUnder(installationRoot, instanceRoot);
         var check = HostPortProbe.Check(v, udp, installationId, key, probeRoot);

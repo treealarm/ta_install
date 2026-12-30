@@ -89,7 +89,14 @@ public static partial class LegacyImporter
 
     var pairs = ParsePairs(env.GetValueOrDefault("MEDIA_SERVER_PAIRS")
       ?? "vms:vmsfs:vmsonvif:vmslogger::vmsanalytics");
-    var firstPair = pairs[0];
+    // Old Linux node environments list the base pair names ("vms:vmsfs:...") while their
+    // services.json expands the app ids with TAVMS_NODE_SUFFIX ("vms-hall", "vmsfs-hall", ...).
+    // Resolve the pair to the app ids that node actually ran; a suffix already present is kept.
+    string WithNodeSuffix(string id) =>
+      id.Length == 0 || suffix.Length == 0 || id.EndsWith(suffix, StringComparison.Ordinal)
+        ? id
+        : id + suffix;
+    var firstPair = pairs[0].Select(WithNodeSuffix).ToArray();
     var serverId = firstPair[0];
     var fsId = firstPair[1];
     var onvifId = firstPair[2];
@@ -110,19 +117,22 @@ public static partial class LegacyImporter
     var catalogNode = ServiceCatalog.ServicesFor("node", nodeLocalName, includeLegacy: true)
       .ToDictionary(s => s.Key, s => s.AppId, StringComparer.Ordinal);
     var nodeAppIdSet = new HashSet<string>(StringComparer.Ordinal);
-    foreach (var id in new[]
-             {
-               serverId, fsId, onvifId, loggerId, analyticsId,
-               onvifId == "vmsonvif" ? "vmsonvif-actors" : "vmsonvif-actors" + (onvifId.StartsWith("vmsonvif", StringComparison.Ordinal) ? onvifId["vmsonvif".Length..] : ""),
-             })
+    var actorsId = onvifId.StartsWith("vmsonvif", StringComparison.Ordinal)
+      ? "vmsonvif-actors" + onvifId["vmsonvif".Length..]
+      : "vmsonvif-actors" + suffix;
+    var candidateNodeIds = new[]
+    {
+      serverId, fsId, onvifId, loggerId, analyticsId, roiId ?? "", actorsId,
+      "analytics-worker" + suffix,
+    };
+    foreach (var id in candidateNodeIds)
     {
       if (!string.IsNullOrEmpty(id) && apps.Any(a => a.AppId == id)) nodeAppIdSet.Add(id);
     }
-    if (roiId is not null && apps.Any(a => a.AppId == roiId)) nodeAppIdSet.Add(roiId);
-    foreach (var workerId in new[] { "analytics-worker" + suffix })
-      if (apps.Any(a => a.AppId == workerId)) nodeAppIdSet.Add(workerId);
     if (role == "node")
     {
+      // The old joined node ran its own web under the node suffix; a core's node part runs the
+      // unsuffixed web-vms as part of its Site contour.
       var legacyNodeWebId = "web-vms" + suffix;
       if (apps.Any(a => a.AppId == legacyNodeWebId)) nodeAppIdSet.Add(legacyNodeWebId);
     }
