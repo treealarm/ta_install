@@ -199,6 +199,7 @@ public sealed class SlotModeTests : IDisposable
     Assert.Contains(nodePlan.Ports["placement.grpc"].ToString(), placementSpec.Args);
     Assert.Contains(nodePlan.Ports["placement.healthz"].ToString(), placementSpec.Args);
     Assert.Contains(nodePlan.Ports["placement.metrics"].ToString(), placementSpec.Args);
+    Assert.Contains($"dapr-placement-0=127.0.0.1:{nodePlan.Ports["placement.raft"]}", placementSpec.Args);
   }
 
   [Fact]
@@ -223,6 +224,7 @@ public sealed class SlotModeTests : IDisposable
     Assert.Equal([sitePlan.Names["windowsService"]], daprRule.PermitServiceNames);
     Assert.Contains(siteRules, r => r.Port == sitePlan.Ports["keycloak.http"]);
     Assert.Contains(nodeRules, r => r.Port == nodePlan.Ports["placement.metrics"]);
+    Assert.Contains(nodeRules, r => r.Port == nodePlan.Ports["placement.raft"]);
 
     var nodeRule = nodeRules.Single(r => r.Port == nodePlan.Ports["vms.app"]);
     Assert.Equal([nodePlan.Names["windowsService"]], nodeRule.PermitServiceNames);

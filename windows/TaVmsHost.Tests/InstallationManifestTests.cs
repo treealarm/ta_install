@@ -377,6 +377,83 @@ public sealed class InstallationManifestTests
   }
 
   [Fact]
+  public void Legacy_node_import_preserves_its_own_ta_fs_block_and_local_postgres_port()
+  {
+    using var install = new Installation();
+    Directory.CreateDirectory(Path.Combine(install.Data, "distributed"));
+    File.WriteAllLines(Path.Combine(install.Data, "distributed", "node.env"),
+    [
+      "POSTGRES_FS_HOST=127.0.0.1",
+      "POSTGRES_FS_PORT=5444",
+      "POSTGRES_FS_USER=nodefs",
+      "POSTGRES_FS_PASSWORD=fs-secret",
+      "POSTGRES_FS_DB=ta_fs",
+    ]);
+    var manifest = LegacyImporter.Import(install.Home, install.Data, "pc-1", hostRole: "node");
+    var result = InstallationPlanner.Plan(manifest, new HostRegistryDocument(),
+      new PlannerOptions(HostName, LegacyImport: true));
+    var node = result.Plan.Instances.Single(i => i.Role == "node");
+    Assert.Equal("ta_fs", node.Databases["fs"]);
+    Assert.Equal("nodefs", node.DatabaseRoles["fs"]);
+    Assert.Equal("node.env:POSTGRES_FS_PASSWORD", node.SecretRefs["POSTGRES_FS_PASSWORD"]);
+    Assert.Equal("127.0.0.1", node.Env["POSTGRES_FS_HOST"]);
+    Assert.Equal("5444", node.Env["POSTGRES_FS_PORT"]);
+    Assert.Equal(5444, result.Plan.Resources.Ports["postgres"]);
+    Assert.EndsWith("/postgres", result.Plan.Resources.Paths["postgres"]);
+    Assert.DoesNotContain("fs-secret", PlanJson.Write(result.Plan));
+
+    // Until 47i the legacy layout is only imported for a dry run and never started as a new install.
+    var error = Assert.Throws<ManifestException>(() => InstallationApplier.Apply(manifest,
+      new ApplyOptions(Path.Combine(install.Data, "registry"), Path.Combine(install.Data, "root-converted"),
+        HostName, LegacyImport: true, CheckHostPorts: false)));
+    Assert.Contains("legacy layout", error.Message);
+  }
+
+  [Fact]
+  public void Legacy_named_node_resolves_suffixed_apps_and_keeps_saved_base_ports_on_import()
+  {
+    using var install = new Installation();
+    // A real Linux joined node: config/ta_vms.env (base .env), no windows.env; its own
+    // distributed/node.env and a base MEDIA_SERVER_PAIRS without the node suffix.
+    File.Delete(Path.Combine(install.Home, "config", "windows.env"));
+    install.AppendSite("TAVMS_NODE_NAME=hall", "TAVMS_ROLE=node");
+    Directory.CreateDirectory(Path.Combine(install.Data, "distributed"));
+    File.WriteAllLines(Path.Combine(install.Data, "distributed", "node.env"),
+    [
+      "POSTGRES_FS_HOST=127.0.0.1",
+      "POSTGRES_FS_PORT=5444",
+      "POSTGRES_FS_USER=postgres",
+      "POSTGRES_FS_PASSWORD=fs-secret",
+      "POSTGRES_FS_DB=ta_fs",
+    ]);
+    File.WriteAllLines(Path.Combine(install.Data, "distributed", "distributed.env"),
+    [
+      "TAVMS_ROLE=node",
+      "TAVMS_NODE_NAME=hall",
+      "MEDIA_SERVER_PAIRS=vms:vmsfs:vmsonvif:vmslogger:roitrc:vmsanalytics",
+    ]);
+    var manifest = LegacyImporter.Import(install.Home, install.Data, "pc-1", hostRole: "node");
+    var result = InstallationPlanner.Plan(manifest, new HostRegistryDocument(),
+      new PlannerOptions(HostName, LegacyImport: true));
+    var node = result.Plan.Instances.Single(i => i.Role == "node");
+    Assert.Equal("vms-hall", node.ServerId);
+    Assert.Equal("vms-hall", node.AppIds["vms"]);
+    Assert.Equal("vmsfs-hall", node.AppIds["vmsfs"]);
+    Assert.Equal("vmsonvif-hall", node.AppIds["vmsonvif"]);
+    Assert.Equal("vmsonvif-actors-hall", node.AppIds["vmsonvif-actors"]);
+    Assert.Equal("vmslogger-hall", node.AppIds["vmslogger"]);
+    Assert.Equal("vmsanalytics-hall", node.AppIds["vmsanalytics"]);
+    Assert.Equal("web-vms-hall", node.AppIds["web-vms"]);
+    // Base .env keeps the old Linux vms gRPC port 50051, inside the host's ephemeral exclusion
+    // range; the dry-run legacy import preserves it instead of refusing the faithful import.
+    Assert.Equal(50051, node.Ports["vms.app"]);
+    Assert.Equal("vms-hall:vmsfs-hall:vmsonvif-hall:vmslogger-hall:roitrc-hall:vmsanalytics-hall",
+      node.MediaServerPair);
+    Assert.Equal("ta_fs", node.Databases["fs"]);
+    Assert.Equal("vms-hall", node.Env["TAVMS_SERVER_ID"]);
+  }
+
+  [Fact]
   public void A_legacy_core_is_imported_as_site_and_node_only_explicitly()
   {
     using var install = new Installation();

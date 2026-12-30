@@ -336,6 +336,32 @@ public sealed class SiteBackupTaskTests : IDisposable
       INSERT INTO schema_migrations VALUES ('0000_init.sql'), ('0014_site_backup_and_maintenance.sql');
       CREATE TABLE deployment (id int PRIMARY KEY, enrollment_open boolean NOT NULL DEFAULT true, site_id uuid NOT NULL, pairs_imported boolean NOT NULL DEFAULT false);
       INSERT INTO deployment VALUES (1, true, '{SiteId}', false);
+      CREATE TABLE backup_settings (
+        id int PRIMARY KEY CHECK (id = 1), enabled boolean NOT NULL DEFAULT false,
+        period_days integer NOT NULL DEFAULT 7, target_path text NOT NULL DEFAULT '',
+        target_verified_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now(),
+        executor_state text NOT NULL DEFAULT 'unknown', executor_detail text NOT NULL DEFAULT '',
+        executor_checked_at timestamptz, target_state text NOT NULL DEFAULT 'not_configured',
+        target_detail text NOT NULL DEFAULT '', target_checked_at timestamptz,
+        verified_path text NOT NULL DEFAULT '');
+      INSERT INTO backup_settings (id, enabled, period_days, target_path, target_verified_at,
+        executor_state, target_state, verified_path)
+      VALUES (1, true, 1, '/source/backups', now(), 'ready', 'verified', '/source/backups');
+      CREATE TABLE backup_runs (
+        period_key text PRIMARY KEY, state text NOT NULL, started_at timestamptz NOT NULL DEFAULT now(),
+        finished_at timestamptz, bundle_path text NOT NULL DEFAULT '', error text NOT NULL DEFAULT '',
+        attempt_id uuid NOT NULL, barrier_confirmed boolean NOT NULL DEFAULT false);
+      INSERT INTO backup_runs (period_key, state, attempt_id, barrier_confirmed)
+      VALUES ('p7-42', 'running', '33333333-3333-3333-3333-333333333333', true);
+      CREATE TABLE maintenance_state (
+        id int PRIMARY KEY CHECK (id = 1), active boolean NOT NULL DEFAULT false, token uuid,
+        reason text NOT NULL DEFAULT '', started_at timestamptz, expires_at timestamptz,
+        version bigint NOT NULL DEFAULT 0, attempt_id uuid, phase text NOT NULL DEFAULT 'released',
+        confirmed_at timestamptz, confirmation_lost_at timestamptz);
+      INSERT INTO maintenance_state (id, active, token, reason, started_at, expires_at, version,
+        attempt_id, phase, confirmed_at)
+      VALUES (1, true, '44444444-4444-4444-4444-444444444444', 'site backup p7-42', now(),
+        now() + interval '5 minutes', 4, '33333333-3333-3333-3333-333333333333', 'active', now());
       CREATE TABLE media_server_node (server_id text PRIMARY KEY, active boolean NOT NULL DEFAULT true);
       INSERT INTO media_server_node VALUES ('imported-node', false);
       CREATE TABLE device (id uuid PRIMARY KEY);
@@ -667,6 +693,15 @@ public sealed class SiteBackupTaskTests : IDisposable
     Assert.Equal(SiteId, QueryString(dstCfg, "SELECT site_id::text FROM deployment WHERE id = 1;"));
     Assert.Equal("false", QueryString(dstCfg, "SELECT enrollment_open::text FROM deployment WHERE id = 1;"));
     Assert.Equal(0L, QueryLong(dstCfg, "SELECT count(*) FROM media_server_node WHERE active;"));
+    // The source's in-flight maintenance pause, running attempt and host-specific schedule target
+    // are not true of the isolated target: the restored Site starts unpaused and with no schedule.
+    Assert.Equal("false", QueryString(dstCfg, "SELECT active::text FROM maintenance_state WHERE id = 1;"));
+    Assert.Equal("released", QueryString(dstCfg, "SELECT phase FROM maintenance_state WHERE id = 1;"));
+    Assert.Equal("failed", QueryString(dstCfg, "SELECT state FROM backup_runs WHERE period_key = 'p7-42';"));
+    Assert.Equal("false", QueryString(dstCfg, "SELECT enabled::text FROM backup_settings WHERE id = 1;"));
+    Assert.Equal("", QueryString(dstCfg, "SELECT target_path FROM backup_settings WHERE id = 1;"));
+    Assert.Equal("not_configured", QueryString(dstCfg, "SELECT target_state FROM backup_settings WHERE id = 1;"));
+    Assert.Equal("", QueryString(dstCfg, "SELECT verified_path FROM backup_settings WHERE id = 1;"));
     var dstMap = ConnectionString(dstRoot, dstSite, "map", port);
     Assert.Equal(2L, QueryLong(dstMap, "SELECT count(*) FROM objects;"));
     Assert.Equal(2L, QueryLong(dstMap, "SELECT count(*) FROM rights;"));
@@ -773,6 +808,32 @@ public sealed class SiteBackupTaskTests : IDisposable
       INSERT INTO schema_migrations VALUES ('0000_init.sql'), ('0014_site_backup_and_maintenance.sql');
       CREATE TABLE deployment (id int PRIMARY KEY, enrollment_open boolean NOT NULL DEFAULT true, site_id uuid NOT NULL, pairs_imported boolean NOT NULL DEFAULT false);
       INSERT INTO deployment VALUES (1, true, '{SiteId}', false);
+      CREATE TABLE backup_settings (
+        id int PRIMARY KEY CHECK (id = 1), enabled boolean NOT NULL DEFAULT false,
+        period_days integer NOT NULL DEFAULT 7, target_path text NOT NULL DEFAULT '',
+        target_verified_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now(),
+        executor_state text NOT NULL DEFAULT 'unknown', executor_detail text NOT NULL DEFAULT '',
+        executor_checked_at timestamptz, target_state text NOT NULL DEFAULT 'not_configured',
+        target_detail text NOT NULL DEFAULT '', target_checked_at timestamptz,
+        verified_path text NOT NULL DEFAULT '');
+      INSERT INTO backup_settings (id, enabled, period_days, target_path, target_verified_at,
+        executor_state, target_state, verified_path)
+      VALUES (1, true, 1, '/source/backups', now(), 'ready', 'verified', '/source/backups');
+      CREATE TABLE backup_runs (
+        period_key text PRIMARY KEY, state text NOT NULL, started_at timestamptz NOT NULL DEFAULT now(),
+        finished_at timestamptz, bundle_path text NOT NULL DEFAULT '', error text NOT NULL DEFAULT '',
+        attempt_id uuid NOT NULL, barrier_confirmed boolean NOT NULL DEFAULT false);
+      INSERT INTO backup_runs (period_key, state, attempt_id, barrier_confirmed)
+      VALUES ('p7-42', 'running', '33333333-3333-3333-3333-333333333333', true);
+      CREATE TABLE maintenance_state (
+        id int PRIMARY KEY CHECK (id = 1), active boolean NOT NULL DEFAULT false, token uuid,
+        reason text NOT NULL DEFAULT '', started_at timestamptz, expires_at timestamptz,
+        version bigint NOT NULL DEFAULT 0, attempt_id uuid, phase text NOT NULL DEFAULT 'released',
+        confirmed_at timestamptz, confirmation_lost_at timestamptz);
+      INSERT INTO maintenance_state (id, active, token, reason, started_at, expires_at, version,
+        attempt_id, phase, confirmed_at)
+      VALUES (1, true, '44444444-4444-4444-4444-444444444444', 'site backup p7-42', now(),
+        now() + interval '5 minutes', 4, '33333333-3333-3333-3333-333333333333', 'active', now());
       CREATE TABLE media_server_node (server_id text PRIMARY KEY, active boolean NOT NULL DEFAULT true);
       CREATE TABLE device (id uuid PRIMARY KEY);
       CREATE TABLE camera_setup (camera_id uuid PRIMARY KEY);

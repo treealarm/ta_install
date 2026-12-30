@@ -68,6 +68,60 @@ public sealed class PlatformRenderTests
   }
 
   [Fact]
+  public void MediaMtx_rtp_port_is_even_and_rtcp_is_the_next_port()
+  {
+    var plan = Plan("named-nodes");
+    foreach (var node in plan.Instances.Where(i => i.MediaMtx))
+    {
+      var rtp = node.Ports["mediamtx.rtp-udp"];
+      var rtcp = node.Ports["mediamtx.rtcp-udp"];
+      Assert.Equal(0, rtp % 2);
+      Assert.Equal(rtp + 1, rtcp);
+    }
+  }
+
+  [Fact]
+  public void Infrastructure_limits_are_explicit_in_every_platform_render()
+  {
+    var plan = Plan("standalone");
+    var brokerConfig = Context("compose").Absolute(ComposeRenderer.InfraRabbitMqConfigPath(plan.InstallationId));
+    var compose = RenderGolden("compose", plan);
+    Assert.Contains($"max_connections={InfrastructureLimits.PostgresMaxConnections}", compose[ComposeRenderer.InfraComposePath(plan.InstallationId)]);
+    Assert.Contains($"{brokerConfig}:/etc/rabbitmq/conf.d/20-limits.conf:ro", compose[ComposeRenderer.InfraComposePath(plan.InstallationId)]);
+    var composeBroker = compose[ComposeRenderer.InfraRabbitMqConfigPath(plan.InstallationId)];
+    Assert.Contains($"vm_memory_high_watermark.relative = {InfrastructureLimits.RabbitMqVmMemoryHighWatermarkRelative}", composeBroker);
+    Assert.Contains($"disk_free_limit.absolute = {InfrastructureLimits.RabbitMqDiskFreeLimitAbsolute}", composeBroker);
+    Assert.Contains($"distribution.listener.port_range.min = {plan.Resources.Ports["erlang-distribution"]}", composeBroker);
+
+    var systemd = RenderGolden("systemd", plan);
+    Assert.Contains($"-c max_connections={InfrastructureLimits.PostgresMaxConnections}",
+      systemd[SystemdRenderer.InfraPostgresUnitPath(plan.InstallationId)]);
+    var systemdBroker = systemd[$"installations/{plan.InstallationId}/infrastructure/config/rabbitmq.conf"];
+    Assert.Contains($"vm_memory_high_watermark.relative = {InfrastructureLimits.RabbitMqVmMemoryHighWatermarkRelative}", systemdBroker);
+    Assert.Contains($"disk_free_limit.absolute = {InfrastructureLimits.RabbitMqDiskFreeLimitAbsolute}", systemdBroker);
+    Assert.Contains($"distribution.listener.port_range.min = {plan.Resources.Ports["erlang-distribution"]}", systemdBroker);
+    Assert.Contains($"distribution.listener.port_range.max = {plan.Resources.Ports["erlang-distribution"]}", systemdBroker);
+    Assert.Contains("distribution.listener.interface = 127.0.0.1", systemdBroker);
+
+    var kube = PlatformRenderers.For("kubernetes").Render(plan, Context("kubernetes"))
+      .Single(f => f.RelativePath == KubernetesRenderer.InfraManifestPath(plan.InstallationId)).Content;
+    Assert.Contains($"- \"max_connections={InfrastructureLimits.PostgresMaxConnections}\"", kube);
+    var kubeBroker = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(
+      kube.Split('\n').Single(l => l.StartsWith("  rabbitmq.conf: ", StringComparison.Ordinal))
+        .Split(':', 2)[1].Trim()));
+    Assert.Contains($"vm_memory_high_watermark.relative = {InfrastructureLimits.RabbitMqVmMemoryHighWatermarkRelative}", kubeBroker);
+    Assert.Contains($"disk_free_limit.absolute = {InfrastructureLimits.RabbitMqDiskFreeLimitAbsolute}", kubeBroker);
+
+    var windows = RenderGolden("windows", plan);
+    var pgConf = windows[$"installations/{plan.InstallationId}/infrastructure/windows/tavms.conf"];
+    Assert.Contains($"max_connections = {InfrastructureLimits.PostgresMaxConnections}", pgConf);
+    var windowsSlots = File.ReadAllText(Path.Combine(RepoRoot, "windows", "scripts", "TaVmsSlots.ps1"));
+    Assert.Contains("vm_memory_high_watermark.relative = 0.4", windowsSlots);
+    Assert.Contains("distribution.listener.port_range.min = ' + $infra.ports.'erlang-distribution'", windowsSlots);
+    Assert.Contains("disk_free_limit.absolute = 1GB", windowsSlots);
+  }
+
+  [Fact]
   public void Keycloak_realm_is_per_slot_and_assets_are_rendered_but_secrets_never_appear_in_cleartext()
   {
     var plan = Plan("standalone");
@@ -268,6 +322,15 @@ public sealed class PlatformRenderTests
     Assert.Contains($"tavms-{site.Slot}-backup.path", install);
     Assert.DoesNotContain("chmod o+r", install);
 
+    // Re-running only the infrastructure installer resets config to 0700; it must restore the
+    // backup task's read/list grant the same way the slot installer does.
+    var infraInstall = files[$"installations/{plan.InstallationId}/infrastructure/systemd/install.sh"].Content;
+    var configPath = $"{LinuxRoot}/installations/{plan.InstallationId}/infrastructure/config";
+    Assert.Contains($"setfacl -R -m 'u:{backupUser}:rX' '{configPath}'", infraInstall);
+    Assert.True(infraInstall.IndexOf($"chmod 0700", StringComparison.Ordinal) <
+      infraInstall.IndexOf($"u:{backupUser}:rX", StringComparison.Ordinal),
+      "the infrastructure installer must restore the backup ACL after chmod 0700 on config");
+
     // A node has no backup task unit, spool or backup user.
     Assert.DoesNotContain(files.Keys, k => k.StartsWith($"instances/{node.Slot}/systemd/", StringComparison.Ordinal) &&
       k.Contains("backup", StringComparison.Ordinal));
@@ -464,6 +527,13 @@ public sealed class PlatformRenderTests
         Assert.DoesNotContain("cert.pem", forwarder);
         Assert.DoesNotContain("TLS", forwarder);
       }
+      var siteCompose = files[ComposeRenderer.InstanceComposePath(site.Slot)].Content;
+      var nodeCompose = files[ComposeRenderer.InstanceComposePath(node.Slot)].Content;
+      var forwardAppId = site.Services.Single(s => s.Key == "vmssingleton").AppId;
+      var remoteFsAppId = node.Services.Single(s => s.Key == "vmsfs").AppId;
+      Assert.Contains($"      VMS_LINK_FORWARD_APP_ID: \"{forwardAppId}\"", siteCompose);
+      Assert.Contains($"      VMS_LINK_REMOTE_APP_IDS: \"{remoteFsAppId}\"", siteCompose);
+      Assert.DoesNotContain("VMS_LINK_FORWARD_APP_ID", nodeCompose);
 
       var plain = PlatformRenderers.For("compose").Render(plan, Context("compose")).ToDictionary(f => f.RelativePath);
       foreach (var instance in plan.Instances)

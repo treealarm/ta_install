@@ -115,6 +115,21 @@ for db in ta_cfg_ta1 ta_map_ta1 ta_analytics_ta1 ta_keycloak_ta1 ta_fs_ta2 ta_st
   [[ $dbs == *"$db"* ]] || fail "database $db was not provisioned onto the rendered PostgreSQL"
 done
 ok "both installations provisioned against their own infrastructure"
+max_conn=$(PGPASSWORD="$PG1PASS" psql -h 127.0.0.1 -p "$PG1" -U postgres -tAc "SHOW max_connections")
+check "rendered PostgreSQL runs with the explicit max_connections ceiling" test "$max_conn" = 200
+role_limit=$(PGPASSWORD="$PG1PASS" psql -h 127.0.0.1 -p "$PG1" -U postgres -tAc \
+  "SELECT rolconnlimit FROM pg_roles WHERE rolname='tavms_ta1_cfg'")
+check "provisioned database role carries its connection limit" test "$role_limit" = 40
+rmq_limits=$(curl -fsS -u "tavms-admin-pc-1:$(cat "$WORK/root/installations/pc-1/infrastructure/secrets/rabbitmq-admin.password")" \
+  "http://127.0.0.1:$(jq -r '.resources.ports["rabbitmq-management"]' "$M1")/api/user-limits")
+check "provisioned broker user carries explicit connection and channel limits" bash -c \
+  "python3 -c 'import json,sys; d={x[\"user\"]:x[\"value\"] for x in json.loads(sys.argv[1])}; v=d[\"tavms_ta1\"]; sys.exit(0 if v=={\"max-connections\":40,\"max-channels\":100} else 1)' \"\$1\"" _ "$rmq_limits"
+docker exec "$(docker compose -f "$WORK/root/installations/pc-1/infrastructure/compose.yml" ps -q rabbitmq)" \
+  cat /etc/rabbitmq/conf.d/20-limits.conf > "$WORK/rmq-limits.conf" 2>/dev/null || true
+check "rendered broker container reads the limits config" grep -q '^vm_memory_high_watermark.relative = 0.4$' "$WORK/rmq-limits.conf"
+ERL_DIST=$(jq -r '.resources.ports["erlang-distribution"]' "$M1")
+check "rendered broker container pins the planned distribution listener" \
+  bash -c "grep -q '^distribution.listener.port_range.min = $ERL_DIST$' '$WORK/rmq-limits.conf' && grep -q '^distribution.listener.port_range.max = $ERL_DIST$' '$WORK/rmq-limits.conf' && grep -q '^distribution.listener.interface = 127.0.0.1$' '$WORK/rmq-limits.conf'"
 env_keys > "$WORK/env-keys-after-provision.txt"
 env_hashes > "$WORK/env-hashes-after-provision.txt"
 check "apply --provision without --base-env keeps every service env key" \

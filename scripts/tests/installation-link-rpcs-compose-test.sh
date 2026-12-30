@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+# 47c connection of parts: both link RPCs (GetFsActivity and ReadArchiveTs) through the rendered
+# Compose site/node contours with the standard generated Dapr tokens and the test membership
+# fixture. Starts only the singleton and fixture-FS services in each rendered slot netns, behind
+# their rendered sidecars, and fails if any hop rejects the rendered app/API token.
+set -euo pipefail
+
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+TA_VMS="${TA_VMS_DIR:-$(cd "$REPO/.." && pwd)/ta_vms}"
+WORK="$REPO/.tmp-linkrpcs-$$"
+rm -rf "$WORK"
+mkdir -p "$WORK"
+PROJECTS=()
+CONTAINERS=()
+cleanup() {
+  for name in "${CONTAINERS[@]:-}"; do docker rm -f "$name" >/dev/null 2>&1 || true; done
+  for entry in "${PROJECTS[@]:-}"; do
+    docker compose -p "${entry%%:*}" -f "${entry#*:}" down --remove-orphans >/dev/null 2>&1 || true
+  done
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+ok() { echo "ok   $*"; }
+
+cd "$REPO"
+dotnet build "$REPO/tools/TaVms.Install/TaVms.Install.csproj" -c Release --nologo >/dev/null
+CLI=(dotnet "$REPO/tools/TaVms.Install/bin/Release/net10.0/ta-install.dll")
+export TAVMS_REGISTRY_DIR="$WORK/registry"
+dotnet publish "$REPO/scripts/tests/link-fixture-app" -c Release -o "$WORK/bin" --nologo -v q \
+  -p:TaVmsProto="$TA_VMS/proto/vms_fs.proto" >/dev/null
+
+cat > "$WORK/link.json" <<'EOF'
+{ "formatVersion": 1, "installationId": "pc-linkrpc", "instances": [
+  { "role": "site", "localName": "main" },
+  { "role": "node", "localName": "main", "mediaMtx": false }
+] }
+EOF
+"${CLI[@]}" apply "$WORK/link.json" --registry "$TAVMS_REGISTRY_DIR" --root "$WORK/root" \
+  --host host --no-check-host-ports >/dev/null
+M="$WORK/root/installations/pc-linkrpc/manifest.json"
+SITE=$(jq -r '.instances[]|select(.role=="site")|.slot' "$M")
+NODE=$(jq -r '.instances[]|select(.role=="node")|.slot' "$M")
+SITE_LINK=$(jq -r --arg s "$SITE" '.instances[]|select(.slot==$s)|.resources.ports["vmssingleton.link"]' "$M")
+SITE_FORWARD=$(jq -r --arg s "$SITE" '.instances[]|select(.slot==$s)|.resources.ports["vmssingleton.link-forward"]' "$M")
+NODE_LINK=$(jq -r --arg s "$NODE" '.instances[]|select(.slot==$s)|.resources.ports["vmssingleton.link"]' "$M")
+NODE_FORWARD=$(jq -r --arg s "$NODE" '.instances[]|select(.slot==$s)|.resources.ports["vmssingleton.link-forward"]' "$M")
+NODE_FS_APP=$(jq -r --arg s "$NODE" '.instances[]|select(.slot==$s)|.resources.appIds["vmsfs"]' "$M")
+NODE_FS_PORT=$(jq -r --arg s "$NODE" '.instances[]|select(.slot==$s)|.resources.ports["vmsfs.app"]' "$M")
+SITE_GATEWAY_APP=$(jq -r --arg s "$SITE" '.instances[]|select(.slot==$s)|.resources.appIds["vmssingleton"]' "$M")
+ALLOWED_CAMERA="camera-1"
+DENIED_CAMERA="camera-2"
+ALLOWED_CLIP="11111111-1111-1111-1111-111111111111"
+DENIED_CLIP="22222222-2222-2222-2222-222222222222"
+
+FX="$WORK/fixture"; mkdir -p "$FX"
+cat > "$FX/openssl.cnf" <<'EOF'
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = placeholder
+[ca_ext]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+[leaf_ext]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = clientAuth,serverAuth
+subjectAltName = IP:127.0.0.1,DNS:localhost,DNS:host.docker.internal
+EOF
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=ta-vms-link-test-ca" \
+  -keyout "$FX/ca.key" -out "$FX/ca.crt" -config "$FX/openssl.cnf" -extensions ca_ext >/dev/null 2>&1
+issue() {
+  local identity=$1 name=$2
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=$identity" \
+    -keyout "$FX/$name.key" -out "$FX/$name.csr" -config "$FX/openssl.cnf" >/dev/null 2>&1
+  openssl x509 -req -in "$FX/$name.csr" -CA "$FX/ca.crt" -CAkey "$FX/ca.key" -CAcreateserial \
+    -days 2 -out "$FX/$name.crt" -extfile "$FX/openssl.cnf" -extensions leaf_ext >/dev/null 2>&1
+  rm -f "$FX/$name.csr"
+}
+issue "site:main" site
+issue "node:main" node
+fingerprint() {
+  openssl x509 -in "$1" -outform DER | sha256sum | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]'
+}
+cat > "$FX/membership.json" <<EOF
+{
+  "authorityId": "site-1",
+  "site": {
+    "identity": "site:main",
+    "certSha256": "$(fingerprint "$FX/site.crt")",
+    "linkAddress": "https://host.docker.internal:$SITE_FORWARD"
+  },
+  "members": [
+    {
+      "serverId": "vms",
+      "membershipId": "membership-main-1",
+      "linkId": "link-main-1",
+      "identity": "node:main",
+      "certSha256": "$(fingerprint "$FX/node.crt")",
+      "reverseAddress": "https://host.docker.internal:$NODE_FORWARD",
+      "active": true,
+      "services": { "fs": "$NODE_FS_APP" },
+      "scope": { "cameraIds": ["$ALLOWED_CAMERA"], "clipUids": ["$ALLOWED_CLIP", "$DENIED_CLIP"], "maxLimit": 200 }
+    }
+  ]
+}
+EOF
+cat > "$FX/link-fixture.json" <<'EOF'
+{
+  "ca": "ca.crt",
+  "membership": "membership.json",
+  "instances": {
+    "site/main": { "identity": "site:main", "cert": "site.crt", "key": "site.key" },
+    "node/main": { "identity": "node:main", "cert": "node.crt", "key": "node.key" }
+  }
+}
+EOF
+
+"${CLI[@]}" render "$WORK/link.json" --registry "$TAVMS_REGISTRY_DIR" --root "$WORK/root" \
+  --host host --platform compose --apply --base-env .env --assets init_files \
+  --link-fixture "$FX" >/dev/null
+
+# Provision tool requires the manifest path; use the same declaration file as compose-test.
+PG=$(jq -r '.resources.ports.postgres' "$M")
+MGMT=$(jq -r '.resources.ports["rabbitmq-management"]' "$M")
+PGPASS=$(cat "$WORK/root/installations/pc-linkrpc/infrastructure/secrets/postgres-admin.password")
+RMQPASS=$(cat "$WORK/root/installations/pc-linkrpc/infrastructure/secrets/rabbitmq-admin.password")
+INFRA_COMPOSE="$WORK/root/installations/pc-linkrpc/infrastructure/compose.yml"
+PROJECTS+=("tavms-infra-pc-linkrpc:$INFRA_COMPOSE")
+docker compose -f "$INFRA_COMPOSE" up -d >/dev/null
+PG_CID=$(docker compose -f "$INFRA_COMPOSE" ps -q postgres)
+RMQ_CID=$(docker compose -f "$INFRA_COMPOSE" ps -q rabbitmq)
+READY=0
+for _ in $(seq 1 60); do
+  if docker exec "$PG_CID" pg_isready -U postgres -q 2>/dev/null \
+     && curl -fsS -u "tavms-admin-pc-linkrpc:$RMQPASS" "http://127.0.0.1:$MGMT/api/overview" >/dev/null 2>&1; then
+    READY=1; break
+  fi
+  sleep 2
+done
+[[ $READY == 1 ]] || fail "infrastructure did not become ready"
+# PostgreSQL published port is on the host loopback once the container listens.
+for _ in $(seq 1 30); do
+  python3 -c "import socket,sys; s=socket.create_connection(('127.0.0.1',int(sys.argv[1])),1); s.close()" "$PG" 2>/dev/null && break
+  sleep 1
+done
+PROV_OK=0
+for attempt in $(seq 1 5); do
+  if TAVMS_PROVISION_POSTGRES_HOST=127.0.0.1 TAVMS_PROVISION_POSTGRES_PORT="$PG" \
+  TAVMS_PROVISION_POSTGRES_USER=postgres TAVMS_PROVISION_POSTGRES_PASSWORD="$PGPASS" \
+  TAVMS_PROVISION_RABBITMQ_MANAGEMENT_URL="http://tavms-admin-pc-linkrpc:$RMQPASS@127.0.0.1:$MGMT" \
+    "${CLI[@]}" apply "$WORK/link.json" --registry "$TAVMS_REGISTRY_DIR" --root "$WORK/root" \
+      --host host --provision --no-check-host-ports >/dev/null 2>"$WORK/prov.err"; then
+    PROV_OK=1; break
+  fi
+  echo "provision attempt $attempt failed: $(cat "$WORK/prov.err")"
+  sleep 3
+done
+[[ $PROV_OK == 1 ]] || fail "provisioning failed: $(cat "$WORK/prov.err")"
+ok "infrastructure provisioned and link fixture rendered"
+[[ -f "$WORK/root/instances/$SITE/secrets/link/cert.pem" ]] || fail "link fixture not materialized"
+[[ -f "$WORK/root/instances/$NODE/secrets/link/cert.pem" ]] || fail "link fixture not materialized on node"
+SITE_COMPOSE="$WORK/root/instances/$SITE/compose.yml"
+NODE_COMPOSE="$WORK/root/instances/$NODE/compose.yml"
+grep -q "      VMS_LINK_FORWARD_APP_ID: \"$SITE_GATEWAY_APP\"" "$SITE_COMPOSE" \
+  && ok "site web-vms compose routes FS calls to the link gateway" \
+  || fail "site web-vms compose lacks VMS_LINK_FORWARD_APP_ID"
+grep -q "      VMS_LINK_REMOTE_APP_IDS: \"$NODE_FS_APP\"" "$SITE_COMPOSE" \
+  && ok "site web-vms remote FS app id comes from the rendered plan" \
+  || fail "site web-vms compose lacks VMS_LINK_REMOTE_APP_IDS"
+PROJECTS+=("tavms-$SITE:$SITE_COMPOSE" "tavms-$NODE:$NODE_COMPOSE")
+SITE_PROJECT="tavms-$SITE"
+NODE_PROJECT="tavms-$NODE"
+
+docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" up -d "netns-$SITE" "link-forward-$SITE" >/dev/null
+docker compose -p "$NODE_PROJECT" -f "$NODE_COMPOSE" up -d "netns-$NODE" "link-forward-$NODE" >/dev/null
+SITE_NETNS=$(docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" ps -q "netns-$SITE")
+NODE_NETNS=$(docker compose -p "$NODE_PROJECT" -f "$NODE_COMPOSE" ps -q "netns-$NODE")
+[[ -n $SITE_NETNS && -n $NODE_NETNS ]] || fail "netns owners did not start"
+
+SITE_APP_TOKEN=$(grep '^APP_API_TOKEN=' "$WORK/root/instances/$SITE/config/vmssingleton.dapr.env" | cut -d= -f2-)
+NODE_APP_TOKEN=$(grep '^APP_API_TOKEN=' "$WORK/root/instances/$NODE/config/vmssingleton.dapr.env" | cut -d= -f2-)
+NODE_FS_APP_TOKEN=$(grep '^APP_API_TOKEN=' "$WORK/root/instances/$NODE/config/vmsfs.dapr.env" | cut -d= -f2-)
+SITE_WEB_DAPR_TOKEN=$(grep '^DAPR_API_TOKEN=' "$WORK/root/instances/$SITE/config/web-vms.dapr.env" | cut -d= -f2-)
+SITE_WEB_DAPR_PORT=$(jq -r --arg s "$SITE" '.instances[]|select(.slot==$s)|.resources.ports["web-vms.dapr-grpc"]' "$M")
+[[ -n $SITE_WEB_DAPR_TOKEN && -n $NODE_FS_APP_TOKEN ]] || fail "standard generated tokens are missing from the rendered env"
+
+# Fixture FS app behind the node's rendered vmsfs sidecar.
+FIXTURE_NAME="link-fixture-fs-$$"
+CONTAINERS+=("$FIXTURE_NAME")
+docker run -d --name "$FIXTURE_NAME" --network "container:$NODE_NETNS" \
+  -v "$WORK/bin:/app:ro" mcr.microsoft.com/dotnet/aspnet:10.0 \
+  dotnet /app/LinkFixtureApp.dll serve "$NODE_FS_PORT" "$NODE_FS_APP_TOKEN" \
+  "$ALLOWED_CAMERA" "$DENIED_CAMERA" "$ALLOWED_CLIP" "$DENIED_CLIP" >/dev/null
+for _ in $(seq 1 20); do
+  docker logs "$FIXTURE_NAME" 2>&1 | grep -q FIXTURE_READY && break
+  sleep 0.5
+done
+docker logs "$FIXTURE_NAME" 2>&1 | grep -q FIXTURE_READY || fail "fixture FS did not start: $(docker logs "$FIXTURE_NAME" 2>&1 | tail -5)"
+
+# Site and node singletons with their own rendered sidecars, plus the site caller sidecar.
+docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" up -d "vmssingleton" "vmssingleton-dapr" >/dev/null
+docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" up -d --no-deps "web-vms-dapr" >/dev/null
+docker compose -p "$NODE_PROJECT" -f "$NODE_COMPOSE" up -d --no-deps "vmsfs-dapr" >/dev/null
+docker compose -p "$NODE_PROJECT" -f "$NODE_COMPOSE" up -d "vmssingleton" "vmssingleton-dapr" >/dev/null
+
+# Give the node link worker time to open the mTLS session with the Site gateway, then call both
+# RPCs from a container inside the Site contour netns through the rendered caller sidecar.
+CALL_OUT=""
+for attempt in $(seq 1 20); do
+  set +e
+  CALL_OUT=$(docker run --rm --name "link-probe-$$-$attempt" --network "container:$SITE_NETNS" \
+    -v "$WORK/bin:/app:ro" mcr.microsoft.com/dotnet/aspnet:10.0 \
+    dotnet /app/LinkFixtureApp.dll call "$SITE_WEB_DAPR_PORT" "$SITE_WEB_DAPR_TOKEN" \
+    "$SITE_GATEWAY_APP" "$NODE_FS_APP" "$ALLOWED_CAMERA" "$DENIED_CAMERA" \
+    "$ALLOWED_CLIP" "$DENIED_CLIP" 17 8192 2>&1)
+  rc=$?
+  set -e
+  [[ $rc -eq 0 ]] && break
+  sleep 3
+done
+echo "$CALL_OUT"
+if [[ $CALL_OUT != *CALL_OK* ]]; then
+  echo "== site compose ps"; docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" ps
+  echo "== node compose ps"; docker compose -p "$NODE_PROJECT" -f "$NODE_COMPOSE" ps
+  echo "== site vmssingleton-dapr"; docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" logs --tail=30 vmssingleton-dapr 2>&1 | tail -30
+  echo "== site web-vms-dapr"; docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" logs --tail=30 web-vms-dapr 2>&1 | tail -30
+  echo "== node vmssingleton-dapr"; docker compose -p "$NODE_PROJECT" -f "$NODE_COMPOSE" logs --tail=30 vmssingleton-dapr 2>&1 | tail -30
+  echo "== node vmsfs-dapr"; docker compose -p "$NODE_PROJECT" -f "$NODE_COMPOSE" logs --tail=30 vmsfs-dapr 2>&1 | tail -30
+  echo "== node vmssingleton"; docker compose -p "$NODE_PROJECT" -f "$NODE_COMPOSE" logs --tail=40 vmssingleton 2>&1 | tail -40
+  fail "link RPC probe did not succeed"
+fi
+[[ $CALL_OUT == *"GET_FS_ACTIVITY_HTTP events=[$ALLOWED_CAMERA] ok=True"* ]] \
+  && ok "GetFsActivity crosses rendered Compose and is filtered by membership scope" \
+  || fail "GetFsActivity result unexpected: $CALL_OUT"
+[[ $CALL_OUT == *"READ_ARCHIVE_OK bytes=8192 match=True"* ]] \
+  && ok "ReadArchiveTs streams matching bytes across rendered Compose" \
+  || fail "ReadArchiveTs result unexpected: $CALL_OUT"
+[[ $CALL_OUT == *"READ_ARCHIVE_DENIED status=NotFound bytes=0"* ]] \
+  && ok "ReadArchiveTs refuses a clip owned by a camera outside the membership scope (NotFound, no bytes)" \
+  || fail "denied ReadArchiveTs result unexpected: $CALL_OUT"
+
+FIXTURE_LOG=$(docker logs "$FIXTURE_NAME" 2>&1)
+[[ $FIXTURE_LOG == *FIXTURE_TOKEN_OK* ]] \
+  && ok "the node FS fixture received the rendered app token on every call" \
+  || fail "fixture did not validate the standard app token: $FIXTURE_LOG"
+[[ $FIXTURE_LOG == *FIXTURE_GET_FS_ACTIVITY* && $FIXTURE_LOG == *FIXTURE_READ_ARCHIVE_TS* ]] \
+  && ok "both RPCs reached the node fixture behind the rendered sidecar" \
+  || fail "fixture did not see both RPCs: $FIXTURE_LOG"
+echo "all checks passed"

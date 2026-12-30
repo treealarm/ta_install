@@ -35,8 +35,12 @@ public sealed class SystemdRenderer : IPlatformRenderer
     foreach (var instance in plan.Instances)
     {
       var dir = $"instances/{instance.Slot}/systemd";
-      var unitNames = new List<string> { DbPrepareUnitName(instance) };
+      var unitNames = new List<string> { DbPrepareUnitName(instance), DaprResolverUnitName(instance) };
       files.Add(new(DbPrepareUnitPath(instance.Slot), RenderDbPrepareUnit(plan, instance, context)));
+      files.Add(new($"{dir}/{DaprResolverUnitName(instance)}.service",
+        RenderDaprResolverUnit(plan, instance, context)));
+      files.Add(new($"{dir}/{DaprResolverScriptName(instance)}",
+        RenderDaprResolverScript(instance, context)));
       foreach (var service in instance.Services)
       {
         unitNames.Add(AppUnitName(instance, service));
@@ -126,6 +130,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
   private static string SidecarUnitName(InstanceStatePlan instance, PlannedService service) =>
     $"tavms-{instance.Slot}-{service.Key}-dapr";
   private static string DbPrepareUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-db-prepare";
+  private static string DaprResolverUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-dapr-resolver";
+  private static string DaprResolverScriptName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-dapr-resolver.sh";
   private static string PlacementUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-placement";
   private static string MediaMtxUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-mediamtx";
   private static string KeycloakUnitName(InstanceStatePlan instance) => $"tavms-{instance.Slot}-keycloak";
@@ -177,7 +183,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"Group={names["postgresOsUser"]}",
       $"ExecStartPre=/bin/sh {SystemdArg(initScript)}",
       $"ExecStart={SystemdArg(bin + "/postgres")} -D {SystemdArg(data)} -p {port} " +
-        "-c listen_addresses=127.0.0.1 -c unix_socket_directories=/run/" + runtime,
+        "-c listen_addresses=127.0.0.1 -c unix_socket_directories=/run/" + runtime +
+        $" -c max_connections={InfrastructureLimits.PostgresMaxConnections}",
       $"RuntimeDirectory={runtime}",
       "RuntimeDirectoryMode=0700",
       "Restart=on-failure",
@@ -290,6 +297,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"listeners.tcp.1 = 127.0.0.1:{ports["rabbitmq"]}",
       "management.tcp.ip = 127.0.0.1",
       $"management.tcp.port = {ports["rabbitmq-management"]}",
+      .. InfrastructureLimits.RabbitMqDistributionConfigLines(ports["erlang-distribution"]),
+      .. InfrastructureLimits.RabbitMqBrokerConfigLines(),
     ]);
   }
 
@@ -333,6 +342,21 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"chmod 0640 {ShellQuote(secrets + "/postgres-admin.password")}",
       $"chown -R \"$RMQUSER:$RMQUSER\" {ShellQuote(rmqData)} {ShellQuote(logs)} {ShellQuote(config)}",
       $"chmod 0700 {ShellQuote(rmqData)} {ShellQuote(logs)} {ShellQuote(config)}",
+      // chmod 0700 resets the POSIX ACL mask on config. The Site's slot installer grants the backup
+      // task read access there; re-grant it here as well so running only the infrastructure
+      // installer after a re-render or repair cannot lock the task user out of the settings it
+      // reads (the slot installer may have run before this script last time).
+      .. plan.Instances.Where(i => i.Role == "site").SelectMany(instance =>
+      {
+        var backupUser = BackupTaskUser(instance);
+        return new[]
+        {
+          $"if getent passwd {ShellQuote(backupUser)} >/dev/null 2>&1; then",
+          $"  grant_traverse {ShellQuote(backupUser)} {ShellQuote(config)}",
+          $"  if command -v setfacl >/dev/null 2>&1; then setfacl -R -m {ShellQuote("u:" + backupUser + ":rX")} {ShellQuote(config)}; fi",
+          "fi",
+        };
+      }),
       $"chown root:\"$RMQUSER\" {ShellQuote(secrets + "/rabbitmq-admin.password")} " +
         $"{ShellQuote(secrets + "/rabbitmq-admin.env")}",
       $"chmod 0640 {ShellQuote(secrets + "/rabbitmq-admin.password")} " +
@@ -342,6 +366,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"install -D -m 0755 {ShellQuote(unitDir + "/rabbitmq-init.sh")} {ShellQuote(InstalledRabbitMqInitPath(id))}",
       "systemctl daemon-reload",
       $"systemctl enable tavms-infra-{id}.target",
+      // restart, not start: re-installing after a re-render must apply changed units and settings.
+      $"systemctl restart tavms-infra-{id}.target",
     ]);
     return RenderText.Join(lines);
   }
@@ -399,6 +425,14 @@ public sealed class SystemdRenderer : IPlatformRenderer
       lines.Add($"SupplementaryGroups={BackupTaskUser(instance)}");
       mounts.Add(context.Absolute(BackupSpoolPath(instance)));
     }
+    if (service.Key == "web-vms")
+    {
+      // The unit works in the slot root (so every service shares one working directory), while the
+      // built SPA lives in the web server's publish directory; static files are served from
+      // ContentRoot/wwwroot unless the webroot is named explicitly.
+      var webAppDir = Path.GetDirectoryName(platform.LinuxExecutable)!.Replace('\\', '/');
+      lines.Add($"Environment={SystemdArg("ASPNETCORE_WEBROOT=" + prefix + "/" + webAppDir + "/wwwroot")}");
+    }
     lines.AddRange(new[]
     {
       $"ExecStart={SystemdArg(prefix + "/" + platform.LinuxExecutable)}",
@@ -451,7 +485,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
     return RenderText.Join([
       "[Unit]",
       $"Description=TreeAlarm VMS {instance.Slot} {service.AppId} Dapr sidecar",
-      $"After=tavms-{instance.Slot}-{service.Key}.service",
+      $"After=tavms-{instance.Slot}-{service.Key}.service {DaprResolverUnitName(instance)}.service",
+      $"Requires={DaprResolverUnitName(instance)}.service",
       "PartOf=" + $"tavms-{instance.Slot}.target",
       "",
       "[Service]",
@@ -471,6 +506,91 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"ReadWritePaths={SystemdArg(context.Absolute($"instances/{instance.Slot}/dapr"))}",
       "[Install]",
       $"WantedBy=tavms-{instance.Slot}.target",
+    ]);
+  }
+
+  // All sidecars of a slot share one SQLite resolver database and migrate it on first start; two
+  // sidecars migrating at the same moment fail with SQLITE_BUSY (seen with daprd 1.18.3). This
+  // one-shot unit runs a short-lived sidecar first, bounded in time, so later migrations are
+  // no-ops and every sidecar starts after it.
+  private static string RenderDaprResolverUnit(
+    InstallationPlan plan, InstanceStatePlan instance, RenderContext context)
+  {
+    var script = context.Absolute($"instances/{instance.Slot}/systemd/{DaprResolverScriptName(instance)}");
+    return RenderText.Join([
+      "[Unit]",
+      $"Description=TreeAlarm VMS {instance.Slot} SQLite Dapr resolver preparation",
+      $"After=network.target tavms-infra-{plan.InstallationId}.target",
+      "PartOf=" + $"tavms-{instance.Slot}.target",
+      "",
+      "[Service]",
+      "Type=oneshot",
+      "RemainAfterExit=yes",
+      $"User={instance.Names["osUser"]}",
+      $"Group={instance.Names["osUser"]}",
+      $"WorkingDirectory={SystemdArg(context.Absolute($"instances/{instance.Slot}"))}",
+      $"ExecStart=/bin/sh {SystemdArg(script)}",
+      "TimeoutStartSec=45",
+      "NoNewPrivileges=true",
+      "PrivateTmp=true",
+      "ProtectSystem=strict",
+      "ProtectHome=yes",
+      "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+      $"ReadWritePaths={SystemdArg(context.Absolute($"instances/{instance.Slot}/dapr"))}",
+      "[Install]",
+      $"WantedBy=tavms-{instance.Slot}.target",
+    ]);
+  }
+
+  private static string RenderDaprResolverScript(InstanceStatePlan instance, RenderContext context)
+  {
+    var prefix = context.InstallPrefix.TrimEnd('/');
+    var config = context.Absolute(Path.GetDirectoryName(instance.Paths["components"])!.Replace('\\', '/') + "/config.yaml");
+    var components = context.Absolute(instance.Paths["components"]);
+    var log = context.Absolute($"instances/{instance.Slot}/dapr/resolver-init.log");
+    var service = instance.Services[0];
+    return RenderText.Join([
+      "#!/bin/sh",
+      $"# Prepares the SQLite resolver database of slot {instance.Slot} before any sidecar starts.",
+      "# One short-lived daprd runs the Dapr migration once; the loop is bounded so a stuck",
+      "# resolver fails the slot target with a diagnostic instead of hanging.",
+      "set -eu",
+      $"DAPRD={ShellQuote(prefix + "/" + DaprBinary)}",
+      $"CONFIG={ShellQuote(config)}",
+      $"COMPONENTS={ShellQuote(components)}",
+      $"LOG={ShellQuote(log)}",
+      "deadline=$(( $(date +%s) + 35 ))",
+      "attempt=0",
+      "while [ \"$(date +%s)\" -lt \"$deadline\" ]; do",
+      "  attempt=$((attempt + 1))",
+      "  : > \"$LOG\"",
+      "  \"$DAPRD\" --app-id dapr-resolver-init --app-port " + instance.Ports[$"{service.Key}.app"] +
+        " --dapr-http-port " + instance.Ports[$"{service.Key}.dapr-http"] +
+        " --dapr-grpc-port " + instance.Ports[$"{service.Key}.dapr-grpc"] +
+        " --dapr-internal-grpc-port " + instance.Ports[$"{service.Key}.dapr-internal"] +
+        " --dapr-internal-grpc-listen-address 127.0.0.1 --dapr-listen-addresses 127.0.0.1" +
+        " --metrics-port " + instance.Ports[$"{service.Key}.metrics"] +
+        " --metrics-listen-address 127.0.0.1" +
+        " --resources-path \"$COMPONENTS\" --config \"$CONFIG\" > \"$LOG\" 2>&1 &",
+      "  pid=$!",
+      "  i=0",
+      "  while [ \"$i\" -lt 100 ]; do",
+      "    if grep -q 'Initialized name resolution to sqlite' \"$LOG\" 2>/dev/null; then",
+      "      kill \"$pid\" 2>/dev/null || true",
+      "      wait \"$pid\" 2>/dev/null || true",
+      "      exit 0",
+      "    fi",
+      "    if ! kill -0 \"$pid\" 2>/dev/null; then break; fi",
+      "    i=$((i + 1))",
+      "    sleep 0.2",
+      "  done",
+      "  kill \"$pid\" 2>/dev/null || true",
+      "  wait \"$pid\" 2>/dev/null || true",
+      "  sleep 0.5",
+      "done",
+      "echo \"dapr-resolver-init: SQLite resolver of slot " + instance.Slot + " was not initialised in time\" >&2",
+      "cat \"$LOG\" >&2 2>/dev/null || true",
+      "exit 1",
     ]);
   }
 
@@ -518,7 +638,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"ExecStart={SystemdArg(prefix + "/" + PlacementBinary)} --port {instance.Ports["placement.grpc"]} " +
         "--listen-address 127.0.0.1 --healthz-port " + instance.Ports["placement.healthz"] +
         " --healthz-listen-address 127.0.0.1 --metrics-port " + instance.Ports["placement.metrics"] +
-        " --metrics-listen-address 127.0.0.1",
+        " --metrics-listen-address 127.0.0.1 --initial-cluster dapr-placement-0=127.0.0.1:" +
+        instance.Ports["placement.raft"],
       "Restart=on-failure",
       "RestartSec=2s",
       "NoNewPrivileges=true",
@@ -580,7 +701,9 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"WorkingDirectory={SystemdArg(markerDir)}",
       $"EnvironmentFile={SystemdArg(context.Absolute(instance.Paths["config"] + "/keycloak.env"))}",
       $"Environment=JAVA_HOME={context.InstallPrefix.TrimEnd('/')}/jre",
-      $"ExecStartPre=/bin/sh -c 'if [ ! -f \"{marker}\" ]; then {kc} import --file \"{realm}\" && mkdir -p \"{markerDir}\" && touch \"{marker}\"; fi'",
+      // --optimized: the pre-built Keycloak distribution lives on a read-only prefix in the unit's
+      // sandbox (ProtectSystem=strict); without it kc.sh import tries to rebuild and fails.
+      $"ExecStartPre=/bin/sh -c 'if [ ! -f \"{marker}\" ]; then {kc} import --optimized --file \"{realm}\" && mkdir -p \"{markerDir}\" && touch \"{marker}\"; fi'",
       $"ExecStart={kc} start --optimized",
       "Restart=on-failure",
       "RestartSec=5s",
@@ -613,11 +736,14 @@ public sealed class SystemdRenderer : IPlatformRenderer
       tcp.Add(placement);
       tcp.Add(instance.Ports["placement.healthz"]);
       tcp.Add(instance.Ports["placement.metrics"]);
+      tcp.Add(instance.Ports["placement.raft"]);
     }
     if (instance.Ports.TryGetValue("analytics-worker.rtsp", out var workerRtsp))
       tcp.Add(workerRtsp);
     if (instance.Role == "site" && instance.Ports.TryGetValue("keycloak.http", out var kc))
       tcp.Add(kc);
+    // Everything above is internal to the contour; only MediaMTX ports are meant for the LAN.
+    var internalTcp = new SortedSet<int>(tcp);
     if (instance.MediaMtx)
     {
       tcp.Add(instance.Ports["mediamtx.rtsp"]);
@@ -631,7 +757,7 @@ public sealed class SystemdRenderer : IPlatformRenderer
     var lines = new List<string>
     {
       "# Generated by ta-install. Only this slot's system user (and root) may connect to its",
-      "# internal loopback ports; another local account is refused by the kernel.",
+      "# internal loopback ports; another local account and other hosts are refused by the kernel.",
       $"table inet {FirewallTable(instance)} {{",
       "  chain output {",
       "    type filter hook output priority filter; policy accept;",
@@ -641,6 +767,15 @@ public sealed class SystemdRenderer : IPlatformRenderer
     if (udp.Count > 0)
       lines.Add($"    oifname \"lo\" meta skuid != {PlatformRenderers.Quote(user)} meta skuid != 0 udp dport {{ {string.Join(", ", udp)} }} drop");
     lines.Add("  }");
+    if (internalTcp.Count > 0)
+    {
+      // Dapr placement's healthz endpoint always binds the wildcard address regardless of its
+      // --healthz-listen-address flag; no contour-internal port may be reached from outside.
+      lines.Add("  chain input {");
+      lines.Add("    type filter hook input priority filter; policy accept;");
+      lines.Add($"    iifname != \"lo\" tcp dport {{ {string.Join(", ", internalTcp)} }} drop");
+      lines.Add("  }");
+    }
     lines.Add("}");
     return RenderText.Join(lines);
   }
@@ -849,7 +984,9 @@ public sealed class SystemdRenderer : IPlatformRenderer
     lines.AddRange([
       "systemctl daemon-reload",
       $"systemctl enable {enable}",
-      $"systemctl start tavms-{instance.Slot}.target",
+      // restart, not start: re-running the installer after a re-render (repair) must apply
+      // changed units, environment files and secrets to services that are already running.
+      $"systemctl restart tavms-{instance.Slot}.target",
     ]);
     return RenderText.Join(lines);
   }

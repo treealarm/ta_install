@@ -79,7 +79,8 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
         ],
         mounts: [("/var/lib/postgresql", "postgres-data")],
         volumes: ["postgres-data"],
-        strategyRecreate: true),
+        strategyRecreate: true,
+        command: ["postgres", "-c", $"max_connections={InfrastructureLimits.PostgresMaxConnections}"]),
       DeploymentDoc(ns, "rabbitmq", "rabbitmq", "rabbitmq:management", 5672, 5672,
         env:
         [
@@ -138,6 +139,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
       "default_permissions.configure = .*",
       "default_permissions.read = .*",
       "default_permissions.write = .*",
+      .. InfrastructureLimits.RabbitMqBrokerConfigLines(),
     ]) + "\n";
 
   private static string RenderInstance(InstallationPlan plan, InstanceStatePlan instance, RenderContext context)
@@ -751,7 +753,8 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     IReadOnlyList<string> volumes,
     IReadOnlyList<(int Port, string Name)>? extraPorts = null,
     bool strategyRecreate = false,
-    (string VolumeName, string SecretName, string Key, string MountPath)? secretFileMount = null)
+    (string VolumeName, string SecretName, string Key, string MountPath)? secretFileMount = null,
+    IReadOnlyList<string>? command = null)
   {
     var sb = new StringBuilder();
     sb.AppendLine("apiVersion: apps/v1");
@@ -780,6 +783,12 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     sb.AppendLine("      - name: " + name);
     sb.AppendLine($"        image: {image}");
     sb.AppendLine("        imagePullPolicy: IfNotPresent");
+    if (command is not null)
+    {
+      sb.AppendLine("        command:");
+      foreach (var part in command)
+        sb.AppendLine($"        - {PlatformRenderers.Quote(part)}");
+    }
     sb.AppendLine("        ports:");
     sb.AppendLine("        - containerPort: " + containerPort);
     if (extraPorts is not null)

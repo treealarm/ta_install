@@ -260,6 +260,14 @@ try
         files = renderer.Render(planResult.Plan, context);
         foreach (var file in files)
         {
+          // The renderer output carries only the placeholder-bearing realm template; --apply
+          // writes the deployed realm with the generated administrator secret right after.
+          // Writing the placeholder over an already deployed realm would replace the file (and
+          // its owner) on every render, locking the Keycloak service and backup task out.
+          if (platform != "kubernetes" &&
+              file.RelativePath.StartsWith("instances/", StringComparison.Ordinal) &&
+              file.RelativePath.EndsWith("/config/keycloak-realm.json", StringComparison.Ordinal))
+            continue;
           InstallationApplier.EnsureInstallationOwnsPath(planResult.Plan, registry, file.RelativePath);
           new SecretStore(outDir).WriteFile(file.RelativePath, file.Content,
             secret: platform == "kubernetes" || file.RelativePath.StartsWith("instances/", StringComparison.Ordinal) &&
@@ -591,24 +599,59 @@ static int RunSlotCommand(string command, Dictionary<string, string> options)
     case "stop":
     case "uninstall":
     {
+      var platform = options.GetValueOrDefault("platform");
+      if (platform is "compose" or "systemd")
+      {
+        var root = options.GetValueOrDefault("root")
+          ?? throw new ManifestException("--root is required for a Linux manifest slot");
+        var installationId = options.GetValueOrDefault("installation")
+          ?? throw new ManifestException("--installation is required for a Linux manifest slot");
+        var slot = options.GetValueOrDefault("slot")
+          ?? throw new ManifestException("--slot is required for a Linux manifest slot");
+        var seconds = ParseOption(options, "timeout",
+          (int)LinuxSlotOperations.DefaultStopTimeout.TotalSeconds);
+        if (seconds <= 0) throw new ManifestException("--timeout must be a positive number of seconds");
+        var timeout = TimeSpan.FromSeconds(seconds);
+        var linuxActions = new LinuxSlotActions();
+        var linuxResult = command == "stop"
+          ? LinuxSlotOperations.StopSlot(root, installationId, slot, registryDir, platform, linuxActions,
+            stopTimeout: timeout)
+          : LinuxSlotOperations.UninstallSlot(root, installationId, slot, registryDir, platform, linuxActions,
+            stopTimeout: timeout);
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+          ok = true,
+          platform = linuxResult.Platform,
+          installationId = linuxResult.Manifest.InstallationId,
+          slot = linuxResult.Manifest.Slot,
+          role = linuxResult.Manifest.Role,
+          composeProject = linuxResult.Manifest.ComposeProject,
+          systemdPrefix = linuxResult.Manifest.SystemdPrefix,
+          dataRoot = linuxResult.DataRoot,
+          otherSlots = linuxResult.Manifest.OtherSlots,
+        }, json));
+        return 0;
+      }
+      if (platform is not null && platform != "windows")
+        throw new ManifestException("--platform must be windows, compose or systemd for a slot command");
       var paths = SlotPaths(options, registryDir);
-      var seconds = ParseOption(options, "timeout",
+      var secondsWindows = ParseOption(options, "timeout",
         (int)WindowsSlotOperations.DefaultStopTimeout.TotalSeconds);
-      if (seconds <= 0) throw new ManifestException("--timeout must be a positive number of seconds");
-      var timeout = TimeSpan.FromSeconds(seconds);
-      var actions = new WindowsSlotActions();
-      var result = command == "stop"
+      if (secondsWindows <= 0) throw new ManifestException("--timeout must be a positive number of seconds");
+      var timeoutWindows = TimeSpan.FromSeconds(secondsWindows);
+      var windowsActions = new WindowsSlotActions();
+      var windowsResult = command == "stop"
         ? WindowsSlotOperations.StopSlot(paths.Root, paths.InstallationId, paths.Slot, paths.RegistryDir,
-          actions, stopTimeout: timeout)
+          windowsActions, stopTimeout: timeoutWindows)
         : WindowsSlotOperations.UninstallSlot(paths.Root, paths.InstallationId, paths.Slot, paths.RegistryDir,
-          actions, stopTimeout: timeout);
+          windowsActions, stopTimeout: timeoutWindows);
       Console.WriteLine(JsonSerializer.Serialize(new
       {
         ok = true,
-        installationId = result.Context.Manifest.InstallationId,
-        slot = result.Context.Manifest.Slot,
-        windowsService = result.Context.Manifest.WindowsService,
-        otherSlots = result.OtherSlotsInInstallation,
+        installationId = windowsResult.Context.Manifest.InstallationId,
+        slot = windowsResult.Context.Manifest.Slot,
+        windowsService = windowsResult.Context.Manifest.WindowsService,
+        otherSlots = windowsResult.OtherSlotsInInstallation,
       }, json));
       return 0;
     }
@@ -741,8 +784,8 @@ static void Usage()
                                 [--media-mtx true|false | --no-mediamtx] [--output <manifest.json>]
       ta-install slot verify --root <dir> --installation <id> --slot <slot> [--registry <dir>]
                              [--phase manifest|full]
-      ta-install slot stop --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--timeout <seconds>]
-      ta-install slot uninstall --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--timeout <seconds>]
+      ta-install slot stop --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--timeout <seconds>] [--platform compose|systemd]
+      ta-install slot uninstall --root <dir> --installation <id> --slot <slot> [--registry <dir>] [--timeout <seconds>] [--platform compose|systemd]
       ta-install slot package-check [--root <dir> --installation <id> --slot <slot>] [--registry <dir>]
       ta-install slot legacy-check [--registry <dir>]
     """);

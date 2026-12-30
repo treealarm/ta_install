@@ -167,6 +167,10 @@ internal static class ResourcePlanner
   public const int LinkOffset = InstanceInfraOffset + 10;
   public const int LinkForwardOffset = InstanceInfraOffset + 11;
 
+  // Dapr placement keeps a raft listener on a fixed default port (8201) unless initial-cluster
+  // names another one; co-hosted Node slots on one systemd host need their own.
+  public const int PlacementRaftOffset = InstanceInfraOffset + 12;
+
   // Within the installation-wide infrastructure block.
   public const int InfrastructurePostgres = 0;
   public const int InfrastructureRabbitMq = 1;

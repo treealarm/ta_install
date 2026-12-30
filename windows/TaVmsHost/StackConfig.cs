@@ -434,6 +434,20 @@ internal sealed class StackConfig
     {
       switch (p.Name)
       {
+        case "placement":
+          // Each slot's placement needs its own raft port: Dapr defaults to the fixed 8201, which
+          // a second slot on the same host cannot bind.
+          return new ProcessSpec(
+            p.Name,
+            ResolveExe(p.Exe),
+            ["--port", Slot.Plan.Ports["placement.grpc"].ToString(CultureInfo.InvariantCulture),
+             "--listen-address", "127.0.0.1",
+             "--healthz-port", Slot.Plan.Ports["placement.healthz"].ToString(CultureInfo.InvariantCulture),
+             "--healthz-listen-address", "127.0.0.1",
+             "--metrics-port", Slot.Plan.Ports["placement.metrics"].ToString(CultureInfo.InvariantCulture),
+             "--initial-cluster", $"dapr-placement-0=127.0.0.1:{Slot.Plan.Ports["placement.raft"].ToString(CultureInfo.InvariantCulture)}"],
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            Path.GetDirectoryName(ResolveExe(p.Exe))!);
         case "mediamtx":
           return new ProcessSpec(
             p.Name,

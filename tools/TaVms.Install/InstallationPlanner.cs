@@ -124,7 +124,8 @@ public static class InstallationPlanner
       if (draft.IsStored)
       {
         var (instancePlan, storedManifest) = RehydrateInstance(
-          draft, installationId, isExisting, overlay, portPolicy, options.CheckHostPorts, options.Root);
+          draft, installationId, isExisting, overlay, portPolicy, options.CheckHostPorts, options.Root,
+          options.LegacyImport);
         planInstances.Add(instancePlan);
         normalizedInstances.Add(storedManifest);
       }
@@ -480,15 +481,18 @@ public static class InstallationPlanner
       requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 1, false)); // placement grpc
       requiredOffsets.Add((ResourcePlanner.PlacementHealthzOffset, false));
       requiredOffsets.Add((ResourcePlanner.PlacementMetricsOffset, false));
+      requiredOffsets.Add((ResourcePlanner.PlacementRaftOffset, false));
     }
     if (role == "node" && mediaMtx)
     {
       requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 2, false)); // rtsp
       requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 3, false)); // webrtc
       requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 4, false)); // api
-      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 5, true)); // rtp udp
-      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 6, true)); // rtcp udp
-      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 7, true)); // ice udp
+      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 5, true)); // ice udp
+      // MediaMTX requires the RTP port to be even and pairs RTCP as the next port; blocks start
+      // even and are 256 wide, so even offsets +6/+7 always give an even/odd pair.
+      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 6, true)); // rtp udp
+      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 7, true)); // rtcp udp
     }
 
     var blockBase = FindFreeBlock(overlay, requiredOffsets, key, portPolicy, checkHostPorts);
@@ -513,15 +517,16 @@ public static class InstallationPlanner
       ports["placement.grpc"] = blockBase + ResourcePlanner.InstanceInfraOffset + 1;
       ports["placement.healthz"] = blockBase + ResourcePlanner.PlacementHealthzOffset;
       ports["placement.metrics"] = blockBase + ResourcePlanner.PlacementMetricsOffset;
+      ports["placement.raft"] = blockBase + ResourcePlanner.PlacementRaftOffset;
     }
     if (role == "node" && mediaMtx)
     {
       ports["mediamtx.rtsp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 2;
       ports["mediamtx.webrtc"] = blockBase + ResourcePlanner.InstanceInfraOffset + 3;
       ports["mediamtx.api"] = blockBase + ResourcePlanner.InstanceInfraOffset + 4;
-      ports["mediamtx.rtp-udp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 5;
-      ports["mediamtx.rtcp-udp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 6;
-      ports["mediamtx.ice-udp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 7;
+      ports["mediamtx.ice-udp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 5;
+      ports["mediamtx.rtp-udp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 6;
+      ports["mediamtx.rtcp-udp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 7;
     }
     foreach (var (portKey, port) in ports)
     {
@@ -866,7 +871,7 @@ public static class InstallationPlanner
 
   private static (InstanceStatePlan Plan, ManifestInstance Manifest) RehydrateInstance(
     Draft draft, string installationId, bool existingInstallation, HostRegistryDocument overlay,
-    PortPolicy portPolicy, bool checkHostPorts, string? installationRoot)
+    PortPolicy portPolicy, bool checkHostPorts, string? installationRoot, bool legacyImport = false)
   {
     var source = draft.Source;
     var resources = source.Resources
@@ -901,10 +906,13 @@ public static class InstallationPlanner
     foreach (var (k, v) in ports)
     {
       var udp = IsUdpPortKey(k);
-      if (portPolicy.IsExcluded(v, udp))
+      // A legacy import is a secret-free dry run of the old layout, never a live start (47i
+      // converts it): old Linux trees kept e.g. vms gRPC on 50051 inside the ephemeral range,
+      // which the new host policy excludes. Preserve the saved port so the import stays faithful.
+      if (!(legacyImport && source.Legacy == true) && portPolicy.IsExcluded(v, udp))
         throw new ManifestException(
           $"{key} port {k}: saved port {v} is excluded by this host's {ProtocolName(udp)} port policy");
-      if (checkHostPorts)
+      if (checkHostPorts && !(legacyImport && source.Legacy == true))
       {
         var probeRoot = AbsoluteUnder(installationRoot, instanceRoot);
         var check = HostPortProbe.Check(v, udp, installationId, key, probeRoot);

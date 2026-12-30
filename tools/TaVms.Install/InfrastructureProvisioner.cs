@@ -100,13 +100,15 @@ public static class InfrastructureProvisioner
       {
         // Never touch the password of an existing role: repeat apply keeps saved credentials.
         using var alter = new NpgsqlCommand(
-          $"ALTER ROLE {QuoteIdentifier(role)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE", connection);
+          $"ALTER ROLE {QuoteIdentifier(role)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE " +
+          $"CONNECTION LIMIT {InfrastructureLimits.PostgresRoleConnectionLimit}", connection);
         alter.ExecuteNonQuery();
         return;
       }
     }
     using var create = new NpgsqlCommand(
-      $"CREATE ROLE {QuoteIdentifier(role)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD {QuoteLiteral(password)}",
+      $"CREATE ROLE {QuoteIdentifier(role)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE " +
+      $"CONNECTION LIMIT {InfrastructureLimits.PostgresRoleConnectionLimit} PASSWORD {QuoteLiteral(password)}",
       connection);
     create.ExecuteNonQuery();
   }
@@ -164,6 +166,10 @@ public static class InfrastructureProvisioner
         JsonSerializer.Serialize(new { password, tags = "" }));
       Put(http, $"/api/permissions/{Uri.EscapeDataString(vhost)}/{Uri.EscapeDataString(user)}",
         JsonSerializer.Serialize(new { configure = ".*", write = ".*", read = ".*" }));
+      Put(http, $"/api/user-limits/{Uri.EscapeDataString(user)}/max-connections",
+        JsonSerializer.Serialize(new { value = InfrastructureLimits.RabbitMqUserMaxConnections }));
+      Put(http, $"/api/user-limits/{Uri.EscapeDataString(user)}/max-channels",
+        JsonSerializer.Serialize(new { value = InfrastructureLimits.RabbitMqUserMaxChannels }));
     }
   }
 

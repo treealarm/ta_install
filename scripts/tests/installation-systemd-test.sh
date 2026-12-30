@@ -53,6 +53,26 @@ for slot in "$SITE" "$NODE"; do
   check "slot $slot unit count covers apps, sidecars and infra" test "${#files[@]}" -ge 10
   grep -q "ExecStart=/bin/bash .*prepare-databases.sh" "$dir/tavms-$slot-db-prepare.service" \
     && ok "slot $slot prepares its databases with the shared script" || fail "db-prepare unit missing"
+  RESOLVER_UNIT="$dir/tavms-$slot-dapr-resolver.service"
+  RESOLVER_SCRIPT="$dir/tavms-$slot-dapr-resolver.sh"
+  [[ -f $RESOLVER_UNIT && -f $RESOLVER_SCRIPT ]] || fail "slot $slot has no SQLite resolver prepare unit/script"
+  sh -n "$RESOLVER_SCRIPT" || fail "slot $slot resolver script has a shell syntax error"
+  grep -q "^Type=oneshot$" "$RESOLVER_UNIT" \
+    && grep -q "ExecStart=/bin/sh $WORK/root/instances/$slot/systemd/tavms-$slot-dapr-resolver.sh" "$RESOLVER_UNIT" \
+    && ok "slot $slot prepares the SQLite resolver once before sidecars" \
+    || fail "slot $slot resolver unit is wrong"
+  grep -q "Initialized name resolution to sqlite" "$RESOLVER_SCRIPT" \
+    && grep -q "deadline=" "$RESOLVER_SCRIPT" && grep -q "sleep 0.2" "$RESOLVER_SCRIPT" \
+    && ok "slot $slot resolver preparation is bounded and waits for the Dapr migration" \
+    || fail "slot $slot resolver script lacks the bounded wait"
+  sidecars=("$dir"/tavms-"$slot"-*-dapr.service)
+  [[ ${#sidecars[@]} -gt 0 ]] || fail "slot $slot has no sidecar units"
+  for sidecar in "${sidecars[@]}"; do
+    grep -q "^Requires=tavms-$slot-dapr-resolver.service$" "$sidecar" \
+      && grep -q "^After=.*tavms-$slot-dapr-resolver.service$" "$sidecar" \
+      || fail "$(basename "$sidecar") does not start after the resolver preparation"
+  done
+  ok "slot $slot sidecars require and start after the resolver preparation"
   grep -q "TAVMS_DATABASE_STRICT=1" "$WORK/root/instances/$slot/config/db-prepare.env" \
     && ok "slot $slot database preparation has strict complete blocks" || fail "db-prepare env not strict"
   for db in $(jq -r --arg s "$slot" '.instances[]|select(.slot==$s)|.resources.databases|keys[]' "$M"); do
@@ -110,13 +130,36 @@ grep -q "SupplementaryGroups=$BACKUP_USER" "$WORK/root/instances/$SITE/systemd/t
   && ok "node slot has no backup task" || fail "node unexpectedly has backup task files"
 check "site has Keycloak unit and node has MediaMTX unit" bash -c \
   "test -f '$WORK/root/instances/$SITE/systemd/tavms-$SITE-keycloak.service' && test -f '$WORK/root/instances/$NODE/systemd/tavms-$NODE-mediamtx.service'"
-grep -q 'import --file' "$WORK/root/instances/$SITE/systemd/tavms-$SITE-keycloak.service" \
-  && ok "per-slot Keycloak realm import is guarded and runs once" || fail "Keycloak unit does not import its realm"
+grep -q 'import --optimized --file' "$WORK/root/instances/$SITE/systemd/tavms-$SITE-keycloak.service" \
+  && ok "per-slot Keycloak realm import is guarded, optimized and runs once" || fail "Keycloak unit does not import its realm with --optimized"
 grep -q "\"realm\": \"tavms-$SITE\"" "$WORK/root/instances/$SITE/config/keycloak-realm.json" \
   && ok "site Keycloak realm file carries the slot's realm" || fail "Keycloak realm was not rendered for the slot"
+REALM_FILE="$WORK/root/instances/$SITE/config/keycloak-realm.json"
+REALM_ADMIN=$(cat "$WORK/root/instances/$SITE/secrets/keycloak-realm-admin.password")
+grep -q "$REALM_ADMIN" "$REALM_FILE" \
+  && ok "site Keycloak realm file carries the generated realm administrator secret" \
+  || fail "Keycloak realm file lacks the generated administrator secret"
+REALM_INODE=$(stat -c %i "$REALM_FILE")
+"${CLI[@]}" render "$WORK/standalone.json" --registry "$TAVMS_REGISTRY_DIR" --root "$WORK/root" \
+  --host host --platform systemd --apply --base-env .env --assets init_files >/dev/null
+[[ $(stat -c %i "$REALM_FILE") == "$REALM_INODE" ]] && grep -q "$REALM_ADMIN" "$REALM_FILE" \
+  && ok "repeat render --apply keeps the deployed Keycloak realm file in place" \
+  || fail "repeat render --apply rewrote the deployed Keycloak realm file"
 cat "$WORK/root/instances/$SITE/systemd/firewall.nft" | grep -q "meta skuid != \"$SITE_USER\"" \
   && ok "nftables output chain restricts the slot's loopback ports to its user" \
   || fail "nftables rules do not name the slot user"
+grep -q 'iifname != "lo" tcp dport' "$WORK/root/instances/$NODE/systemd/firewall.nft" \
+  && ok "nftables input chain blocks contour-internal ports from outside" \
+  || fail "nftables rules do not block internal ports from non-loopback"
+NODE_RAFT=$(jq -r --arg s "$NODE" '.instances[]|select(.slot==$s)|.resources.ports["placement.raft"]' "$M")
+grep -q -- "--initial-cluster dapr-placement-0=127.0.0.1:$NODE_RAFT" \
+  "$WORK/root/instances/$NODE/systemd/tavms-$NODE-placement.service" \
+  && ok "node placement uses its own planned raft port" \
+  || fail "node placement unit lacks its own --initial-cluster raft port"
+grep -q " $NODE_RAFT " "$WORK/root/instances/$NODE/systemd/firewall.nft" || \
+  grep -q " $NODE_RAFT }" "$WORK/root/instances/$NODE/systemd/firewall.nft" \
+  && ok "node firewall covers the placement raft port" \
+  || fail "node firewall lacks the placement raft port"
 for slot in "$SITE" "$NODE"; do
   grep -q "useradd --system" "$WORK/root/instances/$slot/systemd/install.sh" \
     && ok "slot $slot install script creates its system user" || fail "install.sh misses useradd"
@@ -154,12 +197,29 @@ grep -q "chmod 0700 '$WORK/root'" "$INFRA_INSTALL" \
 grep -q "rabbitmq-admin.env" "$INFRA_INSTALL" && grep -q "chmod 0640" "$INFRA_INSTALL" \
   && ok "broker admin credentials are handed to the broker user read-only" \
   || fail "broker admin env permissions are not prepared"
+INFRA_CONFIG="$WORK/root/installations/pc-1/infrastructure/config"
+grep -q "setfacl -R -m 'u:tavms-${SITE}-backup:rX' '$INFRA_CONFIG'" "$INFRA_INSTALL" \
+  && ok "infrastructure install restores the backup task ACL on config" \
+  || fail "infrastructure install does not restore the backup task ACL on config"
 grep -q "ExecStartPre=/bin/sh /etc/treealarm/postgres-init-pc-1.sh" "$PG_UNIT" \
   && ok "postgres unit uses the installed init script copy" \
   || fail "postgres unit does not use /etc/treealarm/postgres-init-pc-1.sh"
 grep -q "ExecStartPre=/bin/sh /etc/treealarm/rabbitmq-init-pc-1.sh" "$RMQ_UNIT" \
   && ok "rabbitmq unit builds its config with the installed bootstrap copy" \
   || fail "rabbitmq unit does not use the installed bootstrap script"
+grep -q -- "-c max_connections=200" "$PG_UNIT" \
+  && ok "postgres unit sets an explicit connection ceiling" \
+  || fail "postgres unit has no explicit max_connections"
+grep -q '^vm_memory_high_watermark.relative = 0.4$' "$WORK/root/installations/pc-1/infrastructure/config/rabbitmq.conf" \
+  && grep -q '^disk_free_limit.absolute = 1GB$' "$WORK/root/installations/pc-1/infrastructure/config/rabbitmq.conf" \
+  && ok "rendered broker config carries the explicit memory and disk limits" \
+  || fail "rendered broker config lacks explicit limits"
+ERL_DIST=$(jq -r '.resources.ports["erlang-distribution"]' "$WORK/root/installations/pc-1/manifest.json")
+grep -q "^distribution.listener.port_range.min = $ERL_DIST$" "$WORK/root/installations/pc-1/infrastructure/config/rabbitmq.conf" \
+  && grep -q "^distribution.listener.port_range.max = $ERL_DIST$" "$WORK/root/installations/pc-1/infrastructure/config/rabbitmq.conf" \
+  && grep -q '^distribution.listener.interface = 127.0.0.1$' "$WORK/root/installations/pc-1/infrastructure/config/rabbitmq.conf" \
+  && ok "rendered broker config pins the planned distribution listener" \
+  || fail "rendered broker config does not pin the distribution listener"
 grep -q "rabbitmq-admin.env" "$RMQ_INIT" && grep -q "default_user" "$RMQ_INIT" \
   && grep -q "default_pass" "$RMQ_INIT" && grep -q "default_permissions" "$RMQ_INIT" \
   && ok "rabbitmq bootstrap loads the prepared admin credentials into the broker config" \
