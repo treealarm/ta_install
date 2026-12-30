@@ -298,6 +298,27 @@ public sealed class ComposeRenderer : IPlatformRenderer
       env["VMS_LINK_TLS_CA"] = $"/run/secrets/link/{LinkFixtureMaterializer.CaFile}";
       env["VMS_LINK_MEMBERSHIP_FILE"] = $"/run/secrets/link/{LinkFixtureMaterializer.MembershipFile}";
     }
+    if (context.LinkFixture is not null && service.Key == "web-vms" && instance.Role == "site")
+    {
+      // Site-side FS clients (web_srv through DaprServiceInvokerFactory) address node FS app ids
+      // through the SiteLink gateway app id with the target in x-vms-target-app-id; without
+      // these two the local Dapr would look for a node app id it does not host.
+      var forwardAppId = instance.Services.FirstOrDefault(s => s.Key == "vmssingleton")?.AppId;
+      var remoteFsAppIds = plan.Instances
+        .Where(i => i.Role == "node")
+        .SelectMany(i => i.Services)
+        .Where(s => s.Key == "vmsfs")
+        .Select(s => s.AppId)
+        .Where(id => !string.IsNullOrWhiteSpace(id))
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+        .ToList();
+      if (!string.IsNullOrWhiteSpace(forwardAppId) && remoteFsAppIds.Count > 0)
+      {
+        env["VMS_LINK_FORWARD_APP_ID"] = forwardAppId;
+        env["VMS_LINK_REMOTE_APP_IDS"] = string.Join(',', remoteFsAppIds);
+      }
+    }
 
     var dbKeys = ServiceMaterializer.DatabaseKeysFor(service.Key)
       .Where(instance.Databases.ContainsKey).ToList();
