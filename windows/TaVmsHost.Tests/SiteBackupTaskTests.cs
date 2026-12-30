@@ -386,6 +386,14 @@ public sealed class SiteBackupTaskTests : IDisposable
         ('cc5', 'k3', 'secret', 'generated-secret');
       """);
 
+    var ownConfig = Path.Combine(srcRoot, "installations", "src-site", "infrastructure", "config");
+    Directory.CreateDirectory(ownConfig);
+    File.WriteAllText(Path.Combine(ownConfig, "local.env"), "LOCAL=1\n");
+    var otherConfig = Path.Combine(srcRoot, "installations", "other-site", "infrastructure", "config");
+    Directory.CreateDirectory(otherConfig);
+    File.WriteAllText(Path.Combine(srcRoot, "installations", "other-site", "manifest.json"), "{}");
+    File.WriteAllText(Path.Combine(otherConfig, "other.env"), "OTHER=1\n");
+
     var targetDir = Path.Combine(_work, "backups");
     // A realm write racing the export: the task's PostgreSQL snapshot keeps the dump and its
     // summary at the same point, so the live write is absent from the bundle and restore matches.
@@ -429,6 +437,8 @@ public sealed class SiteBackupTaskTests : IDisposable
     Assert.Contains(content.Manifest.Parts, p => p.Name == "db/keycloak.sql");
     Assert.Contains(content.Manifest.Parts, p => p.Name == "metadata/realm-summary.json");
     Assert.Contains(content.Manifest.Parts, p => p.Name == "metadata/verification.json");
+    Assert.Contains(content.Manifest.Parts, p => p.Name.EndsWith("local.env", StringComparison.Ordinal));
+    Assert.DoesNotContain(content.Manifest.Parts, p => p.Name.Contains("other.env", StringComparison.Ordinal));
     Assert.Contains(content.Manifest.Parts, p => p.Kind == "secret" && p.Name.Contains("db-cfg.password"));
     Assert.DoesNotContain(content.Manifest.Parts, p => p.Name.EndsWith("backup-recovery.key", StringComparison.Ordinal));
     Assert.Contains(content.Manifest.RecoveryJournal, e => e.Action == "bundle-created" && e.Success);

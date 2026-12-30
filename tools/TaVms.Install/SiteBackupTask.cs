@@ -186,7 +186,7 @@ public static class SiteBackupTask
       if (File.Exists(publishedPath))
         return VerifyExistingBundle(publishedPath, recoveryKey, siteId, periodKey, dbTargets);
 
-      if (EnsureFreeSpace(fullRoot, site, host, port, dbTargets, targetDir, env) is { } spaceProblem)
+      if (EnsureFreeSpace(fullRoot, installationId, site, host, port, dbTargets, targetDir, env) is { } spaceProblem)
         return new BackupCommandResult(false, "", spaceProblem);
       Directory.CreateDirectory(targetDir);
       CleanupStaleOwnTemps(targetDir);
@@ -255,7 +255,7 @@ public static class SiteBackupTask
 
       // Settings and closed secrets: the deployed configuration is part of the backup, but the
       // recovery key that decrypts this bundle is never stored inside it.
-      AddSettingsParts(fullRoot, site, parts);
+      AddSettingsParts(fullRoot, installationId, site, parts);
 
       var manifestPath = Path.Combine(fullRoot, "installations", installationId, "manifest.json");
       parts.Add(BackupInputPart.FromFile("metadata/manifest.json", "metadata", null, manifestPath));
@@ -1031,7 +1031,7 @@ public static class SiteBackupTask
       var host = env("TAVMS_BACKUP_POSTGRES_HOST") ?? "127.0.0.1";
       var port = PostgresPort(manifest, resources, env);
       var fullTarget = Path.GetFullPath(target);
-      if (EnsureFreeSpace(fullRoot, site, host, port, dbTargets, fullTarget, env) is { } spaceProblem)
+      if (EnsureFreeSpace(fullRoot, installationId, site, host, port, dbTargets, fullTarget, env) is { } spaceProblem)
         return new VerifyTargetCommandResult(false, spaceProblem);
       try
       {
@@ -1135,14 +1135,14 @@ public static class SiteBackupTask
   }
 
   private static string? EnsureFreeSpace(
-    string root, ManifestInstance site, string host, int port,
+    string root, string installationId, ManifestInstance site, string host, int port,
     List<DatabaseTarget> dbTargets, string targetDir, Func<string, string?> env)
   {
     _ = env;
     long required = MinimumFreeSpaceFloorBytes;
     try
     {
-      var settingsBytes = EstimateSettingsBytes(root, site);
+      var settingsBytes = EstimateSettingsBytes(root, installationId, site);
       var dbBytes = EstimateDatabaseBytes(host, port, dbTargets);
       if (dbBytes >= 0)
         required = Math.Max((dbBytes + settingsBytes) * 2, MinimumFreeSpaceFloorBytes);
@@ -1198,7 +1198,7 @@ public static class SiteBackupTask
     return total;
   }
 
-  private static long EstimateSettingsBytes(string root, ManifestInstance site)
+  private static long EstimateSettingsBytes(string root, string installationId, ManifestInstance site)
   {
     var slot = site.Slot ?? throw new ManifestException("site has no slot");
     long total = 0;
@@ -1216,40 +1216,23 @@ public static class SiteBackupTask
     Add($"instances/{slot}/dapr/components");
     Add($"instances/{slot}/secrets",
       name => string.Equals(name, RecoveryKeyFileName, StringComparison.OrdinalIgnoreCase));
-    var installationsDir = Path.Combine(root, "installations");
-    if (Directory.Exists(installationsDir))
-    {
-      foreach (var dir in Directory.EnumerateDirectories(installationsDir))
-      {
-        var config = Path.Combine(dir, "infrastructure", "config");
-        if (File.Exists(Path.Combine(dir, "manifest.json")) && Directory.Exists(config))
-          Add(Path.GetRelativePath(root, config).Replace('\\', '/'));
-      }
-    }
+    // Only this installation's infrastructure config: the task has execute-only traversal on
+    // installations/ and cannot (and must not) list sibling installations.
+    Add($"installations/{installationId}/infrastructure/config");
     return total;
   }
 
-  private static void AddSettingsParts(string root, ManifestInstance site, List<BackupInputPart> parts)
+  private static void AddSettingsParts(
+    string root, string installationId, ManifestInstance site, List<BackupInputPart> parts)
   {
     var slot = site.Slot ?? throw new ManifestException("site has no slot");
     AddDir(root, $"instances/{slot}/config", "settings", parts);
     AddDir(root, $"instances/{slot}/dapr/components", "settings", parts);
     AddDir(root, $"instances/{slot}/secrets", "secret", parts,
       skip: name => string.Equals(name, RecoveryKeyFileName, StringComparison.OrdinalIgnoreCase));
-    // Infrastructure configuration (postgres/rabbit tuning) if materialized under the root.
-    var installationsDir = Path.Combine(root, "installations");
-    if (Directory.Exists(installationsDir))
-    {
-      foreach (var dir in Directory.EnumerateDirectories(installationsDir))
-      {
-        var config = Path.Combine(dir, "infrastructure", "config");
-        if (File.Exists(Path.Combine(dir, "manifest.json")) && Directory.Exists(config))
-        {
-          var rel = Path.GetRelativePath(root, config).Replace('\\', '/');
-          AddDir(root, rel, "settings", parts);
-        }
-      }
-    }
+    // Only this installation's infrastructure configuration: the backup task has execute-only
+    // traversal on installations/ and cannot list it; it must never pick up a sibling install.
+    AddDir(root, $"installations/{installationId}/infrastructure/config", "settings", parts);
   }
 
   private static void AddDir(
