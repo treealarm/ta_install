@@ -260,6 +260,14 @@ try
         files = renderer.Render(planResult.Plan, context);
         foreach (var file in files)
         {
+          // The renderer output carries only the placeholder-bearing realm template; --apply
+          // writes the deployed realm with the generated administrator secret right after.
+          // Writing the placeholder over an already deployed realm would replace the file (and
+          // its owner) on every render, locking the Keycloak service and backup task out.
+          if (platform != "kubernetes" &&
+              file.RelativePath.StartsWith("instances/", StringComparison.Ordinal) &&
+              file.RelativePath.EndsWith("/config/keycloak-realm.json", StringComparison.Ordinal))
+            continue;
           InstallationApplier.EnsureInstallationOwnsPath(planResult.Plan, registry, file.RelativePath);
           new SecretStore(outDir).WriteFile(file.RelativePath, file.Content,
             secret: platform == "kubernetes" || file.RelativePath.StartsWith("instances/", StringComparison.Ordinal) &&

@@ -134,6 +134,17 @@ grep -q 'import --optimized --file' "$WORK/root/instances/$SITE/systemd/tavms-$S
   && ok "per-slot Keycloak realm import is guarded, optimized and runs once" || fail "Keycloak unit does not import its realm with --optimized"
 grep -q "\"realm\": \"tavms-$SITE\"" "$WORK/root/instances/$SITE/config/keycloak-realm.json" \
   && ok "site Keycloak realm file carries the slot's realm" || fail "Keycloak realm was not rendered for the slot"
+REALM_FILE="$WORK/root/instances/$SITE/config/keycloak-realm.json"
+REALM_ADMIN=$(cat "$WORK/root/instances/$SITE/secrets/keycloak-realm-admin.password")
+grep -q "$REALM_ADMIN" "$REALM_FILE" \
+  && ok "site Keycloak realm file carries the generated realm administrator secret" \
+  || fail "Keycloak realm file lacks the generated administrator secret"
+REALM_INODE=$(stat -c %i "$REALM_FILE")
+"${CLI[@]}" render "$WORK/standalone.json" --registry "$TAVMS_REGISTRY_DIR" --root "$WORK/root" \
+  --host host --platform systemd --apply --base-env .env --assets init_files >/dev/null
+[[ $(stat -c %i "$REALM_FILE") == "$REALM_INODE" ]] && grep -q "$REALM_ADMIN" "$REALM_FILE" \
+  && ok "repeat render --apply keeps the deployed Keycloak realm file in place" \
+  || fail "repeat render --apply rewrote the deployed Keycloak realm file"
 cat "$WORK/root/instances/$SITE/systemd/firewall.nft" | grep -q "meta skuid != \"$SITE_USER\"" \
   && ok "nftables output chain restricts the slot's loopback ports to its user" \
   || fail "nftables rules do not name the slot user"
