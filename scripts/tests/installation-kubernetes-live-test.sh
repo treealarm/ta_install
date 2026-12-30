@@ -92,7 +92,7 @@ ok "local service images built"
 
 load_image() {
   local image=$1
-  if minikube image ls --profile "$PROFILE" 2>/dev/null | grep -qx "$image"; then return 0; fi
+  if minikube image ls --profile "$PROFILE" 2>/dev/null | grep -q "/${image}$"; then return 0; fi
   minikube image load "$image" --profile "$PROFILE" >/dev/null
 }
 load_image treealarm/vmscfg:latest
