@@ -68,6 +68,19 @@ public sealed class PlatformRenderTests
   }
 
   [Fact]
+  public void MediaMtx_rtp_port_is_even_and_rtcp_is_the_next_port()
+  {
+    var plan = Plan("named-nodes");
+    foreach (var node in plan.Instances.Where(i => i.MediaMtx))
+    {
+      var rtp = node.Ports["mediamtx.rtp-udp"];
+      var rtcp = node.Ports["mediamtx.rtcp-udp"];
+      Assert.Equal(0, rtp % 2);
+      Assert.Equal(rtp + 1, rtcp);
+    }
+  }
+
+  [Fact]
   public void Infrastructure_limits_are_explicit_in_every_platform_render()
   {
     var plan = Plan("standalone");

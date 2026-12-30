@@ -186,6 +186,9 @@ internal sealed class Supervisor(StackConfig config, ILogger<Supervisor> log) : 
       RedirectStandardError = true,
     };
     psi.ArgumentList.Add("import");
+    // The staged Keycloak is built once (Build-Stage.ps1); rebuilding during the import would
+    // write into the shared installation prefix instead of using that build.
+    psi.ArgumentList.Add("--optimized");
     psi.ArgumentList.Add("--file");
     psi.ArgumentList.Add(slot.KeycloakRealmPath);
     foreach (var (key, value) in spec.Env) psi.Environment[key] = value;

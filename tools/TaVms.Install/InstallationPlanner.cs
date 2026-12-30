@@ -480,15 +480,18 @@ public static class InstallationPlanner
       requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 1, false)); // placement grpc
       requiredOffsets.Add((ResourcePlanner.PlacementHealthzOffset, false));
       requiredOffsets.Add((ResourcePlanner.PlacementMetricsOffset, false));
+      requiredOffsets.Add((ResourcePlanner.PlacementRaftOffset, false));
     }
     if (role == "node" && mediaMtx)
     {
       requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 2, false)); // rtsp
       requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 3, false)); // webrtc
       requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 4, false)); // api
-      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 5, true)); // rtp udp
-      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 6, true)); // rtcp udp
-      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 7, true)); // ice udp
+      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 5, true)); // ice udp
+      // MediaMTX requires the RTP port to be even and pairs RTCP as the next port; blocks start
+      // even and are 256 wide, so even offsets +6/+7 always give an even/odd pair.
+      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 6, true)); // rtp udp
+      requiredOffsets.Add((ResourcePlanner.InstanceInfraOffset + 7, true)); // rtcp udp
     }
 
     var blockBase = FindFreeBlock(overlay, requiredOffsets, key, portPolicy, checkHostPorts);
@@ -513,15 +516,16 @@ public static class InstallationPlanner
       ports["placement.grpc"] = blockBase + ResourcePlanner.InstanceInfraOffset + 1;
       ports["placement.healthz"] = blockBase + ResourcePlanner.PlacementHealthzOffset;
       ports["placement.metrics"] = blockBase + ResourcePlanner.PlacementMetricsOffset;
+      ports["placement.raft"] = blockBase + ResourcePlanner.PlacementRaftOffset;
     }
     if (role == "node" && mediaMtx)
     {
       ports["mediamtx.rtsp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 2;
       ports["mediamtx.webrtc"] = blockBase + ResourcePlanner.InstanceInfraOffset + 3;
       ports["mediamtx.api"] = blockBase + ResourcePlanner.InstanceInfraOffset + 4;
-      ports["mediamtx.rtp-udp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 5;
-      ports["mediamtx.rtcp-udp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 6;
-      ports["mediamtx.ice-udp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 7;
+      ports["mediamtx.ice-udp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 5;
+      ports["mediamtx.rtp-udp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 6;
+      ports["mediamtx.rtcp-udp"] = blockBase + ResourcePlanner.InstanceInfraOffset + 7;
     }
     foreach (var (portKey, port) in ports)
     {

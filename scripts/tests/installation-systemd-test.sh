@@ -130,13 +130,25 @@ grep -q "SupplementaryGroups=$BACKUP_USER" "$WORK/root/instances/$SITE/systemd/t
   && ok "node slot has no backup task" || fail "node unexpectedly has backup task files"
 check "site has Keycloak unit and node has MediaMTX unit" bash -c \
   "test -f '$WORK/root/instances/$SITE/systemd/tavms-$SITE-keycloak.service' && test -f '$WORK/root/instances/$NODE/systemd/tavms-$NODE-mediamtx.service'"
-grep -q 'import --file' "$WORK/root/instances/$SITE/systemd/tavms-$SITE-keycloak.service" \
-  && ok "per-slot Keycloak realm import is guarded and runs once" || fail "Keycloak unit does not import its realm"
+grep -q 'import --optimized --file' "$WORK/root/instances/$SITE/systemd/tavms-$SITE-keycloak.service" \
+  && ok "per-slot Keycloak realm import is guarded, optimized and runs once" || fail "Keycloak unit does not import its realm with --optimized"
 grep -q "\"realm\": \"tavms-$SITE\"" "$WORK/root/instances/$SITE/config/keycloak-realm.json" \
   && ok "site Keycloak realm file carries the slot's realm" || fail "Keycloak realm was not rendered for the slot"
 cat "$WORK/root/instances/$SITE/systemd/firewall.nft" | grep -q "meta skuid != \"$SITE_USER\"" \
   && ok "nftables output chain restricts the slot's loopback ports to its user" \
   || fail "nftables rules do not name the slot user"
+grep -q 'iifname != "lo" tcp dport' "$WORK/root/instances/$NODE/systemd/firewall.nft" \
+  && ok "nftables input chain blocks contour-internal ports from outside" \
+  || fail "nftables rules do not block internal ports from non-loopback"
+NODE_RAFT=$(jq -r --arg s "$NODE" '.instances[]|select(.slot==$s)|.resources.ports["placement.raft"]' "$M")
+grep -q -- "--initial-cluster dapr-placement-0=127.0.0.1:$NODE_RAFT" \
+  "$WORK/root/instances/$NODE/systemd/tavms-$NODE-placement.service" \
+  && ok "node placement uses its own planned raft port" \
+  || fail "node placement unit lacks its own --initial-cluster raft port"
+grep -q " $NODE_RAFT " "$WORK/root/instances/$NODE/systemd/firewall.nft" || \
+  grep -q " $NODE_RAFT }" "$WORK/root/instances/$NODE/systemd/firewall.nft" \
+  && ok "node firewall covers the placement raft port" \
+  || fail "node firewall lacks the placement raft port"
 for slot in "$SITE" "$NODE"; do
   grep -q "useradd --system" "$WORK/root/instances/$slot/systemd/install.sh" \
     && ok "slot $slot install script creates its system user" || fail "install.sh misses useradd"

@@ -32,6 +32,7 @@ internal static class SlotIsolation
       ownPorts.Add(placement);
       ownPorts.Add(plan.Ports["placement.healthz"]);
       ownPorts.Add(plan.Ports["placement.metrics"]);
+      ownPorts.Add(plan.Ports["placement.raft"]);
     }
     if (plan.Ports.TryGetValue("keycloak.http", out var keycloak)) ownPorts.Add(keycloak);
     if (plan.MediaMtx)

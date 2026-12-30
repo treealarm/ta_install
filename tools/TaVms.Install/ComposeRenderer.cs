@@ -461,6 +461,7 @@ public sealed class ComposeRenderer : IPlatformRenderer
       "-healthz-listen-address", "127.0.0.1",
       "-metrics-port", instance.Ports["placement.metrics"].ToString(),
       "-metrics-listen-address", "127.0.0.1",
+      "-initial-cluster", $"dapr-placement-0=127.0.0.1:{instance.Ports["placement.raft"]}",
     };
     foreach (var part in command)
       lines.Add($"      - {PlatformRenderers.Quote(part)}");
