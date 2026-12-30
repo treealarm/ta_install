@@ -252,6 +252,27 @@ public sealed class KubernetesRenderTests
         + KubernetesRenderer.InfraNamespace(plan.InstallationId) + "' that is not rendered");
   }
 
+  [Theory]
+  [InlineData(StandaloneFixture)]
+  [InlineData(NamedNodesFixture)]
+  public void Every_rendered_deployment_container_uses_the_local_image_when_present(string fixture)
+  {
+    var files = Render(fixture, out _);
+    foreach (var file in files)
+    {
+      foreach (var doc in file.Content.Split("\n---\n"))
+      {
+        if (!doc.Contains(DeploymentKind, StringComparison.Ordinal)) continue;
+        var lines = doc.Split('\n');
+        var images = lines.Count(line => line.TrimStart().StartsWith("image:", StringComparison.Ordinal));
+        var policies = lines.Count(line => line.TrimStart().StartsWith("imagePullPolicy:", StringComparison.Ordinal));
+        Assert.True(images > 0, file.RelativePath);
+        Assert.Equal(images, policies);
+        Assert.Contains("imagePullPolicy: IfNotPresent", doc);
+      }
+    }
+  }
+
   [Fact]
   public void Kubernetes_validator_rejects_a_volume_name_missing_from_a_mount_and_a_deployment_selector_mismatch()
   {

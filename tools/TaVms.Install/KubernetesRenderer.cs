@@ -306,6 +306,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     sb.AppendLine("      containers:");
     sb.AppendLine($"      - name: {service.Key}");
     sb.AppendLine($"        image: {platform.Image}");
+    sb.AppendLine("        imagePullPolicy: IfNotPresent");
     sb.AppendLine("        ports:");
     sb.AppendLine($"        - name: app");
     sb.AppendLine($"          containerPort: {appPort}");
@@ -363,6 +364,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
             containers:
             - name: keycloak
               image: quay.io/keycloak/keycloak:latest
+              imagePullPolicy: IfNotPresent
               args: ["start", "--import-realm"]
               ports:
               - name: http
@@ -419,6 +421,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     sb.AppendLine("      containers:");
     sb.AppendLine("      - name: mediamtx");
     sb.AppendLine("        image: bluenviron/mediamtx:latest");
+    sb.AppendLine("        imagePullPolicy: IfNotPresent");
     sb.AppendLine("        ports:");
     foreach (var (portName, port, protocol) in ports)
     {
@@ -512,6 +515,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     sb.AppendLine("      containers:");
     sb.AppendLine("      - name: placement");
     sb.AppendLine("        image: daprio/dapr:latest");
+    sb.AppendLine("        imagePullPolicy: IfNotPresent");
     sb.AppendLine("        command: [" + string.Join(", ", args.Select(PlatformRenderers.Quote)) + "]");
     sb.AppendLine("        ports:");
     sb.AppendLine("        - name: grpc");
@@ -744,6 +748,7 @@ public sealed partial class KubernetesRenderer : IPlatformRenderer
     sb.AppendLine("      containers:");
     sb.AppendLine("      - name: " + name);
     sb.AppendLine($"        image: {image}");
+    sb.AppendLine("        imagePullPolicy: IfNotPresent");
     sb.AppendLine("        ports:");
     sb.AppendLine("        - containerPort: " + containerPort);
     if (extraPorts is not null)
