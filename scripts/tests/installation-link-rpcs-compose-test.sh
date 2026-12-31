@@ -119,10 +119,27 @@ cat > "$FX/link-fixture.json" <<'EOF'
   }
 }
 EOF
+# Test provisioning of the node configuration key pair until 47h adds join: the private key
+# belongs to the Node's local VmsCfg (VMS_NODE_CONFIG_PRIVATE_KEY_FILE), the paired public key
+# is stored on the Site's link_membership row so its artifacts can be encrypted for this node.
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+  -out "$FX/node-config.key" >/dev/null 2>&1
+openssl pkey -in "$FX/node-config.key" -pubout -out "$FX/node-config.pub" >/dev/null 2>&1
 
 "${CLI[@]}" render "$WORK/link.json" --registry "$TAVMS_REGISTRY_DIR" --root "$WORK/root" \
   --host host --platform compose --apply --base-env .env --assets init_files \
   --link-fixture "$FX" >/dev/null
+
+NODE_CONFIG_KEY_DIR="$WORK/root/instances/$NODE/data"
+NODE_CONFIG_KEY_HOST="$NODE_CONFIG_KEY_DIR/node-config.key"
+NODE_CONFIG_KEY_IN_CONTAINER="/var/lib/ta-vms/data/node-config.key"
+mkdir -p "$NODE_CONFIG_KEY_DIR"
+cp "$FX/node-config.key" "$NODE_CONFIG_KEY_HOST"
+chmod 600 "$NODE_CONFIG_KEY_HOST"
+printf 'VMS_NODE_CONFIG_PRIVATE_KEY_FILE=%s\n' "$NODE_CONFIG_KEY_IN_CONTAINER" \
+  >> "$WORK/root/instances/$NODE/config/vmscfg.env"
+chmod 600 "$WORK/root/instances/$NODE/config/vmscfg.env"
+NODE_CONFIG_PUB=$(cat "$FX/node-config.pub")
 
 # Provision tool requires the manifest path; use the same declaration file as compose-test.
 PG=$(jq -r '.resources.ports.postgres' "$M")
@@ -210,7 +227,7 @@ NODE_CFG_DB=$(jq -r --arg s "$NODE" '.instances[]|select(.slot==$s)|.resources.d
 docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" up -d "vmscfg" "vmscfg-dapr" >/dev/null
 docker compose -p "$NODE_PROJECT" -f "$NODE_COMPOSE" up -d "vmscfg" "vmscfg-dapr" >/dev/null
 seed_link_membership() {
-  local db=$1 ready=0
+  local db=$1 recipient_public_key=${2:-} ready=0
   for _ in $(seq 1 60); do
     if PGPASSWORD="$PGPASS" psql -h 127.0.0.1 -p "$PG" -U postgres -d "$db" -tAc \
       "SELECT to_regclass('public.link_membership') IS NOT NULL" 2>/dev/null | grep -q t; then
@@ -220,13 +237,15 @@ seed_link_membership() {
     sleep 1
   done
   [[ $ready == 1 ]] || fail "vmscfg did not migrate $db (no link_membership table)"
+  local public_key_sql=${recipient_public_key//\'/\'\'}
   PGPASSWORD="$PGPASS" psql -h 127.0.0.1 -p "$PG" -U postgres -d "$db" -v ON_ERROR_STOP=1 -c \
-    "INSERT INTO link_membership (authority_id, member_id, membership_id, link_id, active)
-     VALUES ('site-1', 'vms', 'membership-main-1', 'link-main-1', true)
+    "INSERT INTO link_membership (authority_id, member_id, membership_id, link_id, active, recipient_public_key)
+     VALUES ('site-1', 'vms', 'membership-main-1', 'link-main-1', true, '${public_key_sql}')
      ON CONFLICT (authority_id, member_id, membership_id)
-     DO UPDATE SET link_id = EXCLUDED.link_id, active = true;" >/dev/null
+     DO UPDATE SET link_id = EXCLUDED.link_id, active = true,
+                   recipient_public_key = EXCLUDED.recipient_public_key;" >/dev/null
 }
-seed_link_membership "$SITE_CFG_DB"
+seed_link_membership "$SITE_CFG_DB" "$NODE_CONFIG_PUB"
 seed_link_membership "$NODE_CFG_DB"
 # A registered Site node row and a test-provisioned applied Node state with one consumer report:
 # the Node singleton's first hello carries this state to the Site VmsCfg, which stores it for the
