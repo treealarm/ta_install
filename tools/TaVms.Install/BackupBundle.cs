@@ -14,16 +14,35 @@ public sealed class BackupPart
   public string Sha256 { get; set; } = "";
 }
 
+/// <summary>One Node owner's consistency checkpoint and, when that owner changed during the
+/// export, how its journal tail covers the interval between the snapshot and the coordinated
+/// final mark.</summary>
+public sealed class BackupOwnerMark
+{
+  public string Owner { get; set; } = "";
+  /// <summary>snapshot (must not change during export), journal (tail part replays after the
+  /// snapshot) or replaceable (state whose later value is not part of the backup contract).</summary>
+  public string Kind { get; set; } = "";
+  public bool Coordinated { get; set; }
+  public string SnapshotMark { get; set; } = "";
+  public string FinalMark { get; set; } = "";
+  public string Detail { get; set; } = "";
+}
+
 public sealed class BackupConsistencyMarks
 {
   public bool Complete { get; set; }
   /// <summary>The scheduler proved the shared maintenance barrier for this export; a bundle
-  /// without that proof is never marked consistent.</summary>
+  /// without that proof is never marked consistent. Site bundles only: a Node has no Site
+  /// maintenance pause and proves consistency through its own owners' marks instead.</summary>
   public bool BarrierConfirmed { get; set; }
   public string BarrierAttemptId { get; set; } = "";
   public ulong BarrierVersion { get; set; }
   public string Source { get; set; } = "site";
   public string SiteIdSource { get; set; } = "ta_cfg.deployment.site_id";
+  /// <summary>True only for a Node bundle whose every owner reported a coordinated mark.</summary>
+  public bool OwnersCoordinated { get; set; }
+  public List<BackupOwnerMark> OwnerMarks { get; set; } = [];
   public DateTime StartedAtUtc { get; set; }
   public DateTime FinishedAtUtc { get; set; }
 }
@@ -39,7 +58,10 @@ public sealed class RecoveryJournalEntry
 public sealed class BackupManifest
 {
   public int FormatVersion { get; set; } = 1;
-  /// <summary>The site_id of the owner; recovery never derives it from a path or address.</summary>
+  /// <summary>site or node: which identity and layout the bundle belongs to.</summary>
+  public string OwnerKind { get; set; } = "site";
+  /// <summary>The site_id (site) or server_id (node) of the owner; recovery never derives it
+  /// from a path or address.</summary>
   public string OwnerId { get; set; } = "";
   public string SiteId { get; set; } = "";
   public string InstallationId { get; set; } = "";
@@ -121,6 +143,7 @@ public static class BackupBundle
     public int FormatVersion { get; set; } = BackupBundle.FormatVersion;
     public string Algorithm { get; set; } = "AES-256-GCM";
     public int ChunkSize { get; set; } = DefaultChunkSize;
+    public string OwnerKind { get; set; } = "site";
     public string OwnerId { get; set; } = "";
     public string SiteId { get; set; } = "";
     public string InstallationId { get; set; } = "";
@@ -136,11 +159,18 @@ public static class BackupBundle
   {
     ArgumentNullException.ThrowIfNull(path);
     ValidateKey(recoveryKey);
-    if (string.IsNullOrWhiteSpace(manifest.OwnerId) || string.IsNullOrWhiteSpace(manifest.SiteId))
+    if (string.IsNullOrWhiteSpace(manifest.OwnerId))
+      throw new ManifestException("backup bundle requires a non-empty owner id");
+    if (manifest.OwnerKind == "node")
+    {
+      if (string.IsNullOrWhiteSpace(manifest.InstallationId))
+        throw new ManifestException("a node backup bundle requires an installation id");
+    }
+    else if (string.IsNullOrWhiteSpace(manifest.SiteId))
       throw new ManifestException("backup bundle requires a non-empty owner id and site id");
     if (string.IsNullOrWhiteSpace(manifest.PeriodKey))
       throw new ManifestException("backup bundle requires a period key");
-    ValidateConsistency(manifest.Consistency, forWrite: true);
+    ValidateConsistency(manifest.Consistency, forWrite: true, manifest.OwnerKind);
 
     var fullPath = Path.GetFullPath(path);
     if (File.Exists(fullPath))
@@ -154,6 +184,7 @@ public static class BackupBundle
     {
       FormatVersion = FormatVersion,
       ChunkSize = DefaultChunkSize,
+      OwnerKind = manifest.OwnerKind,
       OwnerId = manifest.OwnerId,
       SiteId = manifest.SiteId,
       InstallationId = manifest.InstallationId,
@@ -220,13 +251,28 @@ public static class BackupBundle
     }
   }
 
-  internal static void ValidateConsistency(BackupConsistencyMarks consistency, bool forWrite)
+  internal static void ValidateConsistency(
+    BackupConsistencyMarks consistency, bool forWrite, string ownerKind = "site")
   {
     if (!consistency.Complete)
     {
       if (forWrite)
         throw new ManifestException("an incomplete backup bundle is never written as successful");
       throw new InvalidDataException("backup bundle manifest marks the bundle incomplete");
+    }
+    if (string.Equals(ownerKind, "node", StringComparison.Ordinal))
+    {
+      // A Node has no Site maintenance pause: its slice is consistent only when every backed-up
+      // owner reported a coordinated checkpoint (and, where needed, a complete journal tail).
+      if (!consistency.OwnersCoordinated || consistency.OwnerMarks.Count == 0 ||
+          consistency.OwnerMarks.Any(m =>
+            string.IsNullOrWhiteSpace(m.Owner) || !m.Coordinated || string.IsNullOrWhiteSpace(m.Kind)))
+      {
+        if (forWrite)
+          throw new ManifestException("a node backup bundle without coordinated owner marks is never written as successful");
+        throw new InvalidDataException("node backup bundle consistency mark lacks coordinated owner marks");
+      }
+      return;
     }
     if (!consistency.BarrierConfirmed ||
         string.IsNullOrWhiteSpace(consistency.BarrierAttemptId) ||
@@ -649,7 +695,11 @@ public sealed class BackupBundleReader : IDisposable
     }
     if (manifest.FormatVersion != BackupBundle.FormatVersion)
       throw new InvalidDataException($"unsupported backup manifest version {manifest.FormatVersion}");
-    BackupBundle.ValidateConsistency(manifest.Consistency, forWrite: false);
+    if (!string.Equals(manifest.OwnerKind, string.IsNullOrEmpty(header.OwnerKind) ? "site" : header.OwnerKind, StringComparison.Ordinal))
+      throw new InvalidDataException("backup bundle header and manifest disagree on the owner kind");
+    if (manifest.OwnerKind is not ("site" or "node"))
+      throw new InvalidDataException($"backup bundle names an unsupported owner kind '{manifest.OwnerKind}'");
+    BackupBundle.ValidateConsistency(manifest.Consistency, forWrite: false, manifest.OwnerKind);
     if (manifest.OwnerId != header.OwnerId || manifest.SiteId != header.SiteId ||
         manifest.PeriodKey != header.PeriodKey || manifest.InstallationId != header.InstallationId)
       throw new InvalidDataException("backup bundle header and manifest disagree on owner or period");

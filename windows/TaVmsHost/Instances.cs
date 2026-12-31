@@ -2,15 +2,22 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using TaVms.Install;
 
 namespace TaVmsHost;
 
 // Administrator-defined integration instances placed on this machine (ta_vms, Integration
-// instances plan, stage 3). The definition and its placement live in VmsCfg and are read through
-// the local web; this command makes the supervisor's process list match them.
+// instances plan, stage 3). The definition and its placement live in VmsCfg. On a Node this
+// command reads the protected local export of the verified assignment written by the Node's
+// VmsCfg (data\node-config\process-assignment.json, or --assignment-file): no web, token or
+// administrator login is involved. A legacy Node without that export, the core and standalone
+// installations still read the definitions through the local web. In both cases the export names
+// only integration ids, app ids and desired states; the adapter registry below decides the image,
+// executable, protocol and port variable, so no path, command or image is taken from the snapshot.
 //
-//   TaVmsHost instances apply [--no-restart] [--definitions-file <file>]
+//   TaVmsHost instances apply [--no-restart] [--assignment-file <file>] [--definitions-file <file>]
 //
 // What it writes, and what reads it:
 //   config\instances\adapters.json             which image / exe an integration runs as
@@ -33,6 +40,22 @@ internal static class Instances
   private const int PortsLimit = 32768;
   private const int PortBlock = 5;
   private const string Bacnet = "bacnet";
+  private const string AssignmentDirectory = "node-config";
+  private const string AssignmentFileName = "process-assignment.json";
+  private const int MaxAssignmentBytes = 1024 * 1024;
+
+  private static readonly Regex IdentifierPattern =
+    new("^[a-z][a-z0-9._-]*$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+  private static readonly Regex Sha256Pattern =
+    new("^[0-9a-f]{64}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+  private static readonly JsonSerializerOptions ExportJson = new()
+  {
+    PropertyNameCaseInsensitive = false,
+    UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+    ReadCommentHandling = JsonCommentHandling.Disallow,
+    AllowTrailingCommas = false,
+  };
 
   private static string AdaptersPath(string home) => Path.Combine(home, "config", "instances", "adapters.json");
 
@@ -69,20 +92,38 @@ internal static class Instances
 
   private sealed record Definition(string IntegrationId, string AppId, string DesiredState);
 
+  private sealed record AssignmentExport(
+    [property: JsonPropertyName("formatVersion")] int? FormatVersion,
+    [property: JsonPropertyName("serverId")] string? ServerId,
+    [property: JsonPropertyName("generation")] long? Generation,
+    [property: JsonPropertyName("sha256")] string? Sha256,
+    [property: JsonPropertyName("instances")] IReadOnlyList<AssignmentInstance>? Instances);
+
+  private sealed record AssignmentInstance(
+    [property: JsonPropertyName("integrationId")] string? IntegrationId,
+    [property: JsonPropertyName("appId")] string? AppId,
+    [property: JsonPropertyName("desiredState")] string? DesiredState);
+
   private sealed record Ports(int App, int DaprHttp, int DaprGrpc, int DaprInternal, int Metrics)
   {
     public IEnumerable<int> All => [App, DaprHttp, DaprGrpc, DaprInternal, Metrics];
   }
 
   public static async Task<int> ApplyAsync(
-    StackConfig config, string? definitionsFile, bool restart, TextWriter output)
+    StackConfig config, string? definitionsFile, bool restart, TextWriter output,
+    string? assignmentFile = null)
   {
     var node = DeploymentNode(config);
     var adapters = LoadAdapters(config.Home);
+    var exportPath = definitionsFile is null
+      ? ResolveAssignmentExport(config, assignmentFile)
+      : null;
+    var useExport = exportPath is not null;
     using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
-    var token = await TokenAsync(config, http);
+    var token = useExport ? null : await TokenAsync(config, http);
 
-    var definitions = await DefinitionsAsync(config, http, token, node, definitionsFile);
+    var definitions = await DefinitionsAsync(
+      config, http, token, node, definitionsFile, exportPath);
     var running = definitions.Where(d => d.DesiredState == "running").ToArray();
 
     // An adapter with one local context (BACnet/IP and its fixed UDP port) runs once per machine.
@@ -105,7 +146,7 @@ internal static class Instances
     {
       foreach (var definition in running)
       {
-        await EnsureTokenAsync(config, http, token, definition.AppId);
+        await EnsureTokenAsync(config, http, token, definition.AppId, allowWeb: !useExport);
         WriteSidecarConfig(config, definition.AppId, ports[definition.AppId].DaprHttp);
       }
     }
@@ -185,14 +226,117 @@ internal static class Instances
           "add its image, exe, protocol and port_env before defining an instance of it");
 
 
+  // A Node's local VmsCfg writes the protected verified process assignment export beneath the
+  // instance's data directory. --assignment-file or TAVMS_NODE_ASSIGNMENT_FILE names it
+  // explicitly; a rendered Node profile requires it, while a legacy Node keeps the old web path
+  // until an export exists or a rendered profile is declared.
+  private static string? ResolveAssignmentExport(StackConfig config, string? assignmentFile)
+  {
+    if (assignmentFile is not null)
+    {
+      if (config.Role != Role.Node)
+        throw new InvalidOperationException(
+          $"--assignment-file is only for a Node's verified assignment (this machine is {config.Role.Name()})");
+      return assignmentFile;
+    }
+    if (config.Role != Role.Node) return null;
+
+    var configured = config.Env.GetValueOrDefault("TAVMS_NODE_ASSIGNMENT_FILE");
+    if (!string.IsNullOrWhiteSpace(configured)) return configured;
+    var dataDirectory = config.Env.GetValueOrDefault("TAVMS_DATA_DIR");
+    if (string.IsNullOrWhiteSpace(dataDirectory)) dataDirectory = config.Data;
+    var candidate = Path.Combine(dataDirectory, AssignmentDirectory, AssignmentFileName);
+    var profile = config.Env.GetValueOrDefault("TAVMS_INSTALLATION_PROFILE");
+    if (!string.IsNullOrWhiteSpace(profile) || File.Exists(candidate)) return candidate;
+    return null;
+  }
+
+  // Reads the protected local export strictly: regular owner-only file, exact schema with no
+  // extra fields, the local deployment node name and valid definitions. Adapter images, paths,
+  // commands and configuration never come from here.
+  private static List<Definition> ReadAssignmentExport(string path, string node)
+  {
+    if (!File.Exists(path))
+      throw new InvalidOperationException(
+        $"no verified node assignment export at {path}: the Node's local VmsCfg writes it only after a verified configuration is applied (unprovisioned or corrupt nodes have none)");
+    var info = new FileInfo(path);
+    if (info.LinkTarget is not null)
+      throw new InvalidOperationException($"node assignment export {path} is a symbolic link; refusing it");
+    if ((info.Attributes & FileAttributes.Directory) != 0)
+      throw new InvalidOperationException($"node assignment export {path} is not a regular file");
+    if (info.Length <= 0 || info.Length > MaxAssignmentBytes)
+      throw new InvalidOperationException(
+        $"node assignment export {path} has an invalid size ({info.Length} bytes)");
+    if (!OperatingSystem.IsWindows())
+    {
+      var mode = File.GetUnixFileMode(path);
+      var expected = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+      if (mode != expected)
+        throw new InvalidOperationException(
+          $"node assignment export {path} must be owner-only (0600), found mode {Convert.ToString((int)mode, 8)}");
+    }
+
+    AssignmentExport? parsed;
+    try
+    {
+      parsed = JsonSerializer.Deserialize<AssignmentExport>(File.ReadAllText(path), ExportJson);
+    }
+    catch (JsonException ex)
+    {
+      throw new InvalidOperationException(
+        $"node assignment export {path} is invalid or carries unexpected fields: {ex.Message}", ex);
+    }
+    if (parsed is null)
+      throw new InvalidOperationException($"node assignment export {path} is empty");
+    if (parsed.FormatVersion is not 1)
+      throw new InvalidOperationException(
+        $"node assignment export {path} has unsupported format version {parsed.FormatVersion?.ToString() ?? "<missing>"}");
+    if (parsed.Generation is not { } generation || generation < 0)
+      throw new InvalidOperationException(
+        $"node assignment export {path} has an invalid or missing generation");
+    if (parsed.Sha256 is null || !Sha256Pattern.IsMatch(parsed.Sha256))
+      throw new InvalidOperationException(
+        $"node assignment export {path} has an invalid sha256");
+    if (!string.Equals(parsed.ServerId, node, StringComparison.Ordinal))
+      throw new InvalidOperationException(
+        $"node assignment export {path} was written for '{parsed.ServerId}', but this machine is '{node}'");
+    if (parsed.Instances is null)
+      throw new InvalidOperationException($"node assignment export {path} has no instances list");
+
+    var definitions = new List<Definition>();
+    var appIds = new HashSet<string>(StringComparer.Ordinal);
+    foreach (var instance in parsed.Instances)
+    {
+      if (instance.IntegrationId is null || !IdentifierPattern.IsMatch(instance.IntegrationId))
+        throw new InvalidOperationException(
+          $"node assignment export {path} has a malformed integration id '{instance.IntegrationId}'");
+      if (instance.AppId is null || !IdentifierPattern.IsMatch(instance.AppId))
+        throw new InvalidOperationException(
+          $"node assignment export {path} has a malformed app id '{instance.AppId}'");
+      if (instance.DesiredState is not ("running" or "stopped"))
+        throw new InvalidOperationException(
+          $"node assignment export {path} has an invalid desired state '{instance.DesiredState}'");
+      if (!appIds.Add(instance.AppId))
+        throw new InvalidOperationException(
+          $"node assignment export {path} lists app id '{instance.AppId}' twice");
+      definitions.Add(new Definition(
+        instance.IntegrationId, instance.AppId, instance.DesiredState));
+    }
+    return definitions;
+  }
+
+
   private static async Task<List<Definition>> DefinitionsAsync(
-    StackConfig config, HttpClient http, string? token, string node, string? file)
+    StackConfig config, HttpClient http, string? token, string node, string? file,
+    string? assignmentPath)
   {
     if (file is not null)
     {
       using var document = JsonDocument.Parse(await File.ReadAllTextAsync(file));
       return ReadDefinitions(document.RootElement, node, integrationId: null);
     }
+    if (assignmentPath is not null)
+      return ReadAssignmentExport(assignmentPath, node);
 
     var web = WebUrl(config);
     using var integrations = await GetArrayAsync(http, $"{web}/api/integrations", token);
@@ -258,10 +402,14 @@ internal static class Instances
 
   // The Sentry token of an instance's sidecar: the core signs it, asked through this machine's web
   // (an administrator's token). Tokens do not expire, so one already written is reused.
-  private static async Task EnsureTokenAsync(StackConfig config, HttpClient http, string? token, string appId)
+  private static async Task EnsureTokenAsync(
+    StackConfig config, HttpClient http, string? token, string appId, bool allowWeb)
   {
     var path = config.TokenPath(appId);
     if (File.Exists(path) && new FileInfo(path).Length > 0) return;
+    if (!allowWeb)
+      throw new InvalidOperationException(
+        $"the verified node assignment export carries no credentials and a Node does not call the web: sidecar token {path} is missing");
     Directory.CreateDirectory(Path.GetDirectoryName(path)!);
     using var response = await SendAsync(http, HttpMethod.Post, $"{WebUrl(config)}/api/deployment/app-token",
       token, JsonContent.Create(new { appId }));

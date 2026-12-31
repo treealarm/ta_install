@@ -237,9 +237,14 @@ the machine it is placed on, from an elevated console:
 "C:\Program Files\TreeAlarm VMS\host\TaVmsHost.exe" instances apply
 ```
 
-It reads the running definitions placed on this machine from the local web, with an
-administrator's token (`TAVMS_INSTANCES_USER` / `TAVMS_INSTANCES_PASSWORD`, or asked for; a
-standalone installation without login needs none), and writes
+On a Node it reads the protected local export of the verified assignment written by the Node's
+local VmsCfg (`data\node-config\process-assignment.json`, or `--assignment-file <file>`): no web,
+administrator token or Keycloak is involved, the file must be owner-only on Unix, and it names
+only integration ids, app ids and desired states. The adapter registry below still decides image,
+executable, protocol and port variable. Core, standalone and a legacy Node without an export read
+the running definitions placed on this machine from the local web, with an administrator's token
+(`TAVMS_INSTANCES_USER` / `TAVMS_INSTANCES_PASSWORD`, or asked for; a standalone installation
+without login needs none). It writes
 `%ProgramData%\TreeAlarm\VMS\instances\services.instances.json` — app id, exe, ports and
 environment — which `TaVmsHost run` merges with `config\services.json` at every start.
 `instances apply --no-restart` only writes. **In this version the service is restarted afterwards**:

@@ -10,7 +10,12 @@ namespace TaVms.Install;
 
 public sealed record BackupCommandResult(bool Ok, string BundlePath, string Error);
 public sealed record VerifyTargetCommandResult(bool Ok, string Error);
-public sealed record RestoreCommandResult(bool Ok, bool Verified, string Error, string SiteId, string JournalPath);
+public sealed record RestoreCommandResult(bool Ok, bool Verified, string Error, string SiteId, string JournalPath)
+{
+  /// <summary>Node restores report clip files recorded in the index but missing on their disks;
+  /// Site restores leave it empty.</summary>
+  public string[] MissingFiles { get; init; } = [];
+}
 
 /// <summary>Attestation from the scheduler that the shared maintenance barrier was confirmed for
 /// this attempt and version; an export without it is not marked consistent.</summary>

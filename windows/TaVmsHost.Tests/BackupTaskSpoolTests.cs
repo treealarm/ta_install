@@ -104,6 +104,17 @@ public sealed class BackupTaskSpoolTests : IDisposable
       ["verify-target", "--root", "/srv", "--installation", InstallationId, "--target", target, "--secret", "x"]);
     Assert.False(unknownOption.Ok);
     Assert.Contains("unsupported option", unknownOption.Error);
+
+    var nodeBarrier = BackupTaskSpool.Dispatch(spool,
+      ["backup", "--root", "/srv", "--installation", InstallationId, "--target", target, "--period", "p1",
+        "--attempt", "77777777-7777-7777-7777-777777777777", "--barrier-version", "1", "--role", "node"]);
+    Assert.False(nodeBarrier.Ok);
+    Assert.Contains("only valid for a Site backup", nodeBarrier.Error);
+
+    var badRole = BackupTaskSpool.Dispatch(spool,
+      ["verify-target", "--root", "/srv", "--installation", InstallationId, "--target", target, "--role", "core"]);
+    Assert.False(badRole.Ok);
+    Assert.Contains("--role must be site or node", badRole.Error);
     Assert.Empty(Directory.GetFiles(spool));
   }
 

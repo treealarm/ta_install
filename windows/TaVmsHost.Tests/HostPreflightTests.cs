@@ -215,6 +215,7 @@ public sealed class HostPreflightTests : IDisposable
       P("vms/vms"), P("dotnet/VmsFs/VmsFs"), P("dotnet/VmsOnvif/VmsOnvif"),
       P("dotnet/VmsOnvifActors/VmsOnvifActors"), P("dotnet/VmsLogger/VmsLogger"),
       P("dotnet/VmsAnalytics/VmsAnalytics"), P("dotnet/VmsSingleton/VmsSingleton"),
+      P("dotnet/VmsCfg/VmsCfg"),
     ];
     var options = new PreflightOptions(Root: RootPath, Platform: "systemd",
       InstallPrefix: Prefix, CheckRootWritable: true);
@@ -250,6 +251,7 @@ public sealed class HostPreflightTests : IDisposable
                "vms/vms", "dotnet/VmsFs/VmsFs", "dotnet/VmsOnvif/VmsOnvif",
                "dotnet/VmsOnvifActors/VmsOnvifActors", "dotnet/VmsLogger/VmsLogger",
                "dotnet/VmsAnalytics/VmsAnalytics", "dotnet/VmsSingleton/VmsSingleton",
+               "dotnet/VmsCfg/VmsCfg",
              })
       host.Executables.Add(P(file));
     host.Files.Add(P("scripts/prepare-databases.sh"));

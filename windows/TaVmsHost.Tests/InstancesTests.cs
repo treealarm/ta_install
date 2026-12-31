@@ -26,6 +26,9 @@ public sealed class InstancesTests : IDisposable
   private const string Running = "running";
   private const string Stopped = "stopped";
   private const string Defined = "defined";
+  private const string NodeName = "north";
+  private const string NodeId = "vms-north";
+  private const string AssignmentSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
   private readonly Installation _install = new();
 
@@ -170,6 +173,151 @@ public sealed class InstancesTests : IDisposable
     // `instances apply` itself loads the configuration with the file ignored: it is here to
     // replace exactly this file.
     _install.Load(ignoreInstanceManifest: true);
+  }
+
+  [Fact]
+  public async Task Apply_on_a_node_reads_the_protected_verified_assignment_export()
+  {
+    ConfigureNode();
+    WriteAssignment($$"""
+      {
+        "formatVersion": 1,
+        "serverId": "{{NodeId}}",
+        "generation": 7,
+        "sha256": "{{AssignmentSha}}",
+        "instances": [
+          {"integrationId": "{{Bacnet}}", "appId": "{{Bacnet1}}", "desiredState": "{{Running}}"},
+          {"integrationId": "{{Bacnet}}", "appId": "{{Bacnet2}}", "desiredState": "{{Stopped}}"}
+        ]
+      }
+      """);
+    WriteSidecarToken(Bacnet1);
+
+    var output = new StringWriter();
+    Assert.Equal(0, await Instances.ApplyAsync(
+      Configuration(), definitionsFile: null, restart: false, output));
+
+    var manifest = Applied();
+    Assert.Equal(NodeId, manifest.Node);
+    var app = Assert.Single(manifest.Apps);
+    Assert.Equal(Bacnet1, app.AppId);
+    Assert.Equal(@"dotnet\VmsBacnet\VmsBacnet.exe", app.Exe);
+    Assert.Equal(FirstBlock, app.AppPort);
+  }
+
+  [Fact]
+  public async Task Assignment_export_with_an_extra_executable_field_is_refused()
+  {
+    ConfigureNode();
+    WriteAssignment($$"""
+      {
+        "formatVersion": 1,
+        "serverId": "{{NodeId}}",
+        "generation": 7,
+        "sha256": "{{AssignmentSha}}",
+        "instances": [
+          {"integrationId": "{{Bacnet}}", "appId": "{{Bacnet1}}", "desiredState": "{{Running}}",
+           "image": "evil/attacker:latest"}
+        ]
+      }
+      """);
+
+    var error = await Assert.ThrowsAsync<InvalidOperationException>(
+      () => Instances.ApplyAsync(Configuration(), null, false, new StringWriter()));
+
+    Assert.Contains("unexpected", error.Message, StringComparison.OrdinalIgnoreCase);
+    Assert.False(File.Exists(Instances.ManifestPath(_install.Data)));
+  }
+
+  [Fact]
+  public async Task Assignment_export_for_another_node_is_refused()
+  {
+    ConfigureNode();
+    WriteAssignment($$"""
+      {
+        "formatVersion": 1,
+        "serverId": "{{OtherNode}}",
+        "generation": 7,
+        "sha256": "{{AssignmentSha}}",
+        "instances": []
+      }
+      """);
+
+    var error = await Assert.ThrowsAsync<InvalidOperationException>(
+      () => Instances.ApplyAsync(Configuration(), null, false, new StringWriter()));
+
+    Assert.Contains(OtherNode, error.Message);
+    Assert.False(File.Exists(Instances.ManifestPath(_install.Data)));
+  }
+
+  [Fact]
+  public async Task Assignment_export_must_be_owner_only_on_unix()
+  {
+    if (OperatingSystem.IsWindows()) return;
+    ConfigureNode();
+    var path = WriteAssignment($$"""
+      {
+        "formatVersion": 1,
+        "serverId": "{{NodeId}}",
+        "generation": 7,
+        "sha256": "{{AssignmentSha}}",
+        "instances": []
+      }
+      """, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead);
+
+    var error = await Assert.ThrowsAsync<InvalidOperationException>(
+      () => Instances.ApplyAsync(Configuration(), null, false, new StringWriter()));
+
+    Assert.Contains("owner-only", error.Message, StringComparison.OrdinalIgnoreCase);
+    Assert.False(File.Exists(Instances.ManifestPath(_install.Data)));
+    Assert.True(File.Exists(path));
+  }
+
+  [Fact]
+  public async Task A_rendered_node_refuses_a_missing_verified_assignment_export()
+  {
+    ConfigureNode();
+    _install.AppendSite("TAVMS_INSTALLATION_PROFILE=node");
+
+    var error = await Assert.ThrowsAsync<InvalidOperationException>(
+      () => Instances.ApplyAsync(Configuration(), null, false, new StringWriter()));
+
+    Assert.Contains("no verified node assignment export", error.Message);
+    Assert.False(File.Exists(Instances.ManifestPath(_install.Data)));
+  }
+
+  private void ConfigureNode()
+  {
+    var distributed = Path.Combine(_install.Data, "distributed");
+    Directory.CreateDirectory(distributed);
+    File.WriteAllLines(Path.Combine(distributed, "shared.env"),
+      ["CORE_ADDRESS=192.168.1.10", "DAPR_TRUST_ANCHORS=ca"]);
+    File.WriteAllText(Path.Combine(distributed, "consul.json"), "{}");
+    _install.AppendSite(
+      "TAVMS_ROLE=node",
+      $"TAVMS_NODE_NAME={NodeName}",
+      "DAPR_HOST_IP=192.168.1.20");
+  }
+
+  private string WriteAssignment(string json, UnixFileMode? mode = null)
+  {
+    var directory = Path.Combine(_install.Data, "node-config");
+    Directory.CreateDirectory(directory);
+    if (!OperatingSystem.IsWindows())
+      File.SetUnixFileMode(directory,
+        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    var path = Path.Combine(directory, "process-assignment.json");
+    File.WriteAllText(path, json);
+    if (!OperatingSystem.IsWindows())
+      File.SetUnixFileMode(path, mode ?? (UnixFileMode.UserRead | UnixFileMode.UserWrite));
+    return path;
+  }
+
+  private void WriteSidecarToken(string appId)
+  {
+    var directory = Path.Combine(_install.Data, "distributed", "tokens");
+    Directory.CreateDirectory(directory);
+    File.WriteAllText(Path.Combine(directory, $"{appId}.token"), "token");
   }
 
   private void AddAdapter(string integration, string exe, string portEnv)

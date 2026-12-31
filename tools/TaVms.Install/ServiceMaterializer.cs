@@ -366,6 +366,12 @@ public static class ServiceMaterializer
       env[key] = value;
     }
     env["APP_ID"] = service.AppId;
+    // The configuration authority is the VmsCfg inside the same contour: a Node reads its own
+    // local VmsCfg (plan 47d), never the Site's. A shared legacy .env can name another machine's
+    // app id, so the local service's planned id wins.
+    var localCfg = instance.Services.FirstOrDefault(s => s.Key == "vmscfg");
+    if (localCfg is not null)
+      env["DAPR_CFG_APP_ID"] = localCfg.AppId;
     env["DAPR_GRPC_PORT"] = instance.Ports[$"{service.Key}.dapr-grpc"].ToString();
     env["DAPR_HTTP_PORT"] = instance.Ports[$"{service.Key}.dapr-http"].ToString();
     if (instance.Ports.TryGetValue($"{service.Key}.app", out var appPort) &&

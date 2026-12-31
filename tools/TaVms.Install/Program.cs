@@ -349,6 +349,21 @@ try
         ?? throw new ManifestException("--period is required for backup");
       var attempt = options.GetValueOrDefault("attempt")
         ?? throw new ManifestException("--attempt is required for backup");
+      var role = ResolveBackupRole(options, root, installation);
+      if (role == "node")
+      {
+        if (options.ContainsKey("barrier-version"))
+          throw new ManifestException("--barrier-version is only valid for a Site backup");
+        var nodeResult = NodeBackupTask.Backup(root, installation, target, period,
+          cancellationToken: cancellation.Token);
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+          ok = nodeResult.Ok,
+          bundlePath = nodeResult.BundlePath,
+          error = nodeResult.Error,
+        }, new JsonSerializerOptions { WriteIndented = false }));
+        return nodeResult.Ok ? 0 : 1;
+      }
       var versionText = options.GetValueOrDefault("barrier-version")
         ?? throw new ManifestException("--barrier-version is required for backup");
       if (!ulong.TryParse(versionText, System.Globalization.NumberStyles.None,
@@ -374,7 +389,10 @@ try
         ?? throw new ManifestException("--installation is required for verify-target");
       var target = options.GetValueOrDefault("target")
         ?? throw new ManifestException("--target is required for verify-target");
-      var result = SiteBackupTask.VerifyTarget(root, installation, target);
+      var role = ResolveBackupRole(options, root, installation);
+      var result = role == "node"
+        ? NodeBackupTask.VerifyTarget(root, installation, target)
+        : SiteBackupTask.VerifyTarget(root, installation, target);
       Console.WriteLine(JsonSerializer.Serialize(new
       {
         ok = result.Ok,
@@ -423,7 +441,10 @@ try
         ?? throw new ManifestException("--bundle is required for restore");
       var keyFile = options.GetValueOrDefault("recovery-key-file")
         ?? throw new ManifestException("--recovery-key-file is required for restore");
-      var result = SiteBackupTask.Restore(root, bundle, keyFile, installation, cancellationToken: cancellation.Token);
+      var role = ResolveBackupRole(options, root, installation);
+      var result = role == "node"
+        ? NodeBackupTask.Restore(root, bundle, keyFile, installation, cancellationToken: cancellation.Token)
+        : SiteBackupTask.Restore(root, bundle, keyFile, installation, cancellationToken: cancellation.Token);
       Console.WriteLine(JsonSerializer.Serialize(new
       {
         ok = result.Ok,
@@ -431,6 +452,26 @@ try
         error = result.Error,
         siteId = result.SiteId,
         journalPath = result.JournalPath,
+        missingFiles = result.MissingFiles,
+      }, new JsonSerializerOptions { WriteIndented = false }));
+      return result.Ok ? 0 : 1;
+    }
+
+    case "restore-admit":
+    {
+      var root = options.TryGetValue("root", out var rootValue)
+        ? Path.GetFullPath(rootValue)
+        : throw new ManifestException("--root is required for restore-admit");
+      var installation = options.GetValueOrDefault("installation")
+        ?? throw new ManifestException("--installation is required for restore-admit");
+      var confirmIsolation = options.ContainsKey("confirm-isolation");
+      var confirmAssignments = options.ContainsKey("confirm-assignments");
+      var result = NodeBackupTask.AdmitRestore(root, installation, confirmIsolation, confirmAssignments);
+      Console.WriteLine(JsonSerializer.Serialize(new
+      {
+        ok = result.Ok,
+        error = result.Error,
+        state = result.Admission?.State ?? "",
       }, new JsonSerializerOptions { WriteIndented = false }));
       return result.Ok ? 0 : 1;
     }
@@ -706,6 +747,28 @@ static WindowsSlotPaths SlotPaths(Dictionary<string, string> options, string reg
   return WindowsSlotPaths.Resolve(root, installationId, slot, registryDir);
 }
 
+static string ResolveBackupRole(Dictionary<string, string> options, string root, string installation)
+{
+  var explicitRole = options.GetValueOrDefault("role");
+  if (explicitRole is not null && explicitRole is not ("site" or "node"))
+    throw new ManifestException("--role must be site or node");
+  var manifestPath = Path.Combine(root, "installations", installation, "manifest.json");
+  var hasSite = false;
+  var hasNode = false;
+  if (File.Exists(manifestPath))
+  {
+    var doc = InstallationApplier.ReadManifestFile(manifestPath);
+    hasSite = doc.Instances?.Any(i => i.Role == "site" && i.Resources is not null) == true;
+    hasNode = doc.Instances?.Any(i => i.Role == "node" && i.Resources is not null) == true;
+  }
+  if (explicitRole is not null) return explicitRole;
+  if (hasNode && !hasSite) return "node";
+  if (hasSite) return "site";
+  if (hasNode) return "node";
+  throw new ManifestException(
+    $"installation '{installation}' has no Site or Node instance with materialized resources");
+}
+
 static string RegistryDir(Dictionary<string, string> options)
 {
   if (options.TryGetValue("registry", out var registry)) return Path.GetFullPath(registry);
@@ -775,11 +838,12 @@ static void Usage()
                         [--import-legacy] [--check-host-ports]
       ta-install recover --root <dir> [--registry <dir>]
       ta-install backup --root <dir> --installation <id> --target <dir> --period <key>
-                        --attempt <id> --barrier-version <n>
-      ta-install verify-target --root <dir> --installation <id> --target <dir>
-      ta-install dispatch --spool <dir> -- backup|verify-target --root <dir> --installation <id> --target <dir> [--period <key> --attempt <id> --barrier-version <n>]
+                        --attempt <id> [--barrier-version <n>] [--role site|node]
+      ta-install verify-target --root <dir> --installation <id> --target <dir> [--role site|node]
+      ta-install dispatch --spool <dir> -- backup|verify-target --root <dir> --installation <id> --target <dir> [--period <key> --attempt <id> [--barrier-version <n>] [--role site|node]]
       ta-install task-runner --root <dir> --installation <id> --spool <dir>
-      ta-install restore --root <dir> --installation <id> --bundle <file> --recovery-key-file <file>
+      ta-install restore --root <dir> --installation <id> --bundle <file> --recovery-key-file <file> [--role site|node]
+      ta-install restore-admit --root <dir> --installation <id> --confirm-isolation --confirm-assignments
       ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
                                 [--media-mtx true|false | --no-mediamtx] [--output <manifest.json>]
       ta-install slot verify --root <dir> --installation <id> --slot <slot> [--registry <dir>]

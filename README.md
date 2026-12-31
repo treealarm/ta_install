@@ -35,9 +35,15 @@ scripts/instances.sh apply      # or: scripts/distributed.sh instances apply
 scripts/instances.sh status
 ```
 
-`apply` reads the running definitions placed on this machine from the local web, with an
-administrator's token (`TAVMS_INSTANCES_USER` / `TAVMS_INSTANCES_PASSWORD`, or asked for on the
-terminal; a standalone installation without Keycloak needs none). It renders
+`apply` reads the running definitions placed on this machine. On a Node that is the protected local
+export of the verified assignment written by its local VmsCfg
+(`data/node-config/process-assignment.json`, or `--assignment-file <file>`): no web, administrator
+token or Keycloak is involved, and the file must be owner-only (0600). On standalone/core, or a
+legacy node without an export, it reads them from the local web with an administrator's token
+(`TAVMS_INSTANCES_USER` / `TAVMS_INSTANCES_PASSWORD`, or asked for on the terminal; a standalone
+installation without Keycloak needs none). The export names only integration ids, app ids and
+desired states; image, executable, protocol and port variable come from the local adapter registry.
+It renders
 `data/instances/docker-compose.instances.yml` — an adapter service and its daprd per instance — and
 runs it merged with the installation's compose file in one project with `--remove-orphans`, so a
 definition that was stopped or moved away is removed. `desired_state=stopped` keeps the definition

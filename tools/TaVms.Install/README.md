@@ -15,11 +15,12 @@ ta-install render <manifest.json> --platform compose|systemd|kubernetes|windows 
                    [--install-prefix <dir>] [--apply] [--validate] [--check-host] [--link-fixture <dir>]
 ta-install recover --root <dir> [--registry <dir>]
 ta-install backup --root <dir> --installation <id> --target <dir> --period <key>
-                  --attempt <id> --barrier-version <n>
-ta-install verify-target --root <dir> --installation <id> --target <dir>
+                  --attempt <id> [--barrier-version <n>] [--role site|node]
+ta-install verify-target --root <dir> --installation <id> --target <dir> [--role site|node]
 ta-install restore --root <dir> --installation <id> --bundle <file> --recovery-key-file <file>
-                   [TAVMS_KEYCLOAK_BIN=<kc.sh>]
-ta-install dispatch --spool <dir> -- backup|verify-target --root <dir> --installation <id> --target <dir> [--period <key> --attempt <id> --barrier-version <n>]
+                   [--role site|node] [TAVMS_KEYCLOAK_BIN=<kc.sh>]
+ta-install restore-admit --root <dir> --installation <id> --confirm-isolation --confirm-assignments
+ta-install dispatch --spool <dir> -- backup|verify-target --root <dir> --installation <id> --target <dir> [--period <key> --attempt <id> [--barrier-version <n>] [--role site|node]]
 ta-install task-runner --root <dir> --installation <id> --spool <dir>
 ta-install import-legacy <home> <data> --installation-id <id> [--role standalone|core|node]
 ta-install reserve-instance-ports --ports-file <ports.json> --owner <owner> --apps a,b
@@ -32,6 +33,34 @@ ta-install slot package-check [--root <dir> --installation <id> --slot <slot>] [
 ta-install slot legacy-check [--registry <dir>]
 ```
 
+## Node local backup and restore (47d §3)
+
+A Node instance has its own local backup task (`NodeBackupTask`, same `.tvmb` format v1 with
+`ownerKind: node`, owner `server_id`, no Site realm/map and no maintenance pause). The bundle
+holds its databases (`db/<key>.sql`), settings, secrets (never `backup-recovery.key`), the
+applied configuration copy descriptor, volume bindings, the VmsFs change-journal tail
+(`journal/vmsfs-tail.jsonl`) and the ingest retry outbox/permanent-failure tails of each storage
+root. The bundle is marked consistent only when every owner's mark is coordinated: the
+configuration copy and storage bindings must not move during the export, the VmsFs journal must
+cover the whole interval between its snapshot mark and the final mark (replayed on restore), and
+the volume roots must exist and be writable; otherwise the backup is aborted and recording is
+never paused. The Site task keeps requiring the maintenance barrier proof; a Node run with
+`--role node` refuses `--barrier-version` and `verify-target`/`backup` auto-detect a Node-only
+manifest.
+
+`restore` for a Node target checks layout identity (profile, slot, databases, server id and app
+pair), restores the database snapshots, replays the VmsFs journal tail, verifies disks, clips and
+the restored ingest tail, and reports missing files/volumes in the restore journal and in the
+CLI JSON (`missingFiles`). `restore.pending` gates service start while a restore is unfinished.
+After a verified restore the Node stays **read-only** through a separate
+`installations/<id>/node-write-admission.json` marker (`state: read_only`): removing the start
+marker does not confirm that the previous executor is isolated or that the restored assignments
+are current. Only `ta-install restore-admit --confirm-isolation --confirm-assignments` turns the
+admission to `admitted`.
+
+Systemd renders the same dedicated backup-task user, spool, oneshot/path units and install
+permissions for Node slots as for Site slots; Compose and Windows packaging of the local task
+remain for 47i.
 The `slot` commands are the identity and lifecycle guard used by the Windows installer scripts.
 `verify --phase manifest` checks the active installation manifest and the host registry before
 `render` has created `instance.json`/`infrastructure.json` (a first install); `--phase full` also

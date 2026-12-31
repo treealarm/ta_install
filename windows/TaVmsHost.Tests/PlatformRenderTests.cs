@@ -331,10 +331,26 @@ public sealed class PlatformRenderTests
       infraInstall.IndexOf($"u:{backupUser}:rX", StringComparison.Ordinal),
       "the infrastructure installer must restore the backup ACL after chmod 0700 on config");
 
-    // A node has no backup task unit, spool or backup user.
-    Assert.DoesNotContain(files.Keys, k => k.StartsWith($"instances/{node.Slot}/systemd/", StringComparison.Ordinal) &&
-      k.Contains("backup", StringComparison.Ordinal));
-    Assert.DoesNotContain("BACKUP_", files[$"instances/{node.Slot}/systemd/install.sh"].Content);
+    // A Node has its own local backup task, spool and backup user: a Node backup never waits
+    // for Site and runs from its own VmsSingleton through the same spool protocol.
+    var nodeUser = node.Names["osUser"];
+    var nodeBackupUser = nodeUser + "-backup";
+    var nodeSpool = $"{LinuxRoot}/instances/{node.Slot}/backup";
+    var nodeService = files[$"instances/{node.Slot}/systemd/tavms-{node.Slot}-backup.service"].Content;
+    Assert.Contains($"User={nodeBackupUser}", nodeService);
+    Assert.Contains($"--spool {nodeSpool}", nodeService);
+    var nodePath = files[$"instances/{node.Slot}/systemd/tavms-{node.Slot}-backup.path"].Content;
+    Assert.Contains($"PathExistsGlob={nodeSpool}/req-*.json", nodePath);
+    Assert.Contains($"Unit=tavms-{node.Slot}-backup.service", nodePath);
+    var nodeSingleton = files[$"instances/{node.Slot}/systemd/tavms-{node.Slot}-vmssingleton.service"].Content;
+    Assert.Contains($"Environment=TAVMS_BACKUP_COMMAND={SystemdRenderer.InstalledBackupCommandPath(node.Slot)}", nodeSingleton);
+    Assert.Contains($"SupplementaryGroups={nodeBackupUser}", nodeSingleton);
+    var nodeInstall = files[$"instances/{node.Slot}/systemd/install.sh"].Content;
+    Assert.Contains($"BACKUP_USER='{nodeBackupUser}'", nodeInstall);
+    Assert.Contains($"chown -R '{nodeBackupUser}:{nodeBackupUser}' '{LinuxRoot}/instances/{node.Slot}/secrets'", nodeInstall);
+    Assert.Contains($"install -d -m 2770 -o \"$USER\" -g \"$BACKUP_GROUP\" '{nodeSpool}'", nodeInstall);
+    Assert.Contains($"'{SystemdRenderer.InstalledBackupCommandPath(node.Slot)}'", nodeInstall);
+    Assert.Contains($"tavms-{node.Slot}-backup.path", nodeInstall);
   }
 
   [Fact]

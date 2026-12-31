@@ -551,6 +551,11 @@
         "vmsanalytics.dapr-http": 21293,
         "vmsanalytics.dapr-internal": 21357,
         "vmsanalytics.metrics": 21389,
+        "vmscfg.app": 21263,
+        "vmscfg.dapr-grpc": 21327,
+        "vmscfg.dapr-http": 21295,
+        "vmscfg.dapr-internal": 21359,
+        "vmscfg.metrics": 21391,
         "vmsfs.app": 21257,
         "vmsfs.dapr-grpc": 21321,
         "vmsfs.dapr-http": 21289,
@@ -603,11 +608,13 @@
       },
       "databases": {
         "analytics": "ta_analytics_ta2",
+        "cfg": "ta_cfg_ta2",
         "fs": "ta_fs_ta2",
         "state": "ta_state_ta2"
       },
       "databaseRoles": {
         "analytics": "tavms_ta2_analytics",
+        "cfg": "tavms_ta2_cfg",
         "fs": "tavms_ta2_fs",
         "state": "tavms_ta2_state"
       },
@@ -619,6 +626,7 @@
       "appIds": {
         "vms": "vms-east",
         "vmsanalytics": "vmsanalytics-east",
+        "vmscfg": "vmscfg",
         "vmsfs": "vmsfs-east",
         "vmslogger": "vmslogger-east",
         "vmsonvif": "vmsonvif-east",
@@ -630,6 +638,8 @@
         "MEDIA_SERVER_PAIRS": "vms-east:vmsfs-east:vmsonvif-east:vmslogger-east::vmsanalytics-east",
         "POSTGRES_ANALYTICS_DB": "ta_analytics_ta2",
         "POSTGRES_ANALYTICS_USER": "tavms_ta2_analytics",
+        "POSTGRES_CFG_DB": "ta_cfg_ta2",
+        "POSTGRES_CFG_USER": "tavms_ta2_cfg",
         "POSTGRES_FS_DB": "ta_fs_ta2",
         "POSTGRES_FS_USER": "tavms_ta2_fs",
         "POSTGRES_STATE_DB": "ta_state_ta2",
@@ -656,19 +666,23 @@
       "secretRefs": {
         "APP_API_TOKEN_VMS": "instances/ta2/secrets/dapr/vms.app-token",
         "APP_API_TOKEN_VMSANALYTICS": "instances/ta2/secrets/dapr/vmsanalytics.app-token",
+        "APP_API_TOKEN_VMSCFG": "instances/ta2/secrets/dapr/vmscfg.app-token",
         "APP_API_TOKEN_VMSFS": "instances/ta2/secrets/dapr/vmsfs.app-token",
         "APP_API_TOKEN_VMSLOGGER": "instances/ta2/secrets/dapr/vmslogger.app-token",
         "APP_API_TOKEN_VMSONVIF": "instances/ta2/secrets/dapr/vmsonvif.app-token",
         "APP_API_TOKEN_VMSONVIF_ACTORS": "instances/ta2/secrets/dapr/vmsonvif-actors.app-token",
         "APP_API_TOKEN_VMSSINGLETON": "instances/ta2/secrets/dapr/vmssingleton.app-token",
+        "BACKUP_RECOVERY_KEY": "instances/ta2/secrets/backup-recovery.key",
         "DAPR_API_TOKEN_VMS": "instances/ta2/secrets/dapr/vms.api-token",
         "DAPR_API_TOKEN_VMSANALYTICS": "instances/ta2/secrets/dapr/vmsanalytics.api-token",
+        "DAPR_API_TOKEN_VMSCFG": "instances/ta2/secrets/dapr/vmscfg.api-token",
         "DAPR_API_TOKEN_VMSFS": "instances/ta2/secrets/dapr/vmsfs.api-token",
         "DAPR_API_TOKEN_VMSLOGGER": "instances/ta2/secrets/dapr/vmslogger.api-token",
         "DAPR_API_TOKEN_VMSONVIF": "instances/ta2/secrets/dapr/vmsonvif.api-token",
         "DAPR_API_TOKEN_VMSONVIF_ACTORS": "instances/ta2/secrets/dapr/vmsonvif-actors.api-token",
         "DAPR_API_TOKEN_VMSSINGLETON": "instances/ta2/secrets/dapr/vmssingleton.api-token",
         "POSTGRES_ANALYTICS_PASSWORD": "instances/ta2/secrets/db-analytics.password",
+        "POSTGRES_CFG_PASSWORD": "instances/ta2/secrets/db-cfg.password",
         "POSTGRES_FS_PASSWORD": "instances/ta2/secrets/db-fs.password",
         "POSTGRES_STATE_PASSWORD": "instances/ta2/secrets/db-state.password",
         "RABBITMQ_DEFAULT_PASS": "instances/ta2/secrets/rabbitmq.password",
@@ -733,6 +747,15 @@
         {
           "key": "vmssingleton",
           "appId": "vmssingleton",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmscfg",
+          "appId": "vmscfg",
           "protocol": "grpc",
           "placement": false,
           "needsData": true,
@@ -828,6 +851,42 @@
         {
           "service": "vmsanalytics.dapr",
           "source": "instances/ta2/secrets/dapr/vmsanalytics.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmscfg",
+          "source": "instances/ta2/config/vmscfg.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmscfg",
+          "source": "instances/ta2/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmscfg",
+          "source": "instances/ta2/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmscfg.dapr",
+          "source": "instances/ta2/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmscfg.dapr",
+          "source": "instances/ta2/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmscfg.dapr",
+          "source": "instances/ta2/secrets/dapr/vmscfg.api-token",
           "target": "/run/secrets/dapr-api-token",
           "mode": "ro"
         },
@@ -1058,6 +1117,11 @@
         "vmsanalytics.dapr-http": 21549,
         "vmsanalytics.dapr-internal": 21613,
         "vmsanalytics.metrics": 21645,
+        "vmscfg.app": 21519,
+        "vmscfg.dapr-grpc": 21583,
+        "vmscfg.dapr-http": 21551,
+        "vmscfg.dapr-internal": 21615,
+        "vmscfg.metrics": 21647,
         "vmsfs.app": 21513,
         "vmsfs.dapr-grpc": 21577,
         "vmsfs.dapr-http": 21545,
@@ -1110,11 +1174,13 @@
       },
       "databases": {
         "analytics": "ta_analytics_ta3",
+        "cfg": "ta_cfg_ta3",
         "fs": "ta_fs_ta3",
         "state": "ta_state_ta3"
       },
       "databaseRoles": {
         "analytics": "tavms_ta3_analytics",
+        "cfg": "tavms_ta3_cfg",
         "fs": "tavms_ta3_fs",
         "state": "tavms_ta3_state"
       },
@@ -1126,6 +1192,7 @@
       "appIds": {
         "vms": "vms-west",
         "vmsanalytics": "vmsanalytics-west",
+        "vmscfg": "vmscfg",
         "vmsfs": "vmsfs-west",
         "vmslogger": "vmslogger-west",
         "vmsonvif": "vmsonvif-west",
@@ -1137,6 +1204,8 @@
         "MEDIA_SERVER_PAIRS": "vms-west:vmsfs-west:vmsonvif-west:vmslogger-west::vmsanalytics-west",
         "POSTGRES_ANALYTICS_DB": "ta_analytics_ta3",
         "POSTGRES_ANALYTICS_USER": "tavms_ta3_analytics",
+        "POSTGRES_CFG_DB": "ta_cfg_ta3",
+        "POSTGRES_CFG_USER": "tavms_ta3_cfg",
         "POSTGRES_FS_DB": "ta_fs_ta3",
         "POSTGRES_FS_USER": "tavms_ta3_fs",
         "POSTGRES_STATE_DB": "ta_state_ta3",
@@ -1163,19 +1232,23 @@
       "secretRefs": {
         "APP_API_TOKEN_VMS": "instances/ta3/secrets/dapr/vms.app-token",
         "APP_API_TOKEN_VMSANALYTICS": "instances/ta3/secrets/dapr/vmsanalytics.app-token",
+        "APP_API_TOKEN_VMSCFG": "instances/ta3/secrets/dapr/vmscfg.app-token",
         "APP_API_TOKEN_VMSFS": "instances/ta3/secrets/dapr/vmsfs.app-token",
         "APP_API_TOKEN_VMSLOGGER": "instances/ta3/secrets/dapr/vmslogger.app-token",
         "APP_API_TOKEN_VMSONVIF": "instances/ta3/secrets/dapr/vmsonvif.app-token",
         "APP_API_TOKEN_VMSONVIF_ACTORS": "instances/ta3/secrets/dapr/vmsonvif-actors.app-token",
         "APP_API_TOKEN_VMSSINGLETON": "instances/ta3/secrets/dapr/vmssingleton.app-token",
+        "BACKUP_RECOVERY_KEY": "instances/ta3/secrets/backup-recovery.key",
         "DAPR_API_TOKEN_VMS": "instances/ta3/secrets/dapr/vms.api-token",
         "DAPR_API_TOKEN_VMSANALYTICS": "instances/ta3/secrets/dapr/vmsanalytics.api-token",
+        "DAPR_API_TOKEN_VMSCFG": "instances/ta3/secrets/dapr/vmscfg.api-token",
         "DAPR_API_TOKEN_VMSFS": "instances/ta3/secrets/dapr/vmsfs.api-token",
         "DAPR_API_TOKEN_VMSLOGGER": "instances/ta3/secrets/dapr/vmslogger.api-token",
         "DAPR_API_TOKEN_VMSONVIF": "instances/ta3/secrets/dapr/vmsonvif.api-token",
         "DAPR_API_TOKEN_VMSONVIF_ACTORS": "instances/ta3/secrets/dapr/vmsonvif-actors.api-token",
         "DAPR_API_TOKEN_VMSSINGLETON": "instances/ta3/secrets/dapr/vmssingleton.api-token",
         "POSTGRES_ANALYTICS_PASSWORD": "instances/ta3/secrets/db-analytics.password",
+        "POSTGRES_CFG_PASSWORD": "instances/ta3/secrets/db-cfg.password",
         "POSTGRES_FS_PASSWORD": "instances/ta3/secrets/db-fs.password",
         "POSTGRES_STATE_PASSWORD": "instances/ta3/secrets/db-state.password",
         "RABBITMQ_DEFAULT_PASS": "instances/ta3/secrets/rabbitmq.password"
@@ -1238,6 +1311,15 @@
         {
           "key": "vmssingleton",
           "appId": "vmssingleton",
+          "protocol": "grpc",
+          "placement": false,
+          "needsData": true,
+          "needsStorage": false,
+          "needsExports": false
+        },
+        {
+          "key": "vmscfg",
+          "appId": "vmscfg",
           "protocol": "grpc",
           "placement": false,
           "needsData": true,
@@ -1333,6 +1415,42 @@
         {
           "service": "vmsanalytics.dapr",
           "source": "instances/ta3/secrets/dapr/vmsanalytics.api-token",
+          "target": "/run/secrets/dapr-api-token",
+          "mode": "ro"
+        },
+        {
+          "service": "vmscfg",
+          "source": "instances/ta3/config/vmscfg.env",
+          "target": "/run/secrets/env",
+          "mode": "ro"
+        },
+        {
+          "service": "vmscfg",
+          "source": "instances/ta3/data",
+          "target": "/var/lib/ta-vms/data",
+          "mode": "rw"
+        },
+        {
+          "service": "vmscfg",
+          "source": "instances/ta3/logs",
+          "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmscfg.dapr",
+          "source": "instances/ta3/dapr",
+          "target": "/dapr/state",
+          "mode": "rw"
+        },
+        {
+          "service": "vmscfg.dapr",
+          "source": "instances/ta3/dapr/components",
+          "target": "/dapr/components",
+          "mode": "ro"
+        },
+        {
+          "service": "vmscfg.dapr",
+          "source": "instances/ta3/secrets/dapr/vmscfg.api-token",
           "target": "/run/secrets/dapr-api-token",
           "mode": "ro"
         },

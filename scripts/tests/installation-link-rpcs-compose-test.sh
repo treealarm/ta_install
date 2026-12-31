@@ -202,6 +202,56 @@ for _ in $(seq 1 20); do
 done
 docker logs "$FIXTURE_NAME" 2>&1 | grep -q FIXTURE_READY || fail "fixture FS did not start: $(docker logs "$FIXTURE_NAME" 2>&1 | tail -5)"
 
+# Each contour's local vmscfg is the durable owner of the link membership record and session
+# numbers (47d): start it, wait for its migration, then seed the test provisioning row in both
+# ta_cfg databases before the singletons open sessions.
+SITE_CFG_DB=$(jq -r --arg s "$SITE" '.instances[]|select(.slot==$s)|.resources.databases["cfg"]' "$M")
+NODE_CFG_DB=$(jq -r --arg s "$NODE" '.instances[]|select(.slot==$s)|.resources.databases["cfg"]' "$M")
+docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" up -d "vmscfg" "vmscfg-dapr" >/dev/null
+docker compose -p "$NODE_PROJECT" -f "$NODE_COMPOSE" up -d "vmscfg" "vmscfg-dapr" >/dev/null
+seed_link_membership() {
+  local db=$1 ready=0
+  for _ in $(seq 1 60); do
+    if PGPASSWORD="$PGPASS" psql -h 127.0.0.1 -p "$PG" -U postgres -d "$db" -tAc \
+      "SELECT to_regclass('public.link_membership') IS NOT NULL" 2>/dev/null | grep -q t; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  [[ $ready == 1 ]] || fail "vmscfg did not migrate $db (no link_membership table)"
+  PGPASSWORD="$PGPASS" psql -h 127.0.0.1 -p "$PG" -U postgres -d "$db" -v ON_ERROR_STOP=1 -c \
+    "INSERT INTO link_membership (authority_id, member_id, membership_id, link_id, active)
+     VALUES ('site-1', 'vms', 'membership-main-1', 'link-main-1', true)
+     ON CONFLICT (authority_id, member_id, membership_id)
+     DO UPDATE SET link_id = EXCLUDED.link_id, active = true;" >/dev/null
+}
+seed_link_membership "$SITE_CFG_DB"
+seed_link_membership "$NODE_CFG_DB"
+# A registered Site node row and a test-provisioned applied Node state with one consumer report:
+# the Node singleton's first hello carries this state to the Site VmsCfg, which stores it for the
+# Deployment UI separately from the Site's own desired generation.
+PGPASSWORD="$PGPASS" psql -h 127.0.0.1 -p "$PG" -U postgres -d "$SITE_CFG_DB" -v ON_ERROR_STOP=1 -c \
+  "INSERT INTO media_server_node
+     (server_id, fs_id, onvif_id, logger_id, roi_id, analytics_id, name, active, configured)
+   VALUES ('vms', '$NODE_FS_APP', 'vmsonvif', 'vmslogger', '', '', 'vms', true, false)
+   ON CONFLICT (server_id) DO UPDATE SET fs_id = EXCLUDED.fs_id, active = true;" >/dev/null
+PGPASSWORD="$PGPASS" psql -h 127.0.0.1 -p "$PG" -U postgres -d "$NODE_CFG_DB" -v ON_ERROR_STOP=1 -c \
+  "INSERT INTO node_config_copy
+     (server_id, generation, authority_id, membership_id, schema_version, length, sha256,
+      wrapped_key, nonce, ciphertext)
+   VALUES ('vms', 7, 'site-1', 'membership-main-1', 1, 1, repeat('a', 64),
+           decode('01', 'hex'), decode(repeat('00', 12), 'hex'), decode('01', 'hex'))
+   ON CONFLICT (server_id, generation) DO NOTHING;
+   UPDATE node_config_state
+   SET status = 'applied', active_server_id = 'vms', active_generation = 7,
+       active_sha256 = repeat('a', 64), applied_at = now(), detail = ''
+   WHERE id = 1;
+   INSERT INTO node_config_consumer (consumer_id, generation, error)
+   VALUES ('vms', 7, 'camera unreachable') ON CONFLICT (consumer_id) DO UPDATE
+   SET generation = EXCLUDED.generation, error = EXCLUDED.error;" >/dev/null
+ok "site and node vmscfg migrated; membership, node row and applied Node state provisioned"
+
 # Site and node singletons with their own rendered sidecars, plus the site caller sidecar.
 docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" up -d "vmssingleton" "vmssingleton-dapr" >/dev/null
 docker compose -p "$SITE_PROJECT" -f "$SITE_COMPOSE" up -d --no-deps "web-vms-dapr" >/dev/null
@@ -251,4 +301,21 @@ FIXTURE_LOG=$(docker logs "$FIXTURE_NAME" 2>&1)
 [[ $FIXTURE_LOG == *FIXTURE_GET_FS_ACTIVITY* && $FIXTURE_LOG == *FIXTURE_READ_ARCHIVE_TS* ]] \
   && ok "both RPCs reached the node fixture behind the rendered sidecar" \
   || fail "fixture did not see both RPCs: $FIXTURE_LOG"
+
+# The Node's hello carried its local applied state and consumer consent to the Site VmsCfg.
+REPORT_OK=0
+for _ in $(seq 1 20); do
+  REPORT=$(PGPASSWORD="$PGPASS" psql -h 127.0.0.1 -p "$PG" -U postgres -d "$SITE_CFG_DB" -tAc \
+    "SELECT status || '|' || applied_generation FROM node_config_report WHERE server_id = 'vms';" 2>/dev/null || true)
+  CONSUMER=$(PGPASSWORD="$PGPASS" psql -h 127.0.0.1 -p "$PG" -U postgres -d "$SITE_CFG_DB" -tAc \
+    "SELECT generation || '|' || error FROM node_config_report_consumer
+     WHERE server_id = 'vms' AND consumer_id = 'vms';" 2>/dev/null || true)
+  if [[ $REPORT == "applied|7" && $CONSUMER == "7|camera unreachable" ]]; then
+    REPORT_OK=1
+    break
+  fi
+  sleep 1
+done
+[[ $REPORT_OK == 1 ]] || fail "site did not store the Node configuration report: report='$REPORT' consumer='$CONSUMER'"
+ok "node applied state and consumer execution error reached Site VmsCfg over the link"
 echo "all checks passed"

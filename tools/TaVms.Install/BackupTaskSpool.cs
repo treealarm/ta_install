@@ -36,6 +36,8 @@ public static class BackupTaskSpool
     public string PeriodKey { get; set; } = "";
     public string AttemptId { get; set; } = "";
     public ulong BarrierVersion { get; set; }
+    /// <summary>site (default) or node: which backup task and consistency proof the request uses.</summary>
+    public string Role { get; set; } = "site";
   }
 
   /// <summary>
@@ -59,6 +61,9 @@ public static class BackupTaskSpool
       return Failure("--installation is required");
     if (Required(options.Values, "target") is not { } target)
       return Failure("--target is required");
+    var role = options.Values.GetValueOrDefault("role") ?? "site";
+    if (role is not ("site" or "node"))
+      return Failure("--role must be site or node");
     var period = "";
     var attempt = "";
     ulong barrierVersion = 0;
@@ -72,11 +77,19 @@ public static class BackupTaskSpool
       if (!Guid.TryParse(requiredAttempt, out var parsedAttempt) || parsedAttempt == Guid.Empty)
         return Failure("--attempt must be a non-empty UUID");
       attempt = parsedAttempt.ToString();
-      if (Required(options.Values, "barrier-version") is not { } requiredVersion)
-        return Failure("--barrier-version is required");
-      if (!ulong.TryParse(requiredVersion, System.Globalization.NumberStyles.None,
-            System.Globalization.CultureInfo.InvariantCulture, out barrierVersion) || barrierVersion == 0)
-        return Failure("--barrier-version must be a positive integer");
+      if (role == "node")
+      {
+        if (options.Values.ContainsKey("barrier-version"))
+          return Failure("--barrier-version is only valid for a Site backup; a Node proves consistency with its owners' marks");
+      }
+      else
+      {
+        if (Required(options.Values, "barrier-version") is not { } requiredVersion)
+          return Failure("--barrier-version is required");
+        if (!ulong.TryParse(requiredVersion, System.Globalization.NumberStyles.None,
+              System.Globalization.CultureInfo.InvariantCulture, out barrierVersion) || barrierVersion == 0)
+          return Failure("--barrier-version must be a positive integer");
+      }
     }
     else if (options.Values.ContainsKey("attempt") || options.Values.ContainsKey("barrier-version"))
     {
@@ -101,6 +114,7 @@ public static class BackupTaskSpool
         PeriodKey = period,
         AttemptId = attempt,
         BarrierVersion = barrierVersion,
+        Role = role,
       }, Json));
       SetMode(temporaryPath, ownerReadWrite: true, groupRead: true);
       File.Move(temporaryPath, requestPath, overwrite: false);
@@ -190,20 +204,39 @@ public static class BackupTaskSpool
       if (!SamePath(request.Root, Path.GetFullPath(root)) ||
           !string.Equals(request.InstallationId, installationId, StringComparison.Ordinal))
         throw new InvalidDataException("request is for another installation");
+      var role = string.IsNullOrEmpty(request.Role) ? "site" : request.Role;
+      if (role is not ("site" or "node"))
+        throw new InvalidDataException($"backup task request has an unsupported role '{role}'");
       if (request.Command == CommandBackup)
       {
         if (!Guid.TryParse(request.AttemptId, out var attemptId) || attemptId == Guid.Empty)
           throw new InvalidDataException("backup task request has no valid attempt id");
-        if (request.BarrierVersion == 0)
-          throw new InvalidDataException("backup task request has no barrier version");
-        var outcome = SiteBackupTask.Backup(root, installationId, request.Target, request.PeriodKey, env,
-          new BackupBarrierProof(attemptId.ToString(), request.BarrierVersion));
-        result = new BackupTaskResult(outcome.Ok, outcome.BundlePath, outcome.Error);
+        if (role == "node")
+        {
+          var outcome = NodeBackupTask.Backup(root, installationId, request.Target, request.PeriodKey, env);
+          result = new BackupTaskResult(outcome.Ok, outcome.BundlePath, outcome.Error);
+        }
+        else
+        {
+          if (request.BarrierVersion == 0)
+            throw new InvalidDataException("backup task request has no barrier version");
+          var outcome = SiteBackupTask.Backup(root, installationId, request.Target, request.PeriodKey, env,
+            new BackupBarrierProof(attemptId.ToString(), request.BarrierVersion));
+          result = new BackupTaskResult(outcome.Ok, outcome.BundlePath, outcome.Error);
+        }
       }
       else if (request.Command == CommandVerifyTarget)
       {
-        var outcome = SiteBackupTask.VerifyTarget(root, installationId, request.Target, env);
-        result = new BackupTaskResult(outcome.Ok, "", outcome.Error);
+        if (role == "node")
+        {
+          var outcome = NodeBackupTask.VerifyTarget(root, installationId, request.Target, env);
+          result = new BackupTaskResult(outcome.Ok, "", outcome.Error);
+        }
+        else
+        {
+          var outcome = SiteBackupTask.VerifyTarget(root, installationId, request.Target, env);
+          result = new BackupTaskResult(outcome.Ok, "", outcome.Error);
+        }
       }
       else
       {
@@ -294,7 +327,7 @@ public static class BackupTaskSpool
         value = arguments[++i];
       else
         return new ParsedOptions(values, $"option '{arg}' requires a value");
-      if (key is not ("root" or "installation" or "target" or "period" or "attempt" or "barrier-version"))
+      if (key is not ("root" or "installation" or "target" or "period" or "attempt" or "barrier-version" or "role"))
         return new ParsedOptions(values, $"unsupported option '{arg}'");
       values[key] = value;
     }

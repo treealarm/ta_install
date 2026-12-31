@@ -299,7 +299,7 @@ contract_status=$?
 set -e
 check "render --apply without base defaults is refused by the service contract" \
   test "$contract_status" -ne 0
-check "contract refusal names the missing app id" grep -q "DAPR_CFG_APP_ID" "$WORK/contract.out"
+check "contract refusal names the missing app id" grep -q "DAPR_MAP_APP_ID" "$WORK/contract.out"
 check "contract refusal activates no installation" bash -c \
   "test ! -e '$CROOT/installations/pc-contract/manifest.json' && \
    test ! -e '$CROOT/instances/ta1/compose.yml'"

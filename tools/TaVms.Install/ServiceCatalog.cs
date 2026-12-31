@@ -54,6 +54,10 @@ internal static class ServiceCatalog
     // Each contour has its own singleton: on a Node it hosts the NodeLink module and, from 47e,
     // the local timers; on a Site the SiteLink module and the store-wide coordination.
     new("vmssingleton", "node", "fixed:vmssingleton", "grpc"),
+    // A Node's local VmsCfg (plan 47d): the same binary over its own ta_cfg_<slot> database and
+    // contour, serving the applied Site slice to the node's services. Appended after the paired
+    // services so their planned ports keep their existing offsets.
+    new("vmscfg", "node", "fixed:vmscfg", "grpc"),
     // Pre-47a joined nodes ran their own web under the node suffix; kept only when importing
     // that layout, never part of a new Node profile (47b).
     new("web-vms", "node", "suffix:web-vms", "http", NeedsExports: true, LegacyOnly: true),
