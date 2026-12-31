@@ -407,16 +407,12 @@ public sealed class InstallationRuntimeTests : IDisposable
       Assert.Contains(TraverseCommand, slotInstall);
       Assert.Contains($"chmod 0700 '{SystemdRoot}'", slotInstall);
       Assert.Contains(SetFaclCommand, slotInstall);
-      var slotPlan = plan.Instances.Single(i => i.Slot == slot);
-      if (slotPlan.Role == "site")
-      {
-        Assert.Contains($"grant_traverse \"$BACKUP_USER\" '{SystemdRoot}/instances'", slotInstall);
-        Assert.Contains($"grant_traverse \"$BACKUP_USER\" '{SystemdRoot}/installations/{InstallationId}'", slotInstall);
-        Assert.Contains($"setfacl -R -m \"u:\"$BACKUP_USER\":rX\" '{SystemdRoot}/instances/{slot}/config'", slotInstall);
-        Assert.Contains($"setfacl -R -m \"u:\"$BACKUP_USER\":rX\" '{SystemdRoot}/installations/{InstallationId}/infrastructure/config'", slotInstall);
-      }
-      else
-        Assert.DoesNotContain("BACKUP_USER", slotInstall);
+      // Every slot (Site and Node) has its own local backup task user and needs read access to
+      // its own config, components and installation infrastructure config.
+      Assert.Contains($"grant_traverse \"$BACKUP_USER\" '{SystemdRoot}/instances'", slotInstall);
+      Assert.Contains($"grant_traverse \"$BACKUP_USER\" '{SystemdRoot}/installations/{InstallationId}'", slotInstall);
+      Assert.Contains($"setfacl -R -m \"u:\"$BACKUP_USER\":rX\" '{SystemdRoot}/instances/{slot}/config'", slotInstall);
+      Assert.Contains($"setfacl -R -m \"u:\"$BACKUP_USER\":rX\" '{SystemdRoot}/installations/{InstallationId}/infrastructure/config'", slotInstall);
     }
 
     Assert.Contains($"ExecStartPre=/bin/sh {PostgresInitInstalled}", postgresUnit);

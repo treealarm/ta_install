@@ -69,15 +69,14 @@ public sealed class SystemdRenderer : IPlatformRenderer
           PlatformRenderers.RenderRealm(instance, context)));
       }
 
-      if (instance.Role == "site")
-      {
-        files.Add(new($"{dir}/{BackupUnitName(instance)}.service",
-          RenderBackupUnit(plan, instance, context)));
-        files.Add(new($"{dir}/{BackupUnitName(instance)}.path",
-          RenderBackupPathUnit(instance, context)));
-        files.Add(new($"{dir}/{BackupCommandScriptName(instance)}",
-          RenderBackupCommandScript(instance, context)));
-      }
+      // Every instance (Site and Node) has its own local backup task: a Node backup never waits
+      // for Site and is driven by the Node's own VmsSingleton in the same way.
+      files.Add(new($"{dir}/{BackupUnitName(instance)}.service",
+        RenderBackupUnit(plan, instance, context)));
+      files.Add(new($"{dir}/{BackupUnitName(instance)}.path",
+        RenderBackupPathUnit(instance, context)));
+      files.Add(new($"{dir}/{BackupCommandScriptName(instance)}",
+        RenderBackupCommandScript(instance, context)));
 
       files.Add(new($"{dir}/{FirewallUnitName(instance)}.service", RenderFirewallUnit(instance, context)));
       files.Add(new($"{dir}/firewall.nft", RenderFirewallRules(instance)));
@@ -346,7 +345,7 @@ public sealed class SystemdRenderer : IPlatformRenderer
       // task read access there; re-grant it here as well so running only the infrastructure
       // installer after a re-render or repair cannot lock the task user out of the settings it
       // reads (the slot installer may have run before this script last time).
-      .. plan.Instances.Where(i => i.Role == "site").SelectMany(instance =>
+      .. plan.Instances.SelectMany(instance =>
       {
         var backupUser = BackupTaskUser(instance);
         return new[]
@@ -415,11 +414,11 @@ public sealed class SystemdRenderer : IPlatformRenderer
       $"WorkingDirectory={SystemdArg(context.Root.TrimEnd('/'))}",
       $"EnvironmentFile={SystemdArg(envFile)}",
     };
-    if (instance.Role == "site" && service.Key == "vmssingleton")
+    if (service.Key == "vmssingleton")
     {
-      // The scheduled Site backup drives the local installer task through its spool; the task
-      // itself runs as a separate backup user, so VmsSingleton gets neither the secrets nor the
-      // task's sandbox, only the dispatcher path and its own request directory.
+      // The scheduled Site/Node backup drives the local installer task through its spool; the
+      // task itself runs as a separate backup user, so VmsSingleton gets neither the secrets nor
+      // the task's sandbox, only the dispatcher path and its own request directory.
       lines.Add($"Environment={SystemdArg("TAVMS_INSTALL_ROOT=" + context.Root.TrimEnd('/'))}");
       lines.Add($"Environment={SystemdArg("TAVMS_BACKUP_COMMAND=" + InstalledBackupCommandPath(instance.Slot))}");
       lines.Add($"SupplementaryGroups={BackupTaskUser(instance)}");
@@ -869,7 +868,7 @@ public sealed class SystemdRenderer : IPlatformRenderer
   {
     var id = plan.InstallationId;
     var all = unitNames.Select(n => n + ".service").ToList();
-    if (instance.Role == "site") all.Add(BackupUnitName(instance) + ".path");
+    all.Add(BackupUnitName(instance) + ".path");
     all.Add(FirewallUnitName(instance) + ".service");
     return RenderText.Join([
       "[Unit]",
@@ -890,7 +889,8 @@ public sealed class SystemdRenderer : IPlatformRenderer
     var instancesDir = context.Absolute("instances");
     var rootDir = context.Root.TrimEnd('/', '\\');
     var user = instance.Names["osUser"];
-    var site = instance.Role == "site";
+    // Both Site and Node instances get their own local backup task user and units.
+    var site = true;
     var backupUser = BackupTaskUser(instance);
     var installationDir = context.Absolute($"installations/{plan.InstallationId}");
     var infraConfig = context.Absolute($"installations/{plan.InstallationId}/infrastructure/config");
@@ -900,7 +900,7 @@ public sealed class SystemdRenderer : IPlatformRenderer
     var secrets = context.Absolute(instance.Paths["secrets"]);
     var spool = context.Absolute(BackupSpoolPath(instance));
     var all = unitNames.Select(n => n + ".service").ToList();
-    if (site) all.Add(BackupUnitName(instance) + ".path");
+    all.Add(BackupUnitName(instance) + ".path");
     all.Add(FirewallUnitName(instance) + ".service");
     all.Add($"tavms-{instance.Slot}.target");
     var enable = string.Join(' ', all);

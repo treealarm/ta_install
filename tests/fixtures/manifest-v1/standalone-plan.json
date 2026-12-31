@@ -672,6 +672,7 @@
         "APP_API_TOKEN_VMSONVIF": "instances/ta2/secrets/dapr/vmsonvif.app-token",
         "APP_API_TOKEN_VMSONVIF_ACTORS": "instances/ta2/secrets/dapr/vmsonvif-actors.app-token",
         "APP_API_TOKEN_VMSSINGLETON": "instances/ta2/secrets/dapr/vmssingleton.app-token",
+        "BACKUP_RECOVERY_KEY": "instances/ta2/secrets/backup-recovery.key",
         "DAPR_API_TOKEN_VMS": "instances/ta2/secrets/dapr/vms.api-token",
         "DAPR_API_TOKEN_VMSANALYTICS": "instances/ta2/secrets/dapr/vmsanalytics.api-token",
         "DAPR_API_TOKEN_VMSCFG": "instances/ta2/secrets/dapr/vmscfg.api-token",

@@ -786,9 +786,10 @@ public static class InstallationPlanner
       // the master realm above.
       refs["KEYCLOAK_REALM_ADMIN_PASSWORD"] = $"instances/{slot}/secrets/keycloak-realm-admin.password";
       refs["VMS_WHEP_SESSION_KEY"] = $"instances/{slot}/secrets/whep-session.key";
-      // The recovery key that encrypts Site backup bundles; kept separately from the service secrets.
-      refs["BACKUP_RECOVERY_KEY"] = $"instances/{slot}/secrets/backup-recovery.key";
     }
+    // The recovery key that encrypts this instance's backup bundles (Site or Node); kept
+    // separately from the service secrets and never stored inside a bundle.
+    refs["BACKUP_RECOVERY_KEY"] = $"instances/{slot}/secrets/backup-recovery.key";
     if (mediaMtx)
     {
       refs["VMS_MEDIAMTX_PUBLISH_PASS"] = $"instances/{slot}/secrets/mediamtx-publish.password";
