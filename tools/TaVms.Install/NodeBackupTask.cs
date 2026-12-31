@@ -1246,6 +1246,8 @@ public static class NodeBackupTask
           : "restored copy verified; operator confirmation of executor isolation and current assignments required before writes",
       };
       BackupTaskSupport.SaveJournal(WriteAdmissionPath(fullRoot, targetInstallationId), admission);
+      UpdateNodeWriteAdmissionRow(
+        targetDbs.Single(d => d.Key == "cfg"), host, port, admission);
       entry.Files["write-admission"] = "read_only";
 
       if (File.Exists(gatePath)) File.Delete(gatePath);
@@ -1285,8 +1287,10 @@ public static class NodeBackupTask
   /// current. Without both confirmations the admission stays read-only.
   /// </summary>
   public static RestoreAdmissionResult AdmitRestore(
-    string root, string installationId, bool confirmIsolation, bool confirmAssignments)
+    string root, string installationId, bool confirmIsolation, bool confirmAssignments,
+    Func<string, string?>? environment = null)
   {
+    var env = environment ?? Environment.GetEnvironmentVariable;
     try
     {
       if (!BackupTaskSupport.IsSafeInstallationId(installationId))
@@ -1305,13 +1309,66 @@ public static class NodeBackupTask
       admission.ConfirmedAssignments = true;
       admission.AdmittedAtUtc = DateTime.UtcNow.ToString("O");
       admission.Detail = "operator confirmed executor isolation and assignment freshness";
+      var fullRoot = Path.GetFullPath(root);
+      var (manifestDoc, node) = BackupTaskSupport.LoadInstance(fullRoot, installationId, "node", "Node");
+      var resources = node.Resources ?? throw new ManifestException("node instance has no resources");
+      var refs = resources.SecretRefs ?? node.SecretRefs ?? [];
+      var store = new SecretStore(fullRoot);
+      var host = env("TAVMS_BACKUP_POSTGRES_HOST") ?? "127.0.0.1";
+      var port = BackupTaskSupport.PostgresPort(manifestDoc, resources, env);
+      var cfgDb = BackupTaskSupport.ResolveDatabases(resources, refs, store, "Node")
+        .SingleOrDefault(d => d.Key == "cfg")
+        ?? throw new ManifestException("Node has no cfg database");
+      // The local VmsCfg database is the authoritative admission state every service reads;
+      // the JSON marker is the operator-facing audit copy.
+      UpdateNodeWriteAdmissionRow(cfgDb, host, port, admission);
       BackupTaskSupport.SaveJournal(path, admission);
       return new RestoreAdmissionResult(true, "", admission);
     }
-    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ManifestException)
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ManifestException or NpgsqlException)
     {
       return new RestoreAdmissionResult(false, ex.Message, null);
     }
+  }
+
+  private static void UpdateNodeWriteAdmissionRow(
+    BackupDatabaseTarget cfgDb, string host, int port, NodeWriteAdmission admission)
+  {
+    using var connection = new NpgsqlConnection(cfgDb.ConnectionString(host, port).ConnectionString);
+    connection.Open();
+    if (!BackupTaskSupport.TableExists(connection, null, "node_write_admission"))
+    {
+      using var create = BackupTaskSupport.Command(connection, null, """
+        CREATE TABLE node_write_admission (
+          id integer PRIMARY KEY CHECK (id = 1),
+          state text NOT NULL DEFAULT 'admitted' CHECK (state IN ('admitted', 'read_only')),
+          detail text NOT NULL DEFAULT '',
+          restore_attempt_id text NOT NULL DEFAULT '',
+          bundle_owner_id text NOT NULL DEFAULT '',
+          bundle_period_key text NOT NULL DEFAULT '',
+          active_generation bigint NULL,
+          active_sha256 text NOT NULL DEFAULT '',
+          updated_at timestamptz NOT NULL DEFAULT now());
+        INSERT INTO node_write_admission (id, state) VALUES (1, 'admitted') ON CONFLICT (id) DO NOTHING;
+        """);
+      create.ExecuteNonQuery();
+    }
+    using var cmd = BackupTaskSupport.Command(connection, null, """
+      UPDATE node_write_admission
+         SET state = @state, detail = @detail, restore_attempt_id = @attempt,
+             bundle_owner_id = @owner, bundle_period_key = @period,
+             active_generation = @generation, active_sha256 = @sha, updated_at = now()
+       WHERE id = 1;
+      """);
+    cmd.Parameters.AddWithValue("state", admission.State);
+    cmd.Parameters.AddWithValue("detail", admission.Detail ?? string.Empty);
+    cmd.Parameters.AddWithValue("attempt", admission.RestoreAttemptId ?? string.Empty);
+    cmd.Parameters.AddWithValue("owner", admission.BundleOwnerId ?? string.Empty);
+    cmd.Parameters.AddWithValue("period", admission.BundlePeriodKey ?? string.Empty);
+    cmd.Parameters.AddWithValue("generation", (object?)admission.ActiveGeneration ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("sha", admission.ActiveSha256 ?? string.Empty);
+    if (cmd.ExecuteNonQuery() == 0)
+      throw new ManifestException("node_write_admission row is missing in the Node cfg database");
   }
 
   public static NodeWriteAdmission? ReadWriteAdmission(string root, string installationId)

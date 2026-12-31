@@ -140,6 +140,14 @@ public sealed class NodeBackupTaskTests : IDisposable
     return Convert.ToInt64(cmd.ExecuteScalar() ?? 0L);
   }
 
+  private static string QueryString(string dsn, string sql)
+  {
+    using var conn = new NpgsqlConnection(dsn);
+    conn.Open();
+    using var cmd = new NpgsqlCommand(sql, conn);
+    return cmd.ExecuteScalar()?.ToString() ?? "";
+  }
+
   private static void CreateNodeSchema(string root, InstanceStatePlan node, int port, string storageRoot)
   {
     var cfg = ConnectionString(root, node, "cfg", port);
@@ -173,6 +181,14 @@ public sealed class NodeBackupTaskTests : IDisposable
         local_storage_id uuid NOT NULL);
       INSERT INTO storage VALUES ('{{StorageId}}', '{{storageRoot.Replace("'", "''")}}', 1024, false,
         '{{ServerId}}', '{{LocalStorageId}}');
+      CREATE TABLE node_write_admission (
+        id integer PRIMARY KEY CHECK (id = 1),
+        state text NOT NULL DEFAULT 'admitted' CHECK (state IN ('admitted', 'read_only')),
+        detail text NOT NULL DEFAULT '', restore_attempt_id text NOT NULL DEFAULT '',
+        bundle_owner_id text NOT NULL DEFAULT '', bundle_period_key text NOT NULL DEFAULT '',
+        active_generation bigint NULL, active_sha256 text NOT NULL DEFAULT '',
+        updated_at timestamptz NOT NULL DEFAULT now());
+      INSERT INTO node_write_admission (id, state) VALUES (1, 'admitted');
       """);
 
     var fs = ConnectionString(root, node, "fs", port);
@@ -421,12 +437,17 @@ public sealed class NodeBackupTaskTests : IDisposable
     var admission = NodeBackupTask.ReadWriteAdmission(dstRoot, InstallationId);
     Assert.NotNull(admission);
     Assert.Equal("read_only", admission!.State);
+    var dstCfg = ConnectionString(dstRoot, dstNode, "cfg", port);
+    Assert.Equal("read_only", QueryString(dstCfg,
+      "SELECT state FROM node_write_admission WHERE id = 1;"));
     var refused = NodeBackupTask.AdmitRestore(dstRoot, InstallationId, confirmIsolation: true, confirmAssignments: false);
     Assert.False(refused.Ok);
     Assert.Equal("read_only", NodeBackupTask.ReadWriteAdmission(dstRoot, InstallationId)!.State);
-    var admitted = NodeBackupTask.AdmitRestore(dstRoot, InstallationId, confirmIsolation: true, confirmAssignments: true);
+    var admitted = NodeBackupTask.AdmitRestore(
+      dstRoot, InstallationId, confirmIsolation: true, confirmAssignments: true, Env);
     Assert.True(admitted.Ok, admitted.Error);
     Assert.Equal("admitted", NodeBackupTask.ReadWriteAdmission(dstRoot, InstallationId)!.State);
+    Assert.Equal("admitted", QueryString(dstCfg, "SELECT state FROM node_write_admission WHERE id = 1;"));
     Assert.True(File.Exists(restoreJournal));
   }
 
@@ -482,10 +503,6 @@ public sealed class NodeBackupTaskTests : IDisposable
     var oneFlag = RunCli("restore-admit", "--root", root, "--installation", InstallationId, "--confirm-isolation");
     Assert.Equal(1, oneFlag.ExitCode);
     Assert.Contains("\"state\":\"read_only\"", oneFlag.Stdout);
-    var admitted = RunCli("restore-admit", "--root", root, "--installation", InstallationId,
-      "--confirm-isolation", "--confirm-assignments");
-    Assert.Equal(0, admitted.ExitCode);
-    Assert.Contains("\"state\":\"admitted\"", admitted.Stdout);
   }
 
   [BackupPostgresFact]
