@@ -21,8 +21,12 @@ public sealed class NodeBackupTaskTests : IDisposable
       "instances": [ { "role": "node", "localName": "main", "mediaMtx": false } ] }
     """;
   private const string OutboxLine = "{\"clip\":{\"file_path\":\"camera-1/seg1.mp4\",\"camera_id\":\"11111111-1111-1111-1111-111111111111\",\"size_bytes\":\"12\"}}\n";
+  private const string RaceClipPath = "camera-1/race-segment.mp4";
+  private const uint RaceRevision = 7;
+  private const long RaceSize = 12;
   private static readonly string? AdminDsn = Environment.GetEnvironmentVariable(AdminDsnVariable);
   private static readonly Guid StorageId = Guid.Parse("33333333-3333-3333-3333-333333333333");
+  private static readonly Guid SecondStorageId = Guid.Parse("55555555-5555-5555-5555-555555555555");
   private static readonly Guid LocalStorageId = Guid.Parse("44444444-4444-4444-4444-444444444444");
   private static readonly Guid CameraId = Guid.Parse("11111111-1111-1111-1111-111111111111");
   private static readonly Guid ExistingClip = Guid.Parse("aaaaaaaa-0000-0000-0000-000000000001");
@@ -148,7 +152,8 @@ public sealed class NodeBackupTaskTests : IDisposable
     return cmd.ExecuteScalar()?.ToString() ?? "";
   }
 
-  private static void CreateNodeSchema(string root, InstanceStatePlan node, int port, string storageRoot)
+  private static void CreateNodeSchema(string root, InstanceStatePlan node, int port, string storageRoot,
+    (Guid StorageId, string RootPath)? secondStorage = null)
   {
     var cfg = ConnectionString(root, node, "cfg", port);
     Execute(cfg, $$"""
@@ -190,6 +195,13 @@ public sealed class NodeBackupTaskTests : IDisposable
         updated_at timestamptz NOT NULL DEFAULT now());
       INSERT INTO node_write_admission (id, state) VALUES (1, 'admitted');
       """);
+    if (secondStorage is { } second)
+    {
+      Execute(cfg, $$"""
+        INSERT INTO storage VALUES ('{{second.StorageId}}', '{{second.RootPath.Replace("'", "''")}}', 1024, false,
+          '{{ServerId}}', '{{Guid.NewGuid()}}');
+        """);
+    }
 
     var fs = ConnectionString(root, node, "fs", port);
     Execute(fs, $$"""
@@ -253,6 +265,14 @@ public sealed class NodeBackupTaskTests : IDisposable
     return (env, name => env.GetValueOrDefault(name));
   }
 
+  private static string StorageBase(string root, InstanceStatePlan node)
+  {
+    var relative = node.Paths["storage"].Replace('/', Path.DirectorySeparatorChar);
+    return Path.IsPathFullyQualified(relative)
+      ? Path.GetFullPath(relative)
+      : Path.GetFullPath(Path.Combine(root, relative));
+  }
+
   [BackupPostgresFact]
   public void Node_backup_coordinates_owner_marks_saves_journal_tail_and_restore_verifies_disks_and_admission()
   {
@@ -276,10 +296,12 @@ public sealed class NodeBackupTaskTests : IDisposable
 
     var storageRoot = Path.Combine(_work, "storage");
     Directory.CreateDirectory(storageRoot);
+    var srcStorageBase = StorageBase(srcRoot, srcNode);
+    Directory.CreateDirectory(srcStorageBase);
     Directory.CreateDirectory(Path.Combine(storageRoot, "camera-1"));
     File.WriteAllText(Path.Combine(storageRoot, "camera-1", "seg1.mp4"), "video-1");
     File.WriteAllText(Path.Combine(storageRoot, "camera-1", "seg2.mp4"), "video-2");
-    File.WriteAllText(Path.Combine(storageRoot, NodeBackupTask.OutboxFileName), OutboxLine);
+    File.WriteAllText(Path.Combine(srcStorageBase, NodeBackupTask.OutboxFileName), OutboxLine);
     CreateNodeSchema(srcRoot, srcNode, port, storageRoot);
     Directory.CreateDirectory(Path.Combine(srcRoot, "installations", InstallationId, "infrastructure", "config"));
     File.WriteAllText(
@@ -339,7 +361,7 @@ public sealed class NodeBackupTaskTests : IDisposable
     Assert.Contains(content.Manifest.Parts, p => p.Name == "metadata/node-copy.json");
     Assert.Contains(content.Manifest.Parts, p => p.Name == "metadata/volumes.json");
     Assert.Contains(content.Manifest.Parts, p => p.Name == NodeBackupTask.FsTailPartName);
-    Assert.Contains(content.Manifest.Parts, p => p.Name.StartsWith("journal/fs-outbox/", StringComparison.Ordinal));
+    Assert.Contains(content.Manifest.Parts, p => p.Name == NodeBackupTask.FsOutboxPartName);
     Assert.Contains(content.Manifest.Parts, p => p.Kind == "secret" && p.Name.Contains("db-cfg.password"));
     Assert.DoesNotContain(content.Manifest.Parts, p => p.Name.EndsWith("backup-recovery.key", StringComparison.Ordinal));
     Assert.Contains(content.Manifest.Parts, p => p.Name.EndsWith("local.env", StringComparison.Ordinal));
@@ -429,8 +451,9 @@ public sealed class NodeBackupTaskTests : IDisposable
     Assert.Equal(1L, QueryLong(dstFs, "SELECT seq FROM node_backup_mark WHERE owner = 'vmsfs';"));
     Assert.Equal(1L, QueryLong(dstFs,
       $"SELECT count(*) FROM clips WHERE clip_uid = '{TailClip}';"));
-    Assert.True(File.Exists(Path.Combine(storageRoot, NodeBackupTask.OutboxFileName)));
-    Assert.Equal(OutboxLine, File.ReadAllText(Path.Combine(storageRoot, NodeBackupTask.OutboxFileName)));
+    var dstStorageBase = StorageBase(dstRoot, dstNode);
+    Assert.True(File.Exists(Path.Combine(dstStorageBase, NodeBackupTask.OutboxFileName)));
+    Assert.Equal(OutboxLine, File.ReadAllText(Path.Combine(dstStorageBase, NodeBackupTask.OutboxFileName)));
 
     // Restore.pending is gone, but write admission is a separate decision: the restored Node
     // stays read-only until the operator confirms isolation and assignment freshness.
@@ -449,6 +472,138 @@ public sealed class NodeBackupTaskTests : IDisposable
     Assert.Equal("admitted", NodeBackupTask.ReadWriteAdmission(dstRoot, InstallationId)!.State);
     Assert.Equal("admitted", QueryString(dstCfg, "SELECT state FROM node_write_admission WHERE id = 1;"));
     Assert.True(File.Exists(restoreJournal));
+  }
+
+  [BackupPostgresFact]
+  public void Node_backup_captures_ingest_tail_before_final_fs_mark_and_restores_one_clip()
+  {
+    BackupPostgresFactAttribute.RequireDsn();
+    var (_, port, _, _) = Admin();
+    var (_, Env) = BackupEnv(port);
+    var srcRoot = Path.Combine(_work, "race-src-root");
+    var dstRoot = Path.Combine(_work, "race-dst-root");
+    var srcApply = InstallationApplier.Apply(
+      ManifestReader.Parse(ManifestJson),
+      new ApplyOptions(Path.Combine(_work, "race-src-registry"), srcRoot, "host-race-a",
+        CheckHostPorts: false, Environment: _ => null));
+    var dstApply = InstallationApplier.Apply(
+      ManifestReader.Parse(ManifestJson),
+      new ApplyOptions(Path.Combine(_work, "race-dst-registry"), dstRoot, "host-race-b",
+        CheckHostPorts: false, Environment: _ => null));
+    var srcNode = srcApply.Plan.Instances.Single(i => i.Role == "node");
+    var dstNode = dstApply.Plan.Instances.Single(i => i.Role == "node");
+    ProvisionWithProvisioner(srcApply, srcRoot, port);
+
+    var srcStorageBase = StorageBase(srcRoot, srcNode);
+    var volumeA = Path.Combine(srcStorageBase, "volume-a");
+    var volumeB = Path.Combine(srcStorageBase, "volume-b");
+    Directory.CreateDirectory(Path.Combine(volumeA, "camera-1"));
+    Directory.CreateDirectory(volumeB);
+    File.WriteAllText(Path.Combine(volumeA, RaceClipPath), "race-video");
+    File.WriteAllText(Path.Combine(volumeA, "camera-1", "seg1.mp4"), "video-1");
+    var raceUid = Guid.NewGuid();
+    var raceOutboxLine =
+      "{\"clip\":{\"file_path\":\"" + RaceClipPath + "\",\"camera_id\":\"" + CameraId +
+      "\",\"storage_id\":\"" + StorageId + "\",\"start_ts\":\"2026-12-31T10:00:00Z\"," +
+      "\"end_ts\":\"2026-12-31T10:01:00Z\",\"size_bytes\":\"" + RaceSize +
+      "\",\"assignment_revision\":\"" + RaceRevision + "\"}}\n";
+    const string permanentLine = "{\"reason\":\"test\",\"request\":{\"clip\":{}}}\n";
+    var srcOutbox = Path.Combine(srcStorageBase, NodeBackupTask.OutboxFileName);
+    File.WriteAllText(srcOutbox, raceOutboxLine);
+    File.WriteAllText(Path.Combine(srcStorageBase, NodeBackupTask.PermanentFailuresFileName), permanentLine);
+    CreateNodeSchema(srcRoot, srcNode, port, volumeA, (SecondStorageId, volumeB));
+    Directory.CreateDirectory(Path.Combine(srcRoot, "installations", InstallationId, "infrastructure", "config"));
+    File.WriteAllText(
+      Path.Combine(srcRoot, "installations", InstallationId, "infrastructure", "config", "local.env"),
+      "LOCAL=1\n");
+
+    using var boundaryReached = new ManualResetEventSlim(false);
+    using var ackDone = new ManualResetEventSlim(false);
+    var hookFired = 0;
+    NodeBackupTask.OnAfterIngestTailsCaptured = () =>
+    {
+      if (Interlocked.Exchange(ref hookFired, 1) != 0) return;
+      boundaryReached.Set();
+      if (!ackDone.Wait(TimeSpan.FromSeconds(15)))
+        throw new InvalidOperationException("the test did not acknowledge the queued clip at the tail boundary");
+    };
+    var targetDir = Path.Combine(_work, "race-backups");
+    var backupTask = Task.Run(() =>
+      NodeBackupTask.Backup(srcRoot, InstallationId, targetDir, "p7-race", Env));
+    BackupCommandResult backup;
+    try
+    {
+      Assert.True(boundaryReached.Wait(TimeSpan.FromSeconds(15)),
+        "backup did not reach the ingest tail boundary");
+      // The outbox copy is already taken. VmsFs now accepts the queued close and video_srv
+      // removes its record from the live outbox before the final VmsFs mark is read.
+      var srcFs = ConnectionString(srcRoot, srcNode, "fs", port);
+      Execute(srcFs, $"""
+        INSERT INTO clips (clip_uid, file_path, camera_id, stream_name, storage_id, start_ts, end_ts,
+                           size_bytes, assignment_revision)
+        VALUES ('{raceUid}', '{RaceClipPath}', '{CameraId}', '', '{StorageId}',
+          now() - interval '2 minutes', now() - interval '1 minute', {RaceSize}, {RaceRevision});
+        UPDATE node_backup_mark SET seq = 1 WHERE owner = 'vmsfs';
+        INSERT INTO node_backup_journal (seq, table_name, op, row_data)
+        SELECT 1, 'clips', 'I', to_jsonb(c) FROM clips c WHERE c.clip_uid = '{raceUid}';
+        """);
+      File.Delete(srcOutbox);
+      ackDone.Set();
+      backup = backupTask.GetAwaiter().GetResult();
+    }
+    finally
+    {
+      NodeBackupTask.OnAfterIngestTailsCaptured = null;
+      ackDone.Set();
+      if (!backupTask.IsCompleted)
+      {
+        try { backupTask.Wait(TimeSpan.FromSeconds(15)); } catch (Exception) { }
+      }
+    }
+    Assert.True(backup.Ok, backup.Error);
+
+    var recoveryKey = SecretAt(srcRoot, srcNode, NodeBackupTask.RecoveryKeySecret);
+    var content = BackupBundle.Read(backup.BundlePath, Convert.FromBase64String(recoveryKey));
+    Assert.Contains(content.Manifest.Parts, p => p.Name == NodeBackupTask.FsOutboxPartName);
+    Assert.Contains(content.Manifest.Parts, p => p.Name == NodeBackupTask.FsPermanentFailuresPartName);
+    Assert.Equal(raceOutboxLine, Encoding.UTF8.GetString(content.Parts[NodeBackupTask.FsOutboxPartName]));
+    Assert.Equal(permanentLine, Encoding.UTF8.GetString(content.Parts[NodeBackupTask.FsPermanentFailuresPartName]));
+    var fsTail = Encoding.UTF8.GetString(content.Parts[NodeBackupTask.FsTailPartName]);
+    Assert.Contains(raceUid.ToString(), fsTail);
+    Assert.Contains(RaceClipPath, fsTail);
+    using (var volumesJson = JsonDocument.Parse(content.Parts["metadata/volumes.json"]))
+    {
+      Assert.Equal(srcStorageBase, volumesJson.RootElement.GetProperty("storageBasePath").GetString());
+      Assert.Equal(NodeBackupTask.FsOutboxPartName,
+        volumesJson.RootElement.GetProperty("outboxPart").GetString());
+      Assert.Equal(NodeBackupTask.FsPermanentFailuresPartName,
+        volumesJson.RootElement.GetProperty("permanentFailuresPart").GetString());
+    }
+
+    var srcKeyFile = Path.Combine(_work, "race-recovery.key");
+    File.WriteAllText(srcKeyFile, recoveryKey + "\n");
+    DropDatabases();
+    ProvisionWithProvisioner(dstApply, dstRoot, port);
+    var dstStorageBase = StorageBase(dstRoot, dstNode);
+    Assert.True(Directory.Exists(dstStorageBase));
+
+    var restore = NodeBackupTask.Restore(dstRoot, backup.BundlePath, srcKeyFile, InstallationId, Env);
+    Assert.True(restore.Ok, restore.Error);
+    Assert.True(restore.Verified);
+
+    var dstFs = ConnectionString(dstRoot, dstNode, "fs", port);
+    Assert.Equal(1L, QueryLong(dstFs,
+      $"SELECT count(*) FROM clips WHERE file_path = '{RaceClipPath}';"));
+    Assert.Equal(raceUid.ToString(), QueryString(dstFs,
+      $"SELECT clip_uid::text FROM clips WHERE file_path = '{RaceClipPath}';"));
+    Assert.Equal((long)RaceRevision, QueryLong(dstFs,
+      $"SELECT assignment_revision FROM clips WHERE file_path = '{RaceClipPath}';"));
+    Assert.Equal(1L, QueryLong(dstFs,
+      $"SELECT count(*) FROM clips WHERE file_path = '{RaceClipPath}' AND end_ts IS NOT NULL;"));
+    Assert.Equal(raceOutboxLine,
+      File.ReadAllText(Path.Combine(dstStorageBase, NodeBackupTask.OutboxFileName)));
+    Assert.Equal(permanentLine,
+      File.ReadAllText(Path.Combine(dstStorageBase, NodeBackupTask.PermanentFailuresFileName)));
   }
 
   private static (int ExitCode, string Stdout, string Stderr) RunCli(params string[] arguments)

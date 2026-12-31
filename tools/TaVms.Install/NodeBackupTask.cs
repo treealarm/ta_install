@@ -18,6 +18,13 @@ public sealed class NodeVolumeBinding
   public bool Disabled { get; set; }
   public bool RootExists { get; set; }
   public bool Writable { get; set; }
+}
+
+public sealed class NodeVolumeSnapshot
+{
+  public string BindingsDigest { get; set; } = "";
+  /// <summary>Node storage base (VMS_STORAGE_BASE_PATH) where the ingest tails live.</summary>
+  public string StorageBasePath { get; set; } = "";
   public string OutboxPart { get; set; } = "";
   public string OutboxSha256 { get; set; } = "";
   public int OutboxRecords { get; set; }
@@ -26,11 +33,6 @@ public sealed class NodeVolumeBinding
   public string PermanentFailuresSha256 { get; set; } = "";
   public int PermanentFailures { get; set; }
   public long PermanentFailuresBytes { get; set; }
-}
-
-public sealed class NodeVolumeSnapshot
-{
-  public string BindingsDigest { get; set; } = "";
   public List<NodeVolumeBinding> Storages { get; set; } = [];
 }
 
@@ -150,6 +152,8 @@ public static class NodeBackupTask
   public const string OutboxFileName = ".fs_ingest_outbox.jsonl";
   public const string PermanentFailuresFileName = ".fs_ingest_permanent_failures.jsonl";
   public const string FsTailPartName = "journal/vmsfs-tail.jsonl";
+  public const string FsOutboxPartName = "journal/fs-outbox.jsonl";
+  public const string FsPermanentFailuresPartName = "journal/fs-permanent-failures.jsonl";
   private const long BackupLockKey = 0x4E424B50; // "NBKP"
   private const int MaxCopyAttempts = 4;
   private static readonly string[] RequiredMetadataParts =
@@ -180,6 +184,9 @@ public static class NodeBackupTask
   /// <summary>Test seam invoked after a database dump finished while its snapshot is still open.</summary>
   internal static Action<string>? OnAfterDatabaseDump;
 
+  /// <summary>Test seam invoked after the Node ingest tails were captured and before the final VmsFs mark is read.</summary>
+  internal static Action? OnAfterIngestTailsCaptured;
+
   public static string PublishedBundleName(string serverId, string periodKey) =>
     $"node-{serverId}-{periodKey}.tvmb";
 
@@ -209,6 +216,7 @@ public static class NodeBackupTask
       if (string.IsNullOrWhiteSpace(serverId) || !BackupTaskSupport.IsSafeBundleIdentity(serverId))
         return new BackupCommandResult(false, "", $"node has no usable server_id ('{serverId}')");
       var resources = node.Resources ?? throw new ManifestException("node instance has no resources");
+      var nodeStorageBase = ResolveNodeStorageBase(fullRoot, resources.Paths, resources.Env);
       var refs = resources.SecretRefs ?? node.SecretRefs ?? [];
       var store = new SecretStore(fullRoot);
       var recoveryKey = BackupTaskSupport.ReadRecoveryKey(fullRoot, refs, store, env);
@@ -311,6 +319,43 @@ public static class NodeBackupTask
         Detail = $"status={copy.Status} generation={copy.ActiveGeneration} copies={copy.CopyCount}",
       });
 
+      // The ingest tails live once at the Node storage base (where video_srv writes them), not at
+      // a storage volume root. Capture them before the final VmsFs mark: a queued close that VmsFs
+      // accepts after this copy is in the journal tail below; if video_srv removes it from the
+      // outbox before the copy, the journal still carries it. Both copies together are allowed to
+      // overlap because replaying the same path does not create a second clip.
+      if (!Directory.Exists(nodeStorageBase))
+        return new BackupCommandResult(false, "",
+          $"node storage base '{nodeStorageBase}' is unavailable; the slice could not be coordinated");
+      volumes.StorageBasePath = nodeStorageBase;
+      var outboxPath = Path.Combine(nodeStorageBase, OutboxFileName);
+      var permanentPath = Path.Combine(nodeStorageBase, PermanentFailuresFileName);
+      var outboxCopy = TryCopyStable(outboxPath, workDir, "fs-outbox.jsonl", cancellationToken);
+      var permanentCopy = TryCopyStable(permanentPath, workDir, "fs-permanent-failures.jsonl", cancellationToken);
+      if (outboxCopy is null && File.Exists(outboxPath))
+        return new BackupCommandResult(false, "",
+          $"ingest outbox tail '{outboxPath}' changed repeatedly during the backup");
+      if (permanentCopy is null && File.Exists(permanentPath))
+        return new BackupCommandResult(false, "",
+          $"permanent ingest failure tail '{permanentPath}' changed during the backup");
+      if (outboxCopy is { } oc)
+      {
+        volumes.OutboxPart = FsOutboxPartName;
+        volumes.OutboxSha256 = oc.Sha256;
+        volumes.OutboxBytes = oc.Bytes;
+        volumes.OutboxRecords = CountLines(oc.Path);
+        parts.Add(BackupInputPart.FromFile(volumes.OutboxPart, "journal", null, oc.Path));
+      }
+      if (permanentCopy is { } pc)
+      {
+        volumes.PermanentFailuresPart = FsPermanentFailuresPartName;
+        volumes.PermanentFailuresSha256 = pc.Sha256;
+        volumes.PermanentFailuresBytes = pc.Bytes;
+        volumes.PermanentFailures = CountLines(pc.Path);
+        parts.Add(BackupInputPart.FromFile(volumes.PermanentFailuresPart, "journal", null, pc.Path));
+      }
+      OnAfterIngestTailsCaptured?.Invoke();
+
       // Owner mark: VmsFs changes continuously (recording must not stop). The bundle carries the
       // snapshot plus the change journal tail between the snapshot mark and the coordinated final
       // mark; a gap in that tail aborts the backup.
@@ -349,45 +394,23 @@ public static class NodeBackupTask
         });
       }
 
-      // Owner mark: volume bindings must still be present and writable after the export; the
-      // outbox tails are copied from a stable state (retried if video_srv appended meanwhile).
-      var volumeFinal = ReadVolumeBindingsFresh(cfgDb, host, port);
-      if (!string.Equals(volumes.BindingsDigest, volumeFinal.BindingsDigest, StringComparison.Ordinal))
-        return new BackupCommandResult(false, "", "storage bindings changed during the backup; the slice could not be coordinated");
+      // Owner mark: after the final VmsFs mark, re-check both the applied configuration generation
+      // and the volume bindings, and probe every enabled volume root. Any movement aborts the backup.
+      var postTailCopy = ReadCopyDescriptorFresh(cfgDb, host, port);
+      var postTailBindings = ReadVolumeBindingsFresh(cfgDb, host, port);
+      var postTailCfgMark = ConfigMark(postTailCopy, postTailBindings);
+      if (!string.Equals(cfgMark, postTailCfgMark, StringComparison.Ordinal))
+        return new BackupCommandResult(false, "",
+          "node configuration or volume bindings changed during the backup; the slice could not be coordinated");
+      var volumeFinal = postTailBindings;
       foreach (var storage in volumes.Storages)
       {
         if (storage.Disabled) continue;
         if (!Directory.Exists(storage.RootPath) || !ProbeWritable(storage.RootPath))
           return new BackupCommandResult(false, "",
             $"storage '{storage.StorageId}' root '{storage.RootPath}' is unavailable; the slice could not be coordinated");
-        var outbox = Path.Combine(storage.RootPath, OutboxFileName);
-        var permanent = Path.Combine(storage.RootPath, PermanentFailuresFileName);
-        var outboxCopy = TryCopyStable(outbox, workDir,
-          $"fs-outbox-{storage.StorageId}.jsonl", cancellationToken);
-        var permanentCopy = TryCopyStable(permanent, workDir,
-          $"fs-permanent-failures-{storage.StorageId}.jsonl", cancellationToken);
-        if (outboxCopy is null && File.Exists(outbox))
-          return new BackupCommandResult(false, "", $"ingest outbox tail '{outbox}' changed repeatedly during the backup");
-        if (permanentCopy is null && File.Exists(permanent))
-          return new BackupCommandResult(false, "", $"permanent ingest failure tail '{permanent}' changed during the backup");
-        if (outboxCopy is { } oc)
-        {
-          storage.RootExists = true;
-          storage.Writable = ProbeWritable(storage.RootPath);
-          storage.OutboxPart = $"journal/fs-outbox/{storage.StorageId}.jsonl";
-          storage.OutboxSha256 = oc.Sha256;
-          storage.OutboxBytes = oc.Bytes;
-          storage.OutboxRecords = CountLines(oc.Path);
-          parts.Add(BackupInputPart.FromFile(storage.OutboxPart, "journal", null, oc.Path));
-        }
-        if (permanentCopy is { } pc)
-        {
-          storage.PermanentFailuresPart = $"journal/fs-permanent-failures/{storage.StorageId}.jsonl";
-          storage.PermanentFailuresSha256 = pc.Sha256;
-          storage.PermanentFailuresBytes = pc.Bytes;
-          storage.PermanentFailures = CountLines(pc.Path);
-          parts.Add(BackupInputPart.FromFile(storage.PermanentFailuresPart, "journal", null, pc.Path));
-        }
+        storage.RootExists = true;
+        storage.Writable = true;
       }
       ownerMarks.Add(new BackupOwnerMark
       {
@@ -710,6 +733,23 @@ public static class NodeBackupTask
     return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
   }
 
+  private static string ResolveNodeStorageBase(
+    string root, IReadOnlyDictionary<string, string>? paths, IReadOnlyDictionary<string, string>? env)
+  {
+    var configured = paths is not null && paths.TryGetValue("storage", out var storagePath)
+      ? storagePath
+      : null;
+    if (string.IsNullOrWhiteSpace(configured) && env is not null)
+      configured = env.TryGetValue("VMS_STORAGE_BASE_PATH", out var envPath) ? envPath : null;
+    if (string.IsNullOrWhiteSpace(configured))
+      throw new ManifestException("node manifest has no storage base path");
+    var normalized = configured.Replace('/', Path.DirectorySeparatorChar);
+    var full = Path.IsPathFullyQualified(normalized)
+      ? Path.GetFullPath(normalized)
+      : Path.GetFullPath(Path.Combine(root, normalized));
+    return Path.TrimEndingDirectorySeparator(full);
+  }
+
   private static void FillCfgVerification(
     NpgsqlConnection conn, NpgsqlTransaction? tx, NodeVerificationSummary verification)
   {
@@ -965,6 +1005,7 @@ public static class NodeBackupTask
       var port = BackupTaskSupport.PostgresPort(manifestDoc, resources, env);
       var targetDbs = BackupTaskSupport.ResolveDatabases(resources, refs, store, "Node");
       var slot = targetNode.Slot ?? throw new ManifestException("target Node instance has no slot");
+      var targetStorageBase = ResolveNodeStorageBase(fullRoot, targetNode.Paths, targetNode.Env);
 
       var key = BackupTaskSupport.ReadRecoveryKeyFile(recoveryKeyFile);
       var fullBundlePath = Path.GetFullPath(bundlePath);
@@ -1010,11 +1051,10 @@ public static class NodeBackupTask
             reader.CopyNextPart(output, BackupTaskSupport.MaxMetadataPartBytes, cancellationToken);
             captured[part.Name] = output.ToArray();
           }
-          else if (part.Name.StartsWith("journal/fs-outbox/", StringComparison.Ordinal) ||
-                   part.Name.StartsWith("journal/fs-permanent-failures/", StringComparison.Ordinal))
+          else if (part.Name is FsOutboxPartName or FsPermanentFailuresPartName)
           {
-            // Ingest tails are verified again in the second pass when written to their roots;
-            // validate their hash now with bounded memory.
+            // Ingest tails are verified again in the second pass when written to the Node storage
+            // base; validate their hash now with bounded memory.
             reader.CopyNextPart(Stream.Null, null, cancellationToken);
           }
           else
@@ -1224,7 +1264,7 @@ public static class NodeBackupTask
         ?? throw new InvalidDataException("bundle volumes metadata is missing");
       entry.Phase = "verifying-files";
       BackupTaskSupport.SaveJournal(journalPath, journal);
-      RestoreIngestTails(fullBundlePath, key, volumes, entry, cancellationToken);
+      RestoreIngestTails(fullBundlePath, key, volumes, targetStorageBase, entry, cancellationToken);
       VerifyRestoredDisksAndClips(host, port, targetDbs, volumes, entry);
 
       // Write admission is a separate marker from restore.pending: releasing the start gate does
@@ -1613,17 +1653,25 @@ public static class NodeBackupTask
   }
 
   private static void RestoreIngestTails(
-    string bundlePath, byte[] key, NodeVolumeSnapshot volumes,
+    string bundlePath, byte[] key, NodeVolumeSnapshot volumes, string targetBasePath,
     NodeRestoreJournalEntry entry, CancellationToken ct)
   {
-    // Scan the bundle once and capture the outbox/permanent-failure parts listed in volumes.
+    var needed = new HashSet<string>(StringComparer.Ordinal);
+    if (!string.IsNullOrEmpty(volumes.OutboxPart)) needed.Add(volumes.OutboxPart);
+    if (!string.IsNullOrEmpty(volumes.PermanentFailuresPart)) needed.Add(volumes.PermanentFailuresPart);
+    if (needed.Count == 0)
+    {
+      entry.Files["ingest-tails"] = "none";
+      return;
+    }
+
+    // Scan the bundle once and capture the Node-level outbox/permanent-failure parts.
     var partsByName = new Dictionary<string, byte[]>(StringComparer.Ordinal);
     using (var reader = BackupBundleReader.Open(bundlePath, key))
     {
       foreach (var part in reader.Manifest.Parts)
       {
-        if (part.Name.StartsWith("journal/fs-outbox/", StringComparison.Ordinal) ||
-            part.Name.StartsWith("journal/fs-permanent-failures/", StringComparison.Ordinal))
+        if (needed.Contains(part.Name))
         {
           using var output = new MemoryStream();
           reader.CopyNextPart(output, BackupTaskSupport.MaxMetadataPartBytes, ct);
@@ -1637,18 +1685,12 @@ public static class NodeBackupTask
       reader.EnsureEnd();
     }
 
-    foreach (var storage in volumes.Storages)
-    {
-      if (string.IsNullOrWhiteSpace(storage.RootPath)) continue;
-      if (!Directory.Exists(storage.RootPath))
-      {
-        entry.MissingVolumes.Add($"{storage.StorageId} {storage.RootPath}");
-        continue;
-      }
-      RestoreTailFile(storage.RootPath, OutboxFileName, storage.OutboxPart, storage.OutboxSha256, partsByName);
-      RestoreTailFile(storage.RootPath, PermanentFailuresFileName,
-        storage.PermanentFailuresPart, storage.PermanentFailuresSha256, partsByName);
-    }
+    if (!Directory.Exists(targetBasePath))
+      throw new ManifestException(
+        $"node storage base '{targetBasePath}' is unavailable; ingest tails cannot be restored");
+    RestoreTailFile(targetBasePath, OutboxFileName, volumes.OutboxPart, volumes.OutboxSha256, partsByName);
+    RestoreTailFile(targetBasePath, PermanentFailuresFileName,
+      volumes.PermanentFailuresPart, volumes.PermanentFailuresSha256, partsByName);
     entry.Files["ingest-tails"] = "restored";
   }
 
@@ -1704,7 +1746,7 @@ public static class NodeBackupTask
     var fs = databases.SingleOrDefault(d => d.Key == "fs");
     if (fs is null) return;
 
-    var indexed = new HashSet<string>(StringComparer.Ordinal);
+    var indexed = new HashSet<(string StorageId, string Relative)>();
     using (var connection = new NpgsqlConnection(fs.ConnectionString(host, port).ConnectionString))
     {
       connection.Open();
@@ -1720,7 +1762,8 @@ public static class NodeBackupTask
           var startTs = reader.GetDateTime(3);
           var unclosed = reader.IsDBNull(4);
           var normalized = NormalizeRelative(filePath);
-          indexed.Add(normalized);
+          if (!string.IsNullOrEmpty(storageId))
+            indexed.Add((storageId, normalized));
           if (unclosed)
             entry.UnclosedSegments.Add($"{uid} {filePath} start={startTs:O}");
           if (string.IsNullOrEmpty(storageId) || !storages.TryGetValue(storageId, out var storage))
@@ -1753,7 +1796,7 @@ public static class NodeBackupTask
                  .OrderBy(f => f, StringComparer.Ordinal))
       {
         var relative = NormalizeRelative(Path.GetRelativePath(root, file));
-        if (!indexed.Contains(relative))
+        if (!indexed.Contains((storageId, relative)))
           entry.UnindexedFiles.Add($"{relative} storage={storageId}");
       }
     }

@@ -39,19 +39,22 @@ A Node instance has its own local backup task (`NodeBackupTask`, same `.tvmb` fo
 `ownerKind: node`, owner `server_id`, no Site realm/map and no maintenance pause). The bundle
 holds its databases (`db/<key>.sql`), settings, secrets (never `backup-recovery.key`), the
 applied configuration copy descriptor, volume bindings, the VmsFs change-journal tail
-(`journal/vmsfs-tail.jsonl`) and the ingest retry outbox/permanent-failure tails of each storage
-root. The bundle is marked consistent only when every owner's mark is coordinated: the
-configuration copy and storage bindings must not move during the export, the VmsFs journal must
-cover the whole interval between its snapshot mark and the final mark (replayed on restore), and
-the volume roots must exist and be writable; otherwise the backup is aborted and recording is
-never paused. The Site task keeps requiring the maintenance barrier proof; a Node run with
+(`journal/vmsfs-tail.jsonl`) and one pair of ingest retry outbox/permanent-failure tails
+(`journal/fs-outbox.jsonl`, `journal/fs-permanent-failures.jsonl`) read from the Node storage base
+where `video_srv` writes them, independent of the registered storage volumes. The bundle is marked
+consistent only when every owner's mark is coordinated: the configuration copy and storage
+bindings must not move during the export, the ingest tails are copied from a stable snapshot
+before the final VmsFs mark, the VmsFs journal covers the whole interval between its snapshot mark
+and the final mark (replayed on restore), and the volume roots must exist and be writable;
+otherwise the backup is aborted and recording is never paused. The Site task keeps requiring the maintenance barrier proof; a Node run with
 `--role node` refuses `--barrier-version` and `verify-target`/`backup` auto-detect a Node-only
 manifest.
 
 `restore` for a Node target checks layout identity (profile, slot, databases, server id and app
-pair), restores the database snapshots, replays the VmsFs journal tail, verifies disks, clips and
-the restored ingest tail, and reports missing files/volumes in the restore journal and in the
-CLI JSON (`missingFiles`). `restore.pending` gates service start while a restore is unfinished.
+pair), restores the database snapshots, replays the VmsFs journal tail, restores the ingest tails
+once into the target Node storage base (checking hashes and never overwriting a different existing
+file), verifies disks, clips and the restored ingest tails, and reports missing files/volumes in
+the restore journal and in the CLI JSON (`missingFiles`). `restore.pending` gates service start while a restore is unfinished.
 After a verified restore the Node stays **read-only** through a separate
 `installations/<id>/node-write-admission.json` marker (`state: read_only`): removing the start
 marker does not confirm that the previous executor is isolated or that the restored assignments
