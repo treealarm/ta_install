@@ -759,7 +759,7 @@
           "protocol": "grpc",
           "placement": false,
           "needsData": true,
-          "needsStorage": false,
+          "needsStorage": true,
           "needsExports": false
         }
       ],
@@ -870,6 +870,12 @@
           "service": "vmscfg",
           "source": "instances/ta2/logs",
           "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmscfg",
+          "source": "instances/ta2/media_storage",
+          "target": "/var/lib/ta-vms/media_storage",
           "mode": "rw"
         },
         {
@@ -1323,7 +1329,7 @@
           "protocol": "grpc",
           "placement": false,
           "needsData": true,
-          "needsStorage": false,
+          "needsStorage": true,
           "needsExports": false
         }
       ],
@@ -1434,6 +1440,12 @@
           "service": "vmscfg",
           "source": "instances/ta3/logs",
           "target": "/var/lib/ta-vms/logs",
+          "mode": "rw"
+        },
+        {
+          "service": "vmscfg",
+          "source": "instances/ta3/media_storage",
+          "target": "/var/lib/ta-vms/media_storage",
           "mode": "rw"
         },
         {

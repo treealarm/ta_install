@@ -366,6 +366,14 @@ public static class ServiceMaterializer
       env[key] = value;
     }
     env["APP_ID"] = service.AppId;
+    if (service.Key == "vmscfg")
+    {
+      // VmsCfg treats DAPR_MAP_APP_ID as the switch asking VmsMap for an executable map slice.
+      // The real assembler is connected in plan 47e; until then the installer must not hand the
+      // app id to VmsCfg, or every node configuration artifact fails on VmsMap's
+      // FailedPrecondition.
+      env.Remove("DAPR_MAP_APP_ID");
+    }
     // The configuration authority is the VmsCfg inside the same contour: a Node reads its own
     // local VmsCfg (plan 47d), never the Site's. A shared legacy .env can name another machine's
     // app id, so the local service's planned id wins.
@@ -489,6 +497,9 @@ public static class ServiceMaterializer
           version: "v1"
           configuration:
             connectionString: {{YamlString(Path.GetFullPath(store.Resolve(instance.Paths["resolver"]))) }}
+            # Every sidecar of the contour shares this file; WAL needs cross-process shared
+            # memory the way SQLite expects it, and an unsupported mount may corrupt it.
+            disableWAL: "true"
 
       """;
     store.WriteFile($"{daprDir}/config.yaml", configYaml, secret: true);
