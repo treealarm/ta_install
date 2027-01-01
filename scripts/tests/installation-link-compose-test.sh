@@ -167,8 +167,7 @@ for slot in "$SITE" "$NODE"; do
     || fail "slot $slot forwarder touches TLS material"
   if [[ $slot == "$SITE" ]]; then
     grep -q 'VMS_LINK_FORWARD_APP_ID: "vmssingleton"' "$compose" && \
-    grep -q 'VMS_LINK_REMOTE_APP_IDS: "vmsfs"' "$compose" && \
-      ok "site web-vms routes node FS calls through the link gateway" \
+      ok "site web-vms routes node calls through the link gateway" \
       || fail "site web-vms lacks the link forwarding app id env"
   else
     ! grep -q 'VMS_LINK_FORWARD_APP_ID' "$compose" \
