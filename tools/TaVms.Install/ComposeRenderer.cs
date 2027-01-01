@@ -298,11 +298,12 @@ public sealed class ComposeRenderer : IPlatformRenderer
       env["VMS_LINK_TLS_CA"] = $"/run/secrets/link/{LinkFixtureMaterializer.CaFile}";
       env["VMS_LINK_MEMBERSHIP_FILE"] = $"/run/secrets/link/{LinkFixtureMaterializer.MembershipFile}";
     }
-    if (context.LinkFixture is not null && service.Key == "web-vms" && instance.Role == "site")
+    if (context.LinkFixture is not null && instance.Role == "site" &&
+        service.Key is "web-vms" or "vmsmap" or "vmsptztrackingsingleton")
     {
-      // Site-side Node clients (web_srv through DaprServiceInvokerFactory) address every linked
-      // Node service through the SiteLink gateway app id; the target contour, service kind,
-      // member and app id travel in separate metadata fields and the gateway resolves the route.
+      // Site-side Node clients (through DaprServiceInvokerFactory) address every linked Node
+      // service through the SiteLink gateway app id; the target contour, service kind, member
+      // and app id travel in separate metadata fields and the gateway resolves the route.
       var forwardAppId = instance.Services.FirstOrDefault(s => s.Key == "vmssingleton")?.AppId;
       if (!string.IsNullOrWhiteSpace(forwardAppId))
         env["VMS_LINK_FORWARD_APP_ID"] = forwardAppId;
