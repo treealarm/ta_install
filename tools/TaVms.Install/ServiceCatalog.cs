@@ -57,7 +57,9 @@ internal static class ServiceCatalog
     // A Node's local VmsCfg (plan 47d): the same binary over its own ta_cfg_<slot> database and
     // contour, serving the applied Site slice to the node's services. Appended after the paired
     // services so their planned ports keep their existing offsets.
-    new("vmscfg", "node", "fixed:vmscfg", "grpc"),
+    // The Node's VmsCfg verifies storage roots against the local base before applying a slice
+    // (plan 47d §2), so it must see the node storage volume too.
+    new("vmscfg", "node", "fixed:vmscfg", "grpc", NeedsStorage: true),
     // Pre-47a joined nodes ran their own web under the node suffix; kept only when importing
     // that layout, never part of a new Node profile (47b).
     new("web-vms", "node", "suffix:web-vms", "http", NeedsExports: true, LegacyOnly: true),

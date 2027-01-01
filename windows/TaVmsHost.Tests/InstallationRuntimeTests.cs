@@ -154,6 +154,29 @@ public sealed class InstallationRuntimeTests : IDisposable
   }
 
   [Fact]
+  public void Vmscfg_does_not_receive_the_map_slice_source_before_47e()
+  {
+    const string mapAppIdKey = "DAPR_MAP_APP_ID";
+    const string cfgServiceKey = "vmscfg";
+    const string singletonServiceKey = "vmssingleton";
+    var registry = Path.Combine(_work, "map-registry");
+    var root = Path.Combine(_work, "map-root");
+    var baseEnv = ShippedBaseEnv();
+    Assert.Equal("vmsmap", baseEnv[mapAppIdKey]);
+    var result = InstallationApplier.Apply(Manifest(NodeTasksManifest), Options(registry, root, baseEnv));
+    ServiceMaterializer.Materialize(
+      result.Plan, new SecretStore(root), baseEnv, root, "compose", requireContracts: true);
+    var site = result.Plan.Instances.Single(i => i.Role == "site");
+    var config = Path.Combine(root, "instances", site.Slot, "config");
+    Assert.False(ReadEnvFile(Path.Combine(config, $"{cfgServiceKey}.env")).ContainsKey(mapAppIdKey));
+    Assert.Equal("vmsmap", ReadEnvLine(Path.Combine(config, $"{singletonServiceKey}.env"), mapAppIdKey));
+    // The Node's VmsCfg verifies storage roots against the local base before applying a slice.
+    var node = result.Plan.Instances.Single(i => i.Role == "node");
+    Assert.Contains(node.Mounts, m =>
+      m.Service == cfgServiceKey && m.Target == "/var/lib/ta-vms/media_storage");
+  }
+
+  [Fact]
   public void Empty_node_renders_no_worker_or_roi_processes_sidecars_or_targets()
   {
     var registry = Path.Combine(_work, "empty-registry");

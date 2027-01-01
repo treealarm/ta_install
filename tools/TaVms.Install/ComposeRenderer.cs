@@ -540,6 +540,9 @@ public static class ComposeMaterializer
             version: "v1"
             configuration:
               connectionString: "/dapr-state/nameresolution.db"
+              # Every sidecar of the contour shares this file through a bind mount; WAL needs
+              # cross-container shared memory and corrupts on Docker Desktop's virtiofs.
+              disableWAL: "true"
 
         """;
       store.WriteFile($"{daprDir}/config.yaml", config, secret: true);
