@@ -186,9 +186,6 @@ NODE_COMPOSE="$WORK/root/instances/$NODE/compose.yml"
 grep -q "      VMS_LINK_FORWARD_APP_ID: \"$SITE_GATEWAY_APP\"" "$SITE_COMPOSE" \
   && ok "site web-vms compose routes FS calls to the link gateway" \
   || fail "site web-vms compose lacks VMS_LINK_FORWARD_APP_ID"
-grep -q "      VMS_LINK_REMOTE_APP_IDS: \"$NODE_FS_APP\"" "$SITE_COMPOSE" \
-  && ok "site web-vms remote FS app id comes from the rendered plan" \
-  || fail "site web-vms compose lacks VMS_LINK_REMOTE_APP_IDS"
 PROJECTS+=("tavms-$SITE:$SITE_COMPOSE" "tavms-$NODE:$NODE_COMPOSE")
 SITE_PROJECT="tavms-$SITE"
 NODE_PROJECT="tavms-$NODE"

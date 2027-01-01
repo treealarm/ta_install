@@ -546,9 +546,8 @@ public sealed class PlatformRenderTests
       var siteCompose = files[ComposeRenderer.InstanceComposePath(site.Slot)].Content;
       var nodeCompose = files[ComposeRenderer.InstanceComposePath(node.Slot)].Content;
       var forwardAppId = site.Services.Single(s => s.Key == "vmssingleton").AppId;
-      var remoteFsAppId = node.Services.Single(s => s.Key == "vmsfs").AppId;
       Assert.Contains($"      VMS_LINK_FORWARD_APP_ID: \"{forwardAppId}\"", siteCompose);
-      Assert.Contains($"      VMS_LINK_REMOTE_APP_IDS: \"{remoteFsAppId}\"", siteCompose);
+      Assert.DoesNotContain("VMS_LINK_REMOTE_APP_IDS", siteCompose);
       Assert.DoesNotContain("VMS_LINK_FORWARD_APP_ID", nodeCompose);
 
       var plain = PlatformRenderers.For("compose").Render(plan, Context("compose")).ToDictionary(f => f.RelativePath);
