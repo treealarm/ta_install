@@ -163,8 +163,9 @@ internal static partial class Infrastructure
   // The same rule scripts/prepare-databases.sh applies in Docker: every POSTGRES_<NAME>_DB in the
   // environment names a database this stack owns, and a missing one is created. POSTGRES_DB itself
   // does not match — it needs at least one character between the prefix and the suffix. A node owns
-  // only its filesystem database: the core's POSTGRES_*_DB names arrive in its packaged .env and
-  // must not be created or checked on the core's server.
+  // only its own local databases — the filesystem one and the reactions journal: the core's
+  // POSTGRES_*_DB names arrive in its packaged .env and must not be created or checked on the
+  // core's server.
   [GeneratedRegex(@"^POSTGRES_[A-Z0-9_]+_DB$")]
   private static partial Regex DatabaseVariable();
 
@@ -174,13 +175,15 @@ internal static partial class Infrastructure
     var names = new List<(string, string)>();
     foreach (var (key, value) in env.Where(kv => DatabaseVariable().IsMatch(kv.Key)).OrderBy(kv => kv.Key, StringComparer.Ordinal))
     {
-      if (role == Role.Node && !key.StartsWith("POSTGRES_FS_", StringComparison.Ordinal))
+      if (role == Role.Node
+          && !key.StartsWith("POSTGRES_FS_", StringComparison.Ordinal)
+          && !key.StartsWith("POSTGRES_REACTIONS_", StringComparison.Ordinal))
         continue;
       if (string.IsNullOrWhiteSpace(value))
       {
         if (role == Role.Node)
           throw new InvalidOperationException(
-            $"{key} is set but empty: a node requires its own filesystem database name");
+            $"{key} is set but empty: a node requires its own local database name");
         log.LogWarning("{Variable} is set but empty, skipped", key);
         continue;
       }
@@ -188,7 +191,7 @@ internal static partial class Infrastructure
     }
     if (names.Count == 0)
       throw new InvalidOperationException(role == Role.Node
-        ? "No POSTGRES_FS_DB variable in the environment: a node creates only its own filesystem database"
+        ? "No POSTGRES_FS_DB or POSTGRES_REACTIONS_DB variable in the environment: a node creates only its own local databases"
         : "No POSTGRES_*_DB variables in the environment: nothing names the databases");
     return names;
   }

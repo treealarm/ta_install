@@ -329,28 +329,57 @@ validate_node_env_file() {
   done
 }
 
-# The node's own filesystem database: its local PostgreSQL, created once at join and kept on every
-# 'up'. Never a DSN; the services read POSTGRES_FS_* from distributed.env (write_machine_env).
+# The node's own databases (ta_fs and ta_reactions): its local PostgreSQL, created once at join and
+# kept on every 'up'. Never a DSN; the services read POSTGRES_FS_* and POSTGRES_REACTIONS_* from
+# distributed.env (write_machine_env). One local PostgreSQL serves both, so the reactions block
+# shares the filesystem block's server and account; a node joined before the reactions block existed
+# gets it added here from that block.
 ensure_node_env() {
   local file=$DIST/node.env
   if [[ -f $file ]]; then
     validate_node_env_file "$file"
+    local key missing=0 rhost rport ruser rpassword rdb
+    for key in POSTGRES_REACTIONS_HOST POSTGRES_REACTIONS_PORT POSTGRES_REACTIONS_USER POSTGRES_REACTIONS_PASSWORD POSTGRES_REACTIONS_DB; do
+      if [[ -z $(env_file_value "$file" "$key") ]]; then missing=1; fi
+    done
+    if [[ $missing == 1 ]]; then
+      rhost=$(env_file_value "$file" POSTGRES_REACTIONS_HOST)
+      rport=$(env_file_value "$file" POSTGRES_REACTIONS_PORT)
+      ruser=$(env_file_value "$file" POSTGRES_REACTIONS_USER)
+      rpassword=$(env_file_value "$file" POSTGRES_REACTIONS_PASSWORD)
+      rdb=$(env_file_value "$file" POSTGRES_REACTIONS_DB)
+      {
+        if [[ -z $rhost ]]; then echo "POSTGRES_REACTIONS_HOST=$(env_file_value "$file" POSTGRES_FS_HOST)"; fi
+        if [[ -z $rport ]]; then echo "POSTGRES_REACTIONS_PORT=$(env_file_value "$file" POSTGRES_FS_PORT)"; fi
+        if [[ -z $ruser ]]; then echo "POSTGRES_REACTIONS_USER=$(env_file_value "$file" POSTGRES_FS_USER)"; fi
+        if [[ -z $rpassword ]]; then echo "POSTGRES_REACTIONS_PASSWORD=$(env_file_value "$file" POSTGRES_FS_PASSWORD)"; fi
+        if [[ -z $rdb ]]; then echo "POSTGRES_REACTIONS_DB=ta_reactions"; fi
+      } >> "$file"
+      echo "added the reactions database block to $file: the same local PostgreSQL as ta_fs"
+    fi
     return 0
   fi
   if postgres_initialised; then
     die "$file is missing but data/postgres is already initialised; restore $file (at least POSTGRES_FS_USER and POSTGRES_FS_PASSWORD) from backup — a generated password would not change the existing PostgreSQL account"
   fi
+  local password
+  password=$(openssl rand -hex 24)
   (
     umask 077
     cat > "$file" <<EOF
 POSTGRES_FS_HOST=127.0.0.1
 POSTGRES_FS_PORT=5432
 POSTGRES_FS_USER=postgres
-POSTGRES_FS_PASSWORD=$(openssl rand -hex 24)
+POSTGRES_FS_PASSWORD=$password
 POSTGRES_FS_DB=ta_fs
+POSTGRES_REACTIONS_HOST=127.0.0.1
+POSTGRES_REACTIONS_PORT=5432
+POSTGRES_REACTIONS_USER=postgres
+POSTGRES_REACTIONS_PASSWORD=$password
+POSTGRES_REACTIONS_DB=ta_reactions
 EOF
   )
-  echo "wrote $file: this node's own ta_fs database"
+  echo "wrote $file: this node's own ta_fs and ta_reactions databases"
 }
 
 # This machine's own part of the environment, after the shared part, as one file compose reads.
@@ -409,8 +438,8 @@ write_machine_env() {
     echo "DAPR_ANALYTICS_WORKER_APP_IDS=$worker"
     # A node: the core's shared values, last, so that they win over this machine's .env.
     if [[ -f "$DIST/core.env" ]]; then cat "$DIST/core.env"; fi
-    # A node's own filesystem database block, last as well, so it wins over anything the core's
-    # package or .env say about POSTGRES_FS_*.
+    # A node's own database blocks, last as well, so they win over anything the core's package or
+    # .env say about POSTGRES_FS_* and POSTGRES_REACTIONS_*.
     if [[ $role == node && -f "$DIST/node.env" ]]; then cat "$DIST/node.env"; fi
   } > "$DIST/distributed.env"
 }

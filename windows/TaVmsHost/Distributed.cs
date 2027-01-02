@@ -294,12 +294,13 @@ internal static class Distributed
   private static string CoreService(Dictionary<string, string> core, string key, string otherwise) =>
     core.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value) ? value : otherwise;
 
-  // The node's own filesystem database (ta_fs on its local PostgreSQL), written once into site.env.
-  // The installer's New-SiteEnv normally generates it before join; a direct join, or a node joined
-  // before the block existed, gets the missing values generated here only while PostgreSQL has not
-  // been initialised yet. Once its cluster exists, the credentials are already fixed in it; losing
-  // the block must ask for the saved values instead of inventing ones the server will refuse.
-  // Never a DSN.
+  // The node's own databases (ta_fs and ta_reactions on its local PostgreSQL), written once into
+  // site.env. The installer's New-SiteEnv normally generates them before join; a direct join, or a
+  // node joined before a block existed, gets the missing values generated here only while
+  // PostgreSQL has not been initialised yet. Once its cluster exists, the credentials are already
+  // fixed in it; losing the block must ask for the saved values instead of inventing ones the
+  // server will refuse. The reactions block shares the filesystem block's server and credentials:
+  // a node runs one local PostgreSQL, and only the database name differs. Never a DSN.
   private static List<(string Key, string Value)> NodeDatabaseBlock(StackConfig config)
   {
     string Existing(string key) =>
@@ -328,13 +329,32 @@ internal static class Distributed
     var user = Existing("POSTGRES_FS_USER");
     var password = Existing("POSTGRES_FS_PASSWORD");
     var database = Existing("POSTGRES_FS_DB");
+    var fsHost = host.Length > 0 ? host : "127.0.0.1";
+    var fsPort = port.Length > 0 ? port : FreePort(5432).ToString(CultureInfo.InvariantCulture);
+    var fsUser = user.Length > 0 ? user : "postgres";
+    var fsPassword = password.Length > 0 ? password : NewSecret();
+
+    // A saved reactions value wins; otherwise the filesystem block's (its own server and account),
+    // so a node joined before the reactions block existed keeps working with the database it has.
+    string Reactions(string field, string fsValue)
+    {
+      var own = Existing($"POSTGRES_REACTIONS_{field}");
+      return own.Length > 0 ? own : fsValue;
+    }
+
+    var reactionsDatabase = Existing("POSTGRES_REACTIONS_DB");
     return
     [
-      ("POSTGRES_FS_HOST", host.Length > 0 ? host : "127.0.0.1"),
-      ("POSTGRES_FS_PORT", port.Length > 0 ? port : FreePort(5432).ToString(CultureInfo.InvariantCulture)),
-      ("POSTGRES_FS_USER", user.Length > 0 ? user : "postgres"),
-      ("POSTGRES_FS_PASSWORD", password.Length > 0 ? password : NewSecret()),
+      ("POSTGRES_FS_HOST", fsHost),
+      ("POSTGRES_FS_PORT", fsPort),
+      ("POSTGRES_FS_USER", fsUser),
+      ("POSTGRES_FS_PASSWORD", fsPassword),
       ("POSTGRES_FS_DB", database.Length > 0 ? database : "ta_fs"),
+      ("POSTGRES_REACTIONS_HOST", Reactions("HOST", fsHost)),
+      ("POSTGRES_REACTIONS_PORT", Reactions("PORT", fsPort)),
+      ("POSTGRES_REACTIONS_USER", Reactions("USER", fsUser)),
+      ("POSTGRES_REACTIONS_PASSWORD", Reactions("PASSWORD", fsPassword)),
+      ("POSTGRES_REACTIONS_DB", reactionsDatabase.Length > 0 ? reactionsDatabase : "ta_reactions"),
     ];
   }
 

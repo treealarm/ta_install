@@ -260,17 +260,49 @@ function Get-DefaultNodeName {
 }
 
 function New-SiteEnv([string] $path) {
+  # What site.env already holds, so an upgrade keeps PostgreSQL's generated credentials and the
+  # node's reactions block shares the same server and account.
+  $existing = @{}
+  if (Test-Path $path) {
+    Get-Content $path | ForEach-Object {
+      if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') {
+        $value = $Matches[2].Trim()
+        if ($value -eq '""' -or $value -eq "''") { $value = '' }
+        $existing[$Matches[1]] = $value
+      }
+    }
+  }
+
+  # One local PostgreSQL on a node serves both ta_fs and ta_reactions: the two blocks share
+  # host, port, user and password, and only the database name differs. A saved value wins for its
+  # own key, then the filesystem block's, then one value generated for both blocks together.
+  $nodeDb = @{}
+  $nodeDbValue = {
+    param([string] $key, [string] $prefix, [scriptblock] $generate)
+    $own = "${prefix}_$key"
+    if ($existing.ContainsKey($own) -and $existing[$own]) { return $existing[$own] }
+    $fs = "POSTGRES_FS_$key"
+    if ($prefix -ne 'POSTGRES_FS' -and $existing.ContainsKey($fs) -and $existing[$fs]) { return $existing[$fs] }
+    if (-not $nodeDb.ContainsKey($key)) { $nodeDb[$key] = & $generate }
+    return $nodeDb[$key]
+  }
+
   # Generated for this machine. A new installation gets all of them; an upgrade gets only the ones a
   # newer version introduced, and nothing already in the file is touched: PostgreSQL, RabbitMQ and
   # Keycloak were set up with what is there. A node runs no RabbitMQ or Keycloak and its MediaMTX
   # and web use the core's credentials, which come in its package; it keeps only its own local
-  # PostgreSQL with ta_fs, whose block comes from here.
+  # PostgreSQL with ta_fs and ta_reactions, whose blocks come from here.
   $generated = if ($TheRole -eq 'node') { [ordered]@{
-    POSTGRES_FS_HOST          = { '127.0.0.1' }
-    POSTGRES_FS_PORT          = { Get-FreePort 5432 }
-    POSTGRES_FS_USER          = { 'postgres' }
-    POSTGRES_FS_PASSWORD      = { New-Secret }
+    POSTGRES_FS_HOST          = { & $nodeDbValue 'HOST' 'POSTGRES_FS' { '127.0.0.1' } }
+    POSTGRES_FS_PORT          = { & $nodeDbValue 'PORT' 'POSTGRES_FS' { Get-FreePort 5432 } }
+    POSTGRES_FS_USER          = { & $nodeDbValue 'USER' 'POSTGRES_FS' { 'postgres' } }
+    POSTGRES_FS_PASSWORD      = { & $nodeDbValue 'PASSWORD' 'POSTGRES_FS' { New-Secret } }
     POSTGRES_FS_DB            = { 'ta_fs' }
+    POSTGRES_REACTIONS_HOST   = { & $nodeDbValue 'HOST' 'POSTGRES_REACTIONS' { '127.0.0.1' } }
+    POSTGRES_REACTIONS_PORT   = { & $nodeDbValue 'PORT' 'POSTGRES_REACTIONS' { Get-FreePort 5432 } }
+    POSTGRES_REACTIONS_USER   = { & $nodeDbValue 'USER' 'POSTGRES_REACTIONS' { 'postgres' } }
+    POSTGRES_REACTIONS_PASSWORD = { & $nodeDbValue 'PASSWORD' 'POSTGRES_REACTIONS' { New-Secret } }
+    POSTGRES_REACTIONS_DB     = { 'ta_reactions' }
   } } else { [ordered]@{
     POSTGRES_PORT             = { Get-FreePort 5432 }
     POSTGRES_PASSWORD         = { New-Secret }
@@ -303,14 +335,7 @@ function New-SiteEnv([string] $path) {
     # below catches POSTGRES_FS_PASSWORD= and a later write supplies a real value. The one
     # exception is BACNET_LOCAL_IP=, which an administrator may leave empty on purpose so the
     # stack chooses the interface itself.
-    $present = @(Get-Content $path | ForEach-Object {
-      if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') {
-        $name = $Matches[1]
-        $value = $Matches[2].Trim()
-        if ($value -eq '""' -or $value -eq "''") { $value = '' }
-        if ($value -or $name -eq 'BACNET_LOCAL_IP') { $name }
-      }
-    })
+    $present = @($existing.Keys | Where-Object { $existing[$_] -or $_ -eq 'BACNET_LOCAL_IP' })
     if ($postgresInitialized) {
       $missingCredentials = @()
       foreach ($key in 'POSTGRES_FS_HOST', 'POSTGRES_FS_PORT', 'POSTGRES_FS_USER', 'POSTGRES_FS_PASSWORD', 'POSTGRES_FS_DB') {

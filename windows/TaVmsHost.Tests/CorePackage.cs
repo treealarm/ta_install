@@ -28,8 +28,10 @@ internal static partial class CorePackage
     var dir = core.DistributedDir;
     var key = File.ReadAllText(Path.Combine(dir, "core", "jwt.key"));
     var coreAddress = core.Env["CORE_ADDRESS"];
-    // As VmsCfg's NodePackage: POSTGRES_FS_DB belongs to the node's own PostgreSQL, not the core.
-    var coreEnv = core.Env.Where(kv => kv.Key != "POSTGRES_FS_DB" && CoreKeys().IsMatch(kv.Key))
+    // As VmsCfg's NodePackage: the node's own database blocks belong to its local PostgreSQL, not
+    // to the core's package.
+    var coreEnv = core.Env.Where(kv => !kv.Key.StartsWith("POSTGRES_FS_", StringComparison.Ordinal)
+        && !kv.Key.StartsWith("POSTGRES_REACTIONS_", StringComparison.Ordinal) && CoreKeys().IsMatch(kv.Key))
       .ToDictionary(kv => kv.Key, kv => kv.Value);
     foreach (var (k, v) in services ?? new Dictionary<string, string>
     {
