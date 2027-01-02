@@ -558,11 +558,12 @@ public static class InstallationPlanner
     // its own database, role and contour, separate from the Site's ta_cfg on the same host.
     var dbKeys = role == "site"
       ? new[] { "cfg", "map", "analytics", "state", "keycloak" }
-      : new[] { "fs", "state", "analytics", "cfg" };
+      : new[] { "fs", "state", "analytics", "cfg", "reactions" };
     var dbBases = new Dictionary<string, string>(StringComparer.Ordinal)
     {
       ["cfg"] = "ta_cfg", ["map"] = "ta_map", ["analytics"] = "ta_analytics",
       ["state"] = "ta_state", ["keycloak"] = "ta_keycloak", ["fs"] = "ta_fs",
+      ["reactions"] = "ta_reactions",
     };
     foreach (var dbKey in dbKeys)
     {
