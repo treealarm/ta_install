@@ -154,7 +154,7 @@ public sealed class InstallationRuntimeTests : IDisposable
   }
 
   [Fact]
-  public void Vmscfg_does_not_receive_the_map_slice_source_before_47e()
+  public void Vmscfg_receives_the_real_map_slice_source_from_47e()
   {
     const string mapAppIdKey = "DAPR_MAP_APP_ID";
     const string cfgServiceKey = "vmscfg";
@@ -168,7 +168,7 @@ public sealed class InstallationRuntimeTests : IDisposable
       result.Plan, new SecretStore(root), baseEnv, root, "compose", requireContracts: true);
     var site = result.Plan.Instances.Single(i => i.Role == "site");
     var config = Path.Combine(root, "instances", site.Slot, "config");
-    Assert.False(ReadEnvFile(Path.Combine(config, $"{cfgServiceKey}.env")).ContainsKey(mapAppIdKey));
+    Assert.Equal("vmsmap", ReadEnvLine(Path.Combine(config, $"{cfgServiceKey}.env"), mapAppIdKey));
     Assert.Equal("vmsmap", ReadEnvLine(Path.Combine(config, $"{singletonServiceKey}.env"), mapAppIdKey));
     // The Node's VmsCfg verifies storage roots against the local base before applying a slice.
     var node = result.Plan.Instances.Single(i => i.Role == "node");

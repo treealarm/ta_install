@@ -5,6 +5,7 @@ namespace TaVmsHost.Tests;
 public sealed class InfrastructureTests
 {
   private const string Database = "ta_fs";
+  private const string ReactionsDatabase = "ta_reactions";
   private const string StateDatabase = "ta_state";
   private const string NodeHost = "127.0.0.1";
   private const string NodePort = "5432";
@@ -16,17 +17,34 @@ public sealed class InfrastructureTests
   private const string CorePassword = "core-password";
 
   [Fact]
-  public void A_node_finds_only_its_own_filesystem_database_in_its_environment()
+  public void A_node_finds_only_its_own_local_databases_in_its_environment()
   {
     var env = NodeEnv();
     env["POSTGRES_CFG_DB"] = "ta_cfg";
+    env["POSTGRES_MAP_DB"] = "ta_map";
     env["POSTGRES_ANALYTICS_DB"] = "ta_analytics";
     env["POSTGRES_STATE_DB"] = StateDatabase;
     env["POSTGRES_KEYCLOAK_DB"] = "ta_keycloak";
 
     var names = Infrastructure.DatabaseNames(env, NullLogger.Instance, Role.Node);
 
-    Assert.Equal([("POSTGRES_FS_DB", Database)], names);
+    Assert.Equal(
+      [("POSTGRES_FS_DB", Database), ("POSTGRES_REACTIONS_DB", ReactionsDatabase)], names);
+  }
+
+  [Fact]
+  public void A_node_without_any_local_database_name_fails_fast()
+  {
+    var env = new Dictionary<string, string>
+    {
+      ["POSTGRES_CFG_DB"] = "ta_cfg",
+    };
+
+    var error = Assert.Throws<InvalidOperationException>(
+      () => Infrastructure.DatabaseNames(env, NullLogger.Instance, Role.Node));
+
+    Assert.Contains("POSTGRES_FS_DB", error.Message);
+    Assert.Contains("POSTGRES_REACTIONS_DB", error.Message);
   }
 
   [Fact]
@@ -118,6 +136,25 @@ public sealed class InfrastructureTests
   }
 
   [Fact]
+  public void A_node_resolves_its_reactions_database_from_its_own_block()
+  {
+    var env = NodeEnv();
+    env["POSTGRES_HOST"] = CoreHost;
+    env["POSTGRES_PORT"] = CorePort;
+    env["POSTGRES_USER"] = CoreUser;
+    env["POSTGRES_PASSWORD"] = CorePassword;
+    env["POSTGRES_REACTIONS_USER"] = "reactions-user";
+    env["POSTGRES_REACTIONS_PASSWORD"] = "reactions-password";
+
+    var server = Infrastructure.ResolveServer(env, Role.Node, "POSTGRES_REACTIONS_DB");
+
+    Assert.Equal(NodeHost, server.Host);
+    Assert.Equal(int.Parse(NodePort), server.Port);
+    Assert.Equal("reactions-user", server.User);
+    Assert.Equal("reactions-password", server.Password);
+  }
+
+  [Fact]
   public void A_node_block_with_a_non_numeric_port_is_refused()
   {
     var env = NodeEnv();
@@ -136,5 +173,10 @@ public sealed class InfrastructureTests
     ["POSTGRES_FS_USER"] = NodeUser,
     ["POSTGRES_FS_PASSWORD"] = NodePassword,
     ["POSTGRES_FS_DB"] = Database,
+    ["POSTGRES_REACTIONS_HOST"] = NodeHost,
+    ["POSTGRES_REACTIONS_PORT"] = NodePort,
+    ["POSTGRES_REACTIONS_USER"] = NodeUser,
+    ["POSTGRES_REACTIONS_PASSWORD"] = NodePassword,
+    ["POSTGRES_REACTIONS_DB"] = ReactionsDatabase,
   };
 }

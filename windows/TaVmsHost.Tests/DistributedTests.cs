@@ -146,7 +146,7 @@ public sealed class DistributedTests : IDisposable
   }
 
   [Fact]
-  public void A_node_gets_its_own_filesystem_database_block_and_not_the_cores_ta_fs()
+  public void A_node_gets_its_own_local_database_blocks_and_not_the_cores_ta_fs()
   {
     var node = _node.Load();
     var core = _core.Load();
@@ -158,12 +158,45 @@ public sealed class DistributedTests : IDisposable
     Assert.NotEqual(core.Env["POSTGRES_PASSWORD"], node.Env["POSTGRES_FS_PASSWORD"]);
     Assert.False(string.IsNullOrWhiteSpace(node.Env["POSTGRES_FS_PASSWORD"]));
     Assert.False(node.Env.ContainsKey("VMS_FS_POSTGRES_DSN"));
+    // The reactions journal database lives on that same local PostgreSQL with its account.
+    Assert.Equal(node.Env["POSTGRES_FS_HOST"], node.Env["POSTGRES_REACTIONS_HOST"]);
+    Assert.Equal(node.Env["POSTGRES_FS_PORT"], node.Env["POSTGRES_REACTIONS_PORT"]);
+    Assert.Equal(node.Env["POSTGRES_FS_USER"], node.Env["POSTGRES_REACTIONS_USER"]);
+    Assert.Equal(node.Env["POSTGRES_FS_PASSWORD"], node.Env["POSTGRES_REACTIONS_PASSWORD"]);
+    Assert.Equal("ta_reactions", node.Env["POSTGRES_REACTIONS_DB"]);
+    Assert.NotEqual(core.Env["POSTGRES_PASSWORD"], node.Env["POSTGRES_REACTIONS_PASSWORD"]);
     // The core's own database credentials still reach the node for the shared databases and Dapr.
     Assert.Equal(CoreAddress, node.Env["POSTGRES_HOST"]);
     Assert.Equal(core.Env["POSTGRES_PASSWORD"], node.Env["POSTGRES_PASSWORD"]);
-    // The package itself no longer carries the core's filesystem database name.
+    // The package itself no longer carries the core's local database names.
     var coreEnvFile = File.ReadAllText(Path.Combine(node.DistributedDir, "core.env"));
     Assert.DoesNotContain("POSTGRES_FS_DB", coreEnvFile);
+    Assert.DoesNotContain("POSTGRES_REACTIONS_DB", coreEnvFile);
+  }
+
+  [Fact]
+  public void A_node_joined_before_the_reactions_block_derives_it_from_its_filesystem_block()
+  {
+    using var other = new Installation();
+    File.WriteAllLines(other.SiteEnv, [
+      "# site.env of a node",
+      "POSTGRES_FS_HOST=127.0.0.1",
+      "POSTGRES_FS_PORT=5440",
+      "POSTGRES_FS_USER=postgres",
+      "POSTGRES_FS_PASSWORD=saved-password",
+      "POSTGRES_FS_DB=ta_fs",
+    ]);
+    var postgresDir = Path.Combine(other.Data, "postgres");
+    Directory.CreateDirectory(postgresDir);
+    File.WriteAllText(Path.Combine(postgresDir, "PG_VERSION"), "18\n");
+    var package = CorePackage.Make(_core.Load(), "yard", _core.Data);
+
+    Distributed.Join(other.Load(), package, NodeAddress, mediaMtx: true, TextWriter.Null);
+
+    var node = other.Load();
+    Assert.Equal("5440", node.Env["POSTGRES_REACTIONS_PORT"]);
+    Assert.Equal("saved-password", node.Env["POSTGRES_REACTIONS_PASSWORD"]);
+    Assert.Equal("ta_reactions", node.Env["POSTGRES_REACTIONS_DB"]);
   }
 
   [Fact]

@@ -240,6 +240,6 @@ public sealed class StackConfigTests : IDisposable
   public void Every_database_the_env_names_is_found()
   {
     var names = Infrastructure.DatabaseNames(Load().Env, NullLogger.Instance).Select(n => n.Name).ToList();
-    Assert.Equal(["ta_analytics", "ta_cfg", "ta_fs", "ta_keycloak", "ta_map", "ta_state"], names);
+    Assert.Equal(["ta_analytics", "ta_cfg", "ta_fs", "ta_keycloak", "ta_map", "ta_reactions", "ta_state"], names);
   }
 }

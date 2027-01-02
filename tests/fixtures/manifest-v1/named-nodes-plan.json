@@ -610,12 +610,14 @@
         "analytics": "ta_analytics_ta2",
         "cfg": "ta_cfg_ta2",
         "fs": "ta_fs_ta2",
+        "reactions": "ta_reactions_ta2",
         "state": "ta_state_ta2"
       },
       "databaseRoles": {
         "analytics": "tavms_ta2_analytics",
         "cfg": "tavms_ta2_cfg",
         "fs": "tavms_ta2_fs",
+        "reactions": "tavms_ta2_reactions",
         "state": "tavms_ta2_state"
       },
       "broker": {
@@ -642,6 +644,8 @@
         "POSTGRES_CFG_USER": "tavms_ta2_cfg",
         "POSTGRES_FS_DB": "ta_fs_ta2",
         "POSTGRES_FS_USER": "tavms_ta2_fs",
+        "POSTGRES_REACTIONS_DB": "ta_reactions_ta2",
+        "POSTGRES_REACTIONS_USER": "tavms_ta2_reactions",
         "POSTGRES_STATE_DB": "ta_state_ta2",
         "POSTGRES_STATE_USER": "tavms_ta2_state",
         "PUBSUB_NAME": "orderpubsub",
@@ -684,6 +688,7 @@
         "POSTGRES_ANALYTICS_PASSWORD": "instances/ta2/secrets/db-analytics.password",
         "POSTGRES_CFG_PASSWORD": "instances/ta2/secrets/db-cfg.password",
         "POSTGRES_FS_PASSWORD": "instances/ta2/secrets/db-fs.password",
+        "POSTGRES_REACTIONS_PASSWORD": "instances/ta2/secrets/db-reactions.password",
         "POSTGRES_STATE_PASSWORD": "instances/ta2/secrets/db-state.password",
         "RABBITMQ_DEFAULT_PASS": "instances/ta2/secrets/rabbitmq.password",
         "VMS_MEDIAMTX_PUBLISH_PASS": "instances/ta2/secrets/mediamtx-publish.password",
@@ -1182,12 +1187,14 @@
         "analytics": "ta_analytics_ta3",
         "cfg": "ta_cfg_ta3",
         "fs": "ta_fs_ta3",
+        "reactions": "ta_reactions_ta3",
         "state": "ta_state_ta3"
       },
       "databaseRoles": {
         "analytics": "tavms_ta3_analytics",
         "cfg": "tavms_ta3_cfg",
         "fs": "tavms_ta3_fs",
+        "reactions": "tavms_ta3_reactions",
         "state": "tavms_ta3_state"
       },
       "broker": {
@@ -1214,6 +1221,8 @@
         "POSTGRES_CFG_USER": "tavms_ta3_cfg",
         "POSTGRES_FS_DB": "ta_fs_ta3",
         "POSTGRES_FS_USER": "tavms_ta3_fs",
+        "POSTGRES_REACTIONS_DB": "ta_reactions_ta3",
+        "POSTGRES_REACTIONS_USER": "tavms_ta3_reactions",
         "POSTGRES_STATE_DB": "ta_state_ta3",
         "POSTGRES_STATE_USER": "tavms_ta3_state",
         "PUBSUB_NAME": "orderpubsub",
@@ -1256,6 +1265,7 @@
         "POSTGRES_ANALYTICS_PASSWORD": "instances/ta3/secrets/db-analytics.password",
         "POSTGRES_CFG_PASSWORD": "instances/ta3/secrets/db-cfg.password",
         "POSTGRES_FS_PASSWORD": "instances/ta3/secrets/db-fs.password",
+        "POSTGRES_REACTIONS_PASSWORD": "instances/ta3/secrets/db-reactions.password",
         "POSTGRES_STATE_PASSWORD": "instances/ta3/secrets/db-state.password",
         "RABBITMQ_DEFAULT_PASS": "instances/ta3/secrets/rabbitmq.password"
       },
